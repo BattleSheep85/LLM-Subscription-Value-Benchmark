@@ -101,6 +101,68 @@
    "retrieved": "2026-12-17",
    "verified": "primary_page",
    "notes": "$125 a seat billed monthly, $100 billed annually."
+  },
+  {
+   "id": "google/ai-plus",
+   "vendor": "google",
+   "name": "Google AI Plus",
+   "price_usd_month": 4.99,
+   "claims": [],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$4.99/ month\", with 400 GB of storage. Antigravity lists this plan with the accounts that have no plan: \"Free and Google AI Plus users (not on Google AI Pro or Ultra plans) receive the following benefits\", among them \"A meaningful quota, refreshed weekly\" (https://antigravity.google/docs/plans/). The card also says \"Get 2x higher usage access than Free\". The detail line for it is under \"Gemini app\", so this file holds no claim for it."
+  },
+  {
+   "id": "google/ai-pro",
+   "vendor": "google",
+   "name": "Google AI Pro",
+   "price_usd_month": 19.99,
+   "claims": [],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$19.99/ month\", with 5 TB of storage. https://one.google.com/about/google-ai-plans/ shows \"Monthly ($19.99)\" and \"Annual ($199.99)\". A 10 TB variant exists (https://support.google.com/googleone/answer/16476811), and this read found no price for it. Antigravity quota of the paid plan: \"A high, generous quota, refreshed every five hours until the weekly limit is reached\" and \"A higher weekly rate limit\" (https://antigravity.google/docs/plans/). A trial gets \"A lower quota entitlement and a more limited set of models\" (same page). The card also says \"Get 4x higher usage access than Free\". The detail line for it is under \"Gemini app\", so this file holds no claim for it. Also includes $10 a month of Google Cloud credits (https://support.google.com/googleone/answer/14534406), not counted in any measured figure."
+  },
+  {
+   "id": "google/ai-ultra-5x",
+   "vendor": "google",
+   "name": "Google AI Ultra 5x",
+   "price_usd_month": 99.99,
+   "claims": [
+    {
+     "relative_to": "google/ai-pro",
+     "window_kind": "unspecified",
+     "multiple": 5,
+     "quote": "The $100/month Ultra plan has a rate limit of 5X worth of tokens compared to the $20/month Pro plan",
+     "source_url": "https://antigravity.google/blog/changes-to-antigravity-plans/",
+     "notes": "From a post of May 19, 2026 about the Antigravity quota of individual plans. The post names no window. It gives the plan prices as $20, $100 and $200, and the plan cards give $19.99, $99.99 and $199.99. The post also says: \"Because of capacity limitations for non-Gemini models, they remain on a separate fixed rate limit.\" The help page https://support.google.com/googleone/answer/16286513 said on 2026-12-17: \"Based on your specific Google AI Ultra plan, you get 5x or 20x usage quota in Gemini and Google Antigravity compared to the Google AI Pro plan.\""
+    }
+   ],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$99.99/ month: 5x higher usage limits vs. AI Pro\". The plan name is from https://support.google.com/googleone/answer/16476748: \"Google AI Ultra 5x (20 TB of storage)\". Billed monthly only (https://one.google.com/about/google-ai-plans/). Antigravity quota: \"The highest, most generous quota, refreshed every five hours\" and \"The highest weekly rate limits\" (https://antigravity.google/docs/plans/). That page does not tell the two Ultra plans apart. Also includes Google Cloud credits, \"$40 monthly credits\" in the comparison table of https://one.google.com/about/google-ai-plans/, not counted in any measured figure."
+  },
+  {
+   "id": "google/ai-ultra-20x",
+   "vendor": "google",
+   "name": "Google AI Ultra 20x",
+   "price_usd_month": 199.99,
+   "claims": [
+    {
+     "relative_to": "google/ai-pro",
+     "window_kind": "unspecified",
+     "multiple": 20,
+     "quote": "the $200/month Ultra plan has a rate limit of 20X worth of tokens compared to the $20/month Pro plan",
+     "source_url": "https://antigravity.google/blog/changes-to-antigravity-plans/",
+     "notes": "From a post of May 19, 2026 about the Antigravity quota of individual plans. The post names no window. It gives the plan prices as $20, $100 and $200, and the plan cards give $19.99, $99.99 and $199.99. The post also says: \"Because of capacity limitations for non-Gemini models, they remain on a separate fixed rate limit.\" The help page https://support.google.com/googleone/answer/16286513 said on 2026-12-17: \"Based on your specific Google AI Ultra plan, you get 5x or 20x usage quota in Gemini and Google Antigravity compared to the Google AI Pro plan.\""
+    }
+   ],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$199.99 / month: 20x higher usage limits vs. AI Pro\". The plan name is from https://support.google.com/googleone/answer/16476748: \"Google AI Ultra 20x (30 TB of storage)\". Billed monthly only (https://one.google.com/about/google-ai-plans/). Antigravity quota: \"The highest, most generous quota, refreshed every five hours\" and \"The highest weekly rate limits\" (https://antigravity.google/docs/plans/). That page does not tell the two Ultra plans apart. Also includes Google Cloud credits, \"$100 monthly credits\" in the comparison table of https://one.google.com/about/google-ai-plans/, not counted in any measured figure. A post of May 19, 2026 says that the price of the top Ultra plan went \"from $250 to $200 per month\" (https://antigravity.google/blog/changes-to-antigravity-plans/)."
   }
  ]
 }

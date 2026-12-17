@@ -1,124 +1,356 @@
-# Audit list
+# Audit guide
 
-This file is for any person or model that checks the benchmark for bias. It lists each place where the code treats a vendor differently. It also lists each fact that nobody verified and each known weakness in the numbers. A difference that is not on this list is a defect. Please open an issue for it.
+This document says how a reviewer, human or LLM, can check that the benchmark favors no vendor. It names the files to read, the tests to run and every known difference between vendors. `docs/METHODOLOGY.md` defines the terms and the figures.
 
-## Conflict of interest
+Claude, an AI model of Anthropic, wrote the code and the documents of the benchmark. Anthropic is one of the vendors that the benchmark measures. That is a conflict of interest, so a reviewer has a reason to look for bias toward that vendor first. The sections "Differences between the adapters" and "Conventions that can fit one vendor better" say where to look.
 
-Claude, an Anthropic model, wrote this harness in a Claude Code session. The repository owner asked for a design that favors no vendor. The owner also said that models from other vendors will audit it. Read every choice below with that in mind.
+Adapters and vendors appear in alphabetical order in this document.
 
-## Where vendor-specific code and facts live
+A line that says what the program of a vendor does carries the mark [UNVERIFIED], unless a data file holds a source for it. A line with no mark says what the code of this repository does.
 
-Vendor names appear in three kinds of files only.
+## The single code path
 
-- One adapter file per harness in `bench/adapters/`. An adapter starts the official program of the vendor and turns its output into the shared shapes. The header of each adapter lists its vendor-specific choices.
-- The registry `bench/adapters/index.mjs`. It maps adapter names to files, and it lists the process names that the idle check counts.
-- The data files `data/pricing.json` and `data/plans.json`. Each row has a source URL, a retrieval date and a `verified` level.
+Every vendor goes through the same code, from the first reading to the published figure.
 
-The runner, the workload, the statistics, the cost function, the analysis and the site builder contain no vendor name and no vendor branch. The test `tests/neutrality.test.mjs` scans those files for vendor, product and model names and fails if it finds one.
+| Step | File | What is the same for every vendor |
+|---|---|---|
+| Tasks | `bench/workload/tasks.mjs` | The fixture files, the prompt text and the check of each task. |
+| Run | `bench/runner.mjs` | The gates, the order of the cells, the readings, the stop rules and the budgets. |
+| Desktop comparison | `bench/bracket.mjs` | The gates and the readings around one task. |
+| Result file | `shared/schema.mjs` | One schema. The validator rejects an unknown key. |
+| Private data | `shared/privacy.mjs` | One list of patterns for the scrub and for the validator. |
+| Estimate | `shared/stats.mjs` | The meter model and the estimator. |
+| Analysis | `shared/analyze.mjs` | Work units, pooling, the main window, tier checks and surface checks. |
+| Dollar layer | `shared/cost.mjs` | One function prices the tokens of every vendor from one table. |
+| Flags | `shared/flags.mjs` | One list of flags with one text each. |
+| Site | `scripts/build-site.mjs` and `site/` | One page, built from the return value of `summarize()`. |
 
-All vendors get the same task files, the same prompt text, the same stop rules and the same analysis code.
+Vendor facts sit in these places and nowhere else:
 
-## Differences between vendors that remain
+- `bench/adapters/antigravity.mjs`, `bench/adapters/claude-code.mjs` with `bench/adapters/claude-transcripts.mjs`, and `bench/adapters/codex.mjs`. Each file drives one harness. Its header lists every choice that is specific to that harness.
+- `bench/adapters/index.mjs`. It holds the adapter ids, the configuration keys of each adapter and a list of process names of coding programs. The idle gate counts those processes and records the count. The count stops no run.
+- `data/plans.json` and `data/pricing.json`.
+- `config.example.json`.
+- The stand-in programs in `tests/fakes/` and the adapter tests.
+- The documents.
 
-Each item names the direction of the possible error where it is known.
+The adapter `command` (`bench/adapters/command.mjs`) holds no vendor fact. The owner of an account writes every fact into the configuration.
 
-### Evidence
+The shared code reads the field `vendor` of a result in three places. `findPrice` in `shared/cost.mjs` matches it against the vendor of a price row. `summarize` copies it into a series. A tier check copies the vendor of the plan row. No line of the shared code compares the field with a name.
 
-- The build environment opened the web pages of Anthropic. It did not open the pricing, plan or terms pages of OpenAI or Google, because the network policy of the build session blocked those hosts. So the data files hold no OpenAI or Google API prices and no plan claims for them.
-- Until a person reads those pages and adds rows, the site shows meter movement and token counts for those vendors. It shows no dollar figure and no tier verdict for them.
-- Facts about the Codex CLI and the Antigravity CLI come from their public source repositories and changelogs. The research read them on 2026-12-17.
+An adapter returns tokens in one shape (`emptyUsage` in `shared/cost.mjs`). An adapter can also return a cost that the harness reported. The result file stores it as `reported_cost_usd`. The analysis does not read it.
 
-### Live testing
+## What the neutrality test enforces
 
-- Only the Claude Code adapter ran against a live service. It ran three units with a small model in a cloud sandbox on 2026-12-17. That login had no access to the finer usage report, so the one-decimal meter path ran only against a fake.
-- The Codex, Antigravity and generic adapters ran only against fake programs. Those fakes follow the source code and changelogs of the vendors. The first live run on the computer of the owner is the real test. Expect fixes.
-- Nothing ran on Windows yet. The process code has a Windows path, and no test ran it there.
+`tests/neutrality.test.mjs` has 13 tests. Run it with `node --test tests/neutrality.test.mjs`.
 
-### Meter
+### The name scan
 
-- Resolution differs. Claude Code reports whole percent on every response, and a finer report where the login allows it. The Codex app-server reports whole percent. The step of the Antigravity meter is unknown until a live run. A coarse meter needs more plan allowance for the same precision.
-- Reading cost differs. Claude Code shows its meter on a model response, so a reading costs one very small request. In the live test that request cost about $0.00004 at API prices. The Codex and Antigravity readings use no allowance. The analysis counts every probe request as own usage, so the probe does not bias the figure.
-- The number of reads per reading differs. A Claude Code or Codex reading is one read. An Antigravity reading is one read when it equals the reading before it. When it differs, and for the first reading of a run, the adapter takes three reads and reports the median. The reason is a user report of one-point bounces between reads of that meter. Nobody verified the report. The setting `meter.reads_on_change` of 1 turns the extra reads off.
-- A harness may round the meter in its own way. The estimator does not need the rule. It does assume that the rule stays the same during a run.
+The first test scans these files for the name of a vendor, a product or a model family: `shared/`, `bench/runner.mjs`, `bench/bracket.mjs`, `bench/config.mjs`, `bench/publish.mjs`, `bench/proc.mjs`, `bench/cli.mjs`, `bench/workload/`, `bench/adapters/common.mjs`, `bench/adapters/command.mjs`, `scripts/`, `site/`, `.github/` and `package.json`. It reads files that end in `.mjs`, `.js`, `.html`, `.css`, `.json`, `.md`, `.ps1`, `.sh`, `.yml` or `.yaml`. It fails when it finds fewer than 10 files, or when one of 16 named files is not in the scan.
 
-### Tokens and prices
+The list `NAMES` in the test holds the names. Three rules apply to each line.
 
-- Cache writes. Claude Code on a subscription login writes its prompt cache with a 1-hour lifetime. An API customer gets the 5-minute lifetime by default, which costs less per token. The headline figure prices cache writes at the API default of each vendor. The site also shows the figure with writes priced as reported. For Anthropic the headline choice gives the lower value of the two.
-- Long-prompt price tiers. A unit reports only its largest request. If that request is over the long-prompt limit of the price row, the cost function prices the whole unit at the higher tier. It also sets the flag `long_prompt_tier_whole_unit`. That overstates the cost of that unit. The standard tasks stay far below every limit in `data/pricing.json`.
-- Token classes. Each adapter maps the token report of its harness to one shared shape. The Codex mapping assumes that the input count includes cached and cache-write tokens. It also assumes that the output count includes reasoning tokens. If either is wrong, the Codex cost is too low.
-- The value multiple compares a plan with the API list prices of the same vendor. A vendor with high API prices gets a high multiple for the same work. The multiple does not rank vendors.
-- No figure counts bundled extras, for any vendor. Example: the Max and Ultra plans of Anthropic include monthly API credits. Anthropic says those credits "don't change your usage limits in Claude or Claude Code" (https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans). The notes in `data/plans.json` list such extras.
+1. Any name with no letter or digit before it and no letter after it, in any letter case.
+2. A name that is not also part of ordinary words, anywhere in the line. This rule finds a name inside an identifier.
+3. A short name, or a name that sits inside ordinary words (list `BOUNDED`), as one part of an identifier in camel case or in capitals.
 
-### Harness behavior
+The second and the third test check the rules themselves. The third test holds 19 lines with a name inside an identifier, which the scan must find. It also holds 7 lines of ordinary words, which the scan must pass.
 
-- Each harness adds its own system prompt and tool descriptions. Those tokens are part of what the plan charges, so the benchmark counts them. A harness with a long system prompt uses more of its plan for the same task.
-- Tool rights differ. Claude Code can limit the shell to one command, and the adapter allows only `node --test`. The Codex CLI has no per-command list, so its edit tasks run in the `workspace-write` sandbox and may run any command inside the task folder. Read-only tasks are read-only for both.
-- Effort names are not comparable across vendors. "high" on one model is not "high" on another. The site never puts two vendors' effort levels on one scale.
-- Speed tiers and extra agents can change what a harness charges. The Codex adapter asks for the default service tier and turns subagents off. The Claude Code adapter turns off connectors, slash commands and session storage.
-- Paid overage. A run does not start while the harness shows that paid overage is switched on, unless the account sets `allow_overage_enabled`. The Claude Code adapter reads that state from the rate limit event (`overageStatus`, `overageEnabled`). The Antigravity adapter reads the AI credits setting and fails its login check when credits are on. The Codex adapter cannot see the state before use. It reports overage only when a credit balance falls. So a Codex run can spend paid credits on one task before it stops.
-- Harnesses update themselves. Every result records the harness version. A change between weeks may come from the harness and not from the plan.
+The scan does not cover the three vendor adapters, `bench/adapters/index.mjs`, the data files, `config.example.json`, the tests and the documents. A reviewer reads those by eye.
 
-### The Antigravity adapter
+### The blind tests
 
-The Antigravity CLI is closed source. The adapter in `bench/adapters/antigravity.mjs` rests on the public changelog of the CLI and on user reports. It differs from the other dedicated adapters in these ways.
+The blind tests run the real runner, the real desktop comparison and the real analysis on a simulated meter.
 
-- User rule files. The CLI has no documented switch to skip the rule files of the user (for example `~/.gemini/GEMINI.md`). The adapter checks only whether such files exist, and sets the flag `user_rules_present` if they do. Such files add tokens to every unit, so the plan looks smaller. The Claude Code adapter (`--safe-mode`) and the Codex adapter (`project_doc_max_bytes=0`) turn such files off.
-- Saved permission rules. Rules in the settings of the user can still apply. The adapter counts them and sets the flag `user_permission_rules_present`.
-- Tool rights. Read tasks run in the default mode with a rule that denies every command. Edit tasks run in the accept-edits mode with one allowed command, `node --test`. The adapter never uses the Auto mode, because that mode sends some commands to a second agent for review.
-- Token classes. The result has one usage object. The documentation does not say whether thinking tokens are inside the output count, or whether cache reads are inside the input count. The adapter tests each reading against the reported total and keeps one that fits. If none fits, it uses the smallest reading, so no token counts twice. That can make the cost too low. A run flag that starts with `token_arithmetic_` marks a run where the test did not give one clear answer.
-- One model per unit. The result has no split by model, so all tokens go to the model of the cell.
-- Billing proof. Billing is "subscription" only if the login status, the usage output and the active settings all agree, and the AI credit setting shows as off. If the adapter cannot find the credit setting, billing is "unknown" and the run has the flag `ai_credit_setting_unverified`.
-- Accounts. The login is in the keyring of the operating system. So one operating system user holds one Google account, and the adapter refuses `config_dir`.
-- Slash commands. The adapter passes `/config` and `/permissions` as the value of `-p`. The changelog says that these two commands start no agent turn and use no allowance.
+- The same runs under two vendor names and two adapter names give the same result files and the same summary, after the names are swapped back. The data set holds three weekly runs of two plans and one desktop run. The second plan has a tier claim.
+- Two vendors in one call of `summarize` do not change each other. The test tries both orders of the result files and both orders of the plan rows. No tier check crosses vendors.
+- The headline does not read the price table. Ten times the prices, an empty price table and a table with rows for another vendor only all leave these fields as they are: the status, the rate, the points per suite, the pooled run ids, the work units of a suite, the suites per window, per month and per plan dollar, and `weight_sensitivity`. Ten times the prices give ten times `suite.usd` and `multiple`. With no price row every dollar field is null.
 
-### The generic adapter
+### The shape tests
 
-`bench/adapters/command.mjs` measures a vendor from a configuration block, with no vendor-specific code. Its rules differ from the dedicated adapters in these ways.
+A default can suit the plan of one vendor and carry no name. Seven tests run plans with other shapes through the same code: a session window only, a monthly window only, a weekly window only, a daily window only, a window of another length, scoped windows only, and a meter that counts requests. Each test runs with a price row, with no price row and with no plan row. Each test checks the main window, the estimate and that no figure is zero where "unknown" is the truth.
 
-- It refuses generic HTTP clients (`curl`, `wget` and similar) as the program of any command. A vendor whose only meter is a web API then needs a manual meter or its own program.
-- A manual meter needs a person at a terminal. Such an account never runs from the scheduler.
-- The setting `assume_subscription` gives billing "unknown" and the flag `billing_assumed`. It never gives "subscription".
-- It attributes all tokens of a unit to one model. A unit whose output names two models fails. That works against a harness that sends background work to a second model.
-- A percent meter gets a step of 1 point unless the owner states a finer one. That widens the ranges until the owner knows the real step.
-- A harness with no token report gets the flag `no_token_report`, and the analysis gives it meter movement only. It never prices missing tokens at zero.
-- The worked examples in `docs/ADDING_A_VENDOR.md` rest on facts that nobody verified. That file marks each one.
+### What the test cannot see
 
-## Weak points in the numbers
+The test cannot see a difference inside an adapter. The table in the next section lists those. It also cannot see a convention that fits one vendor better than another. The section after the table lists the ones that are known.
 
-- The floor survives outside usage. Usage by another program on the same account can only push the meter up. That makes the plan look smaller, so "at least $X per point" stays true.
-- The ceiling and the tier verdicts do not survive it. Outside usage that spreads evenly through a run can pull the upper bound below the truth. One such run can produce a wrong "below claim" or "above claim" verdict. The idle gate lowers the chance. The pooled verdict over several runs is the one to trust.
-- Pooled figures count only from one display step to the next. The earlier first-to-last method came out about 25% low at a 2-point budget, because a run stops right after a step. `docs/METHODOLOGY.md` explains the fix. `tests/analyze.test.mjs` and `tests/capacity.test.mjs` test it.
-- Rolling windows. If a window drops old usage continuously, and the harness gives no reset time, the measured movement is too low and the plan looks larger. The analysis cannot see this in the data. Weekly windows with a stated reset time do not have this problem.
-- The "pp per suite" figure for one model is usually the derived one. It assumes that the meter charges each model in proportion to its API list price. The direct figure does not assume that. It exists only for the model that ran the long block of a run, and that block rotates through the configured models week by week.
-- One account at one time is a small sample. Vendors can change allowances at any time, and they can differ by account.
-- The agent's path through a task varies from run to run. Token use for the same task can differ by tens of percent. The ratio of cost to meter movement does not depend on the path, and "pp per suite" does.
+## Differences between the adapters
+
+Each cell says what the adapter does. The source is the header and the code of the adapter file.
+
+| | `antigravity` | `claude-code` | `codex` | `command` |
+|---|---|---|---|---|
+| How the model is chosen | `--model` with the model of the cell. | `--model` with the model of the cell. | `-m` with the model of the cell. | The placeholder `{model}` in the command that the owner configured. |
+| How the model is checked | Only when the result has a field `model` with a plain id. Otherwise all tokens go to the model of the cell. | The model with the most output tokens must be the model of the cell. A short family name passes when the session model that the harness reports holds that name. | The harness reports no split by model. The adapter takes the target of a reroute notice, else the model in the session file, else the model of the cell. | Only when `unit.usage.model_id` is a selector. A `literal` is not checked. |
+| Effort | `--effort` when the cell names one. | `--effort` when the cell names one. The result records the effort that the harness reports. | `--effort` from version 0.180.0-alpha.2 on. Older versions get `-c model_reasoning_effort`. | The arguments in `unit.effort_args`, only when the cell names an effort. |
+| Permissions, read task | `--mode default` and a settings file with the deny rule `command(*)`. | `--permission-mode default`, `--permission-prompts none` and a settings file with ask rules for `Bash`, `PowerShell` and `Edit`. | Sandbox `-s read-only` with `approval_policy` set to `never`. | The arguments in `unit.profile_args.read`. |
+| Permissions, edit task | `--mode accept-edits` and the allow rule `command(node --test)`. | `--permission-mode acceptEdits`, `--permission-prompts none` and four allow rules for `node --test`. | Sandbox `-s workspace-write`. The harness has no allow list per command, so any command can run inside the sandbox. | The arguments in `unit.profile_args.edit`. |
+| Tool set of a task unit | The default set. No flag removes a tool. | The default set. No `--tools` flag. | The default set. Web search and sub-agents stay as the harness sets them. | What the configured arguments give. The adapter cannot check it. |
+| How the meter is read | `agy usage --json`. One read when the value did not change. Up to 3 reads, 2 seconds apart, on a change and for the first reading. The reading is the median. | The rate limit event on the response to one small request. A finer report replaces the value when the login can read one and it differs by at most 1.05 points. | `codex app-server` with the request `account/rateLimits/read`. The second source is one small request and the last `token_count` record of its session file. | A command that the owner configured, read with a JSON path or a regular expression. Or a person types the values (`meter.manual`). |
+| What the meter request costs | The reading has `free: true`. | One model request per reading on `meter.probe_model` (default `haiku`) with tools off. The result records it as a `meter_probe` unit. | The first source has `free: true`. The second source costs one request on the model of the first cell at effort `low`, recorded as a `meter_probe` unit. | The owner states it with `meter.free`. The adapter records no `meter_probe` unit, so the tokens of a paid reading do not count as work. |
+| Display step | The finest decimal place that the reads of the run showed. | The finest decimal place that each source showed in the run. | 1 for the first source. The finest decimal place of the run for the second. | `step_pp` or `step_count` of the window. Without them, the finest decimal place of the run. |
+| Token report | One `usage` object with input, output, thinking, cache read and total. The adapter tests which sum equals the total. A flag `token_arithmetic_*` says how that test ended. No cache writes. | Per model: input, cache read, two classes of cache write, output. Thinking is inside output. | `turn.completed.usage`, summed over turns. Cached input and cache writes are inside input, and the adapter subtracts them. Reasoning is inside output. Cache writes go to the short-lived class. | The mapping in `unit.usage`. Three switches say whether a total holds a part. They have no default. With `unit.usage: null` there is no token report. |
+| Billing proof at the login check | No API key or other route variable reaches the harness. `agy login --status` exits 0. `agy usage` returns a bucket. `/config` shows no provider override and shows AI credits off. | `claude auth status` prints JSON. The login method is `claude.ai` or `oauth_token`. The provider is the service of the vendor. | No `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` reaches the harness. `codex login status` says "Logged in using ChatGPT". The app-server reports the account type `chatgpt`. The meter can be read. | Only a value that the configured billing command prints and that the account lists under `billing.subscription`. `assume_subscription` gives `unknown`. |
+| Billing proof per task unit | The billing of the login check. | The init event says that no API key is in use, and plan windows came with the response or the login check saw a subscription login. | The login check said `subscription`, and the session file of the unit holds a rate limit snapshot. | `unit.billing`, read from the output of the task. Without it, the billing of the login check. |
+| Paid overage before the run | From the AI credits setting in `/config`. The login check refuses a login with credits on, so `allow_overage_enabled` cannot start such a run. | From the overage fields of the rate limit event. | From the credit fields of the rate limit snapshot: unlimited credits, a balance above 0, or credits with no balance shown. | Not reported. |
+| User settings of the harness | No switch skips user rules. The login check counts rule files and permission rules. Flags `user_rules_present` and `user_permission_rules_present`. | `--safe-mode` and three more isolation flags. The login check counts the permission rules in `settings.json`. Flag `user_permission_rules_present`. | `--ignore-user-config`, unless the account sets `use_user_config`. Flag `user_config_used`. | Only what `env.remove` and the configured arguments do. Flag `env_not_scrubbed` when no variable is removed. |
+| Local activity for the idle gate | Modification times of conversation files. | Modification times of session transcripts. | Modification times of session files. | None. The idle gate has only the meter. |
+| Token counts of a desktop run | None. | `desktopSessions` reads the sessions that the desktop app ran in the folder of the benchmark. | None. | None. |
+| Minimum version | 1.5.28. An older version stops the run. | None. The adapter records the version. | 0.178.0. An older version stops the run. | None. The adapter records the version text. |
+| What is verified live | Nothing. | One run on Linux with one small model. The section "What ran live" gives the limits. | Nothing. | Nothing. |
+
+A task unit fails in every adapter when the harness reports no tokens. The one exception is a `command` account with `unit.usage: null`. Its runs get the flag `usage_not_reported`.
+
+A harness that is newer than the newest version an adapter was checked against still runs. The login check notes it. The checked versions are 1.5.32 for `antigravity` and 0.180.0-alpha.2 for `codex`.
+
+### What the differences do
+
+These points follow from the table. Each one can move a figure for one vendor.
+
+- The rights of a task differ. A read task of `claude-code` can run no command. A read task of `codex` can run commands that only read. An edit task of `codex` can run any command inside the sandbox, and the edit tasks of the two other adapters can run `node --test`. So the same task can take another path, with another token count.
+- The header of `claude-code.mjs` names two more groups of commands that run in an edit task with no prompt: a built-in read-only set, and file commands inside the work folder [UNVERIFIED].
+- The same header says that the default tool set has no search tools on macOS, Linux and WSL, and has them on Windows [UNVERIFIED]. If that is right, a read task of `claude-code` can open a file by its path on those systems and cannot search. A denied call costs a turn.
+- `antigravity` uses a deny rule for read tasks, and `claude-code` avoids deny rules. The reason in `claude-code.mjs` is that a deny rule for a whole tool takes the tool out of what the model sees [UNVERIFIED]. Nobody checked whether the same holds for `antigravity`. If it does, its read tasks run with a smaller tool set.
+- A reading of `claude-code` costs plan usage, and so does the second source of `codex`. The cost counts as work of the block. Above 5 percent of the work of a cell, the run gets the flag `meter_requests_over_5pct_of_work`.
+- `codex` reports no split by model. A task unit that starts a sub-agent on another model shows all tokens under one model. Nobody checked whether the tokens of a sub-agent are in the report at all [UNVERIFIED].
+- `antigravity` has no cache write class. If the service bills cache writes, the dollar layer misses them.
+- Only `claude-code` gives token counts for a desktop run. A desktop run of another vendor is counted in whole tasks. `docs/METHODOLOGY.md` gives the size of that limit.
+- `command` has no local activity check, no overage check and no version gate. The owner of the account carries those risks.
+
+## Conventions that can fit one vendor better
+
+These carry no vendor name, so the name scan passes them.
+
+- The token weights. `WORK_WEIGHTS` counts output as 5, a cache write as 1.25 and a cache read as 0.1 of an input token. On 2026-12-17 every row of `data/pricing.json` belonged to one vendor, and each row had the ratio 5 for output and 1.25 for the short-lived cache write. So the convention has the shape of that price table. The weights cancel over whole suites, and `weight_sensitivity` shows what they do to a figure.
+- The token classes. The shared shape has two classes of cache write, by lifetime. A vendor that bills another class, such as storage time, has no slot for it.
+- The cache write convention of the dollar layer (`api_default_cache_write`). It lowers the dollar figure of a harness that asks for the longer cache lifetime. Only a price row with two cache write prices can use it.
+- The window kinds. A window that is not a session, a day, a week or a month gets the kind `other`, with no figure per month.
+- The suite. Three small tasks in JavaScript, checked with `node --test`. A harness that is tuned for other work gets no credit for it.
+- The default budgets. A plan whose main window has a coarse display needs more points per run than the default allows.
+- The example configuration. `config.example.json` holds real model ids for one vendor and placeholders for the others. `data/plans.json` decides which vendors get a plan price and a tier check.
+
+To see which vendors have rows today, run this command in the repository:
+
+```
+node -e "const c={};for(const [f,k] of [['plans','plans'],['pricing','models']])for(const r of require('./data/'+f+'.json')[k])c[f+' '+r.vendor]=(c[f+' '+r.vendor]??0)+1;console.log(c)"
+```
+
+A vendor with no price row gets every price-free figure and no dollar figure. A vendor with no plan row gets no figure per plan dollar and no tier check.
+
+## What ran live
+
+- The `claude-code` adapter ran against the live service on Linux in the build session, with one small model. The header of `bench/adapters/claude-code.mjs` says that the flags which task units get today did not run against a live service in this form. It also says that the finer meter reports ran only against the stand-in program.
+- The `antigravity` adapter ran only against the stand-in program in `tests/fakes/`.
+- The `codex` adapter ran only against the stand-in program.
+- The `command` adapter ran only against the stand-in program.
+- Nothing ran on Windows. That covers the three PowerShell scripts, the quoting for `cmd.exe`, the stop of a process tree with `taskkill` and the lock file.
+- The desktop comparison (`node bench/cli.mjs bracket`) ran only against the stand-in program and a simulated meter. No desktop app took part.
+- The workflow that deploys the site (`.github/workflows/pages.yml`) did not run.
+- `scripts/unix/install-cron.sh` ran against a stand-in for `crontab`. It did not run under a real cron daemon.
+- The folder `data/results/` held no result file on 2026-12-17. `node bench/cli.mjs validate` prints the count.
+
+## Recompute a published figure by hand
+
+One raw result file holds everything that the figure of one run needs. This example is small enough for paper. The vendor, the model and the prices are invented.
+
+### The raw data
+
+The run has one cell, `example-model` at effort `high`. The weekly window has a display step of 1 point. The events are, in order:
+
+| Event | Display | Tokens of the task unit |
+|---|---|---|
+| reading (idle gate) | 12 | |
+| reading (baseline) | 12 | |
+| task `explain` | | input 20,000, output 4,000 |
+| reading | 12 | |
+| task `bugfix` | | input 50,000, cache read 200,000, output 10,000 |
+| reading | 13 | |
+| task `feature` | | input 60,000, cache read 300,000, output 30,000 |
+| reading | 14 | |
+| reading (final) | 14 | |
+
+### Step 1: work units
+
+Multiply each token class by its weight and divide by one million.
+
+- `explain`: (20,000 + 5 × 4,000) / 1,000,000 = 0.04
+- `bugfix`: (50,000 + 0.1 × 200,000 + 5 × 10,000) / 1,000,000 = 0.12
+- `feature`: (60,000 + 0.1 × 300,000 + 5 × 30,000) / 1,000,000 = 0.24
+
+One suite is 0.04 + 0.12 + 0.24 = 0.40 work units.
+
+### Step 2: readings
+
+Two readings with no task between them count as one, the later one. That leaves four readings.
+
+| Reading | Work so far (x) | Display (d) |
+|---|---|---|
+| 0 | 0 | 12 |
+| 1 | 0.04 | 12 |
+| 2 | 0.16 | 13 |
+| 3 | 0.40 | 14 |
+
+### Step 3: hard bounds with no tolerance
+
+For two readings, (dd − q) / dx < s < (dd + q) / dx, with q = 1.
+
+- Readings 1 and 3: dx = 0.36 and dd = 2. So s > 1 / 0.36 = 2.78.
+- Readings 0 and 3: dx = 0.40 and dd = 2. So s < 3 / 0.40 = 7.5.
+
+The four other pairs give wider bounds. The rate is between 2.78 and 7.5 points per work unit.
+
+### Step 4: the tolerance of the code
+
+The code lets the work of each reading be off by a tolerance. The tolerance is 2 × 0.05 × the square root of the sum of the squared sizes of the task units so far.
+
+- Reading 1: 0.1 × 0.04 = 0.0040
+- Reading 2: 0.1 × √(0.04² + 0.12²) = 0.0126
+- Reading 3: 0.1 × √(0.04² + 0.12² + 0.24²) = 0.0271
+
+A lower bound divides by dx plus both tolerances. An upper bound divides by dx less both tolerances.
+
+- Readings 1 and 3: s > 1 / (0.36 + 0.0040 + 0.0271) = 2.557
+- Readings 0 and 3: s < 3 / (0.40 − 0.0271) = 8.046
+
+`analyzeResult` gives `slope_hard` 2.5567 to 8.0457 for this file.
+
+### Step 5: the likelihood at one rate
+
+Take s = 5. For each reading compute d + q − s × (x − t) and d − s × (x + t), where t is the tolerance.
+
+| Reading | d + q − s × (x − t) | d − s × (x + t) |
+|---|---|---|
+| 0 | 13.000 | 12.000 |
+| 1 | 12.820 | 11.780 |
+| 2 | 13.263 | 12.137 |
+| 3 | 13.136 | 11.864 |
+
+The likelihood is the smallest value of the first column less the largest value of the second: 12.820 − 12.137 = 0.683. A rate outside the hard bounds gives a value of zero or less, which counts as zero.
+
+### Step 6: the estimate
+
+The median needs the likelihood on a grid, so it needs a computer. `slopePosterior` gives a median of 4.999 and a 95 percent range of 2.986 to 7.329 for this run.
+
+The published figure comes from the pool. The pool widens the hard bounds of each run by the factor e^0.1 = 1.105: 2.5567 / 1.105 = 2.313 and 8.0457 × 1.105 = 8.892. With this one run, `summarize` gives a median of 4.991 and a range of 2.950 to 7.471.
+
+### Step 7: the figures
+
+- Points per suite: 4.991 × 0.40 = 1.996, with the range 1.180 to 2.988.
+- Suites per window: 100 / 1.996 = 50.1, with the range 33.5 to 84.8.
+- Suites per month: 50.1 × 4.348 = 217.8, with the range 145.5 to 368.5.
+- Suites per plan dollar, at an invented plan price of 20 dollars a month: 217.8 / 20 = 10.9, with the range 7.3 to 18.4.
+
+The half width of the range is (7.471 − 2.950) / 2 / 4.991 = 45 percent of the median. One run with two display steps gives no more than that.
+
+### Step 8: the dollar layer
+
+Take invented prices per million tokens: input 3, cache read 0.3, output 12.
+
+- `explain`: 0.02 × 3 + 0.004 × 12 = 0.108
+- `bugfix`: 0.05 × 3 + 0.2 × 0.3 + 0.01 × 12 = 0.330
+- `feature`: 0.06 × 3 + 0.3 × 0.3 + 0.03 × 12 = 0.630
+
+One suite costs 1.068 dollars at these prices. Then `usd_per_pp` is 1.068 / 1.996 = 0.535, `monthly_usd` is 217.8 × 1.068 = 232.6, and `multiple` is 232.6 / 20 = 11.6.
+
+### The same check with the code
+
+This command prints the pooled figure of every cell of one result file. Run it in the repository.
+
+```
+node --input-type=module -e "
+import { readFileSync } from 'node:fs'
+import { summarize } from './shared/analyze.mjs'
+const [file, pricing = 'data/pricing.json', plans = 'data/plans.json'] = process.argv.slice(1)
+const read = f => JSON.parse(readFileSync(f, 'utf8'))
+const s = summarize([read(file)], read(pricing), read(plans))
+for (const c of s.series[0].cells) {
+  const w = c.windows[c.main_window_id]
+  console.log(c.model, c.effort, c.main_window_id, w.status, JSON.stringify(w.slope_hard), JSON.stringify(w.pp_per_suite), JSON.stringify(w.value?.multiple ?? null))
+}
+" data/results/<submitter>/<account>/<run>.json
+```
+
+A second and a third argument name another price table and another plan table. A figure on the site pools up to 8 runs. Pass all files of the series to `summarize` in one list to get that figure.
+
+## Checks on a submitted result
+
+A result reaches the site through a pull request, or through a push by the owner of the repository. `.github/workflows/ci.yml` runs on both.
+
+1. The job `test` runs `npm test`, which is the whole test suite.
+2. The same job runs `node bench/cli.mjs validate`. The command checks `data/pricing.json`, `data/plans.json` and every file under `data/results/`.
+3. The same job builds the site with `--strict`.
+4. The job `submitter` runs `scripts/check-pr-results.mjs` on the changed paths of a pull request.
+
+`validate` applies these checks to each result file:
+
+- The schema of `shared/schema.mjs`. It rejects an unknown key, a wrong type and a value out of range.
+- The private data patterns of `shared/privacy.mjs`, on every string of the file.
+- The path. A file must sit at `data/results/<submitter>/<account id>/<run id>.json`, with the three names from inside the file.
+- The run id. No two files may have the same one.
+
+`check-pr-results.mjs` applies these checks to the changed paths:
+
+- Every changed path under `data/results/` sits in the folder of the author of the pull request. So one person cannot file, change or delete runs under the name of another person.
+- The folder names and the file name follow the rules for a submitter, an account id and a run id.
+- A login listed in the repository variable `RESULTS_MAINTAINERS` may change any folder. The check then prints a note.
+
+A pull request from a fork runs the workflow from its own merge commit. So a submitter could edit the check itself. The owner reads the changed files, and a change under `.github/` or `scripts/` in a results pull request is a reason to stop.
+
+After the merge, `.github/workflows/pages.yml` validates the data again and builds the site from the main branch.
+
+The checks cannot show that the numbers in a file are real. A submitter can write a file by hand that passes all of them. The defense is a second submitter on the same plan, and the raw events that every reader can inspect.
+
+## Prices and plan facts
+
+`data/pricing.json` and `data/plans.json` hold every price, every plan price and every claim of a vendor about its plans. This document repeats none of them.
+
+A row is verified by its fields. `source_url` names the page, and it must start with `https://`. `retrieved` is the date of the read. `verified` says how the read was done.
+
+| Value of `verified` | Meaning |
+|---|---|
+| `primary_page` | A person or a tool read the page of the vendor itself. |
+| `search_excerpt` | The value comes from an excerpt in a search result. |
+| `community` | The value comes from a report by a user. |
+| `harness_cross_check` | Price rows only. The cost that a harness reported matched the row. |
+
+The field is optional. A row without it says nothing about how it was read. A claim in a plan row carries its own `quote` and `source_url`.
+
+To check a row, open its `source_url` and compare. The pages of a vendor change, so a mismatch can mean a newer price. A price row applies from its `effective_from` date.
 
 ## Terms of service
 
-The harness uses only the official, unmodified program of each vendor, in a documented non-interactive mode. It does not call private endpoints, read stored credentials or drive a user interface. The owner of each account decides whether to run it. The notes below record what the research found. They are not legal advice.
+The benchmark runs only the program of each vendor itself, in a non-interactive mode of that program. It does not call an endpoint directly, read stored credentials or drive a user interface. The owner of each account decides whether to run it. Each account has a switch `unattended`. `config.example.json` sets it to `false` for every account of every vendor, so the scheduler starts none until the owner changes that.
 
-- Anthropic says of headless use: "the Claude Agent SDK and claude -p still draw from your subscription limits", and the same page says "For now, nothing has changed" (https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan, read 2026-12-17). The words "for now" mean this can change.
-- The Consumer Terms of Anthropic prohibit access "through automated or non-human means, whether through a bot, script, or otherwise". The exception reads: "Except when you are accessing our Services via an Anthropic API Key or where we otherwise explicitly permit it" (https://www.anthropic.com/legal/consumer-terms, read 2026-12-17). The benchmark relies on the documented headless mode as the permitted route. An account owner who reads this differently should not schedule runs.
-- Google: a repository collaborator wrote in issue 2053 of `google-antigravity/antigravity-cli` on 2026-11-30. The advice was to "avoid unattended periodic background polling because each run triggers a live backend quota refresh". The same reply says that GitHub replies cannot change the terms. The research read this issue through a page-extraction tool, not as raw HTML.
-- Nobody read the Antigravity terms page for this project, because the build environment did not open that host. So each account has an `unattended` switch, and the example configuration sets it to `false` for the Antigravity account. The adapter also keeps the number of meter reads low: one read while the meter does not change, three reads when it does.
-- OpenAI: nobody read the terms for this project. The same `unattended` switch applies.
-- xAI: search results report a clause in its consumer terms. The clause limits publication of benchmark results unless the results let others replicate the tests. Nobody read that page first-hand. This repository publishes the code, the tasks and the raw readings, and that is what such a clause asks for.
+The notes below come from an earlier build session, which recorded each quote with its address and read date. Nobody opened the pages again for this version, so each note is [UNVERIFIED]. They are not legal advice.
+
+- Anthropic, headless use. Recorded quote: "the Claude Agent SDK and claude -p still draw from your subscription limits", and from the same page "For now, nothing has changed". Recorded source: https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan, read 2026-12-17. [UNVERIFIED]
+- Anthropic, consumer terms. Recorded quote: access "through automated or non-human means, whether through a bot, script, or otherwise" is prohibited, with the exception "Except when you are accessing our Services via an Anthropic API Key or where we otherwise explicitly permit it". Recorded source: https://www.anthropic.com/legal/consumer-terms, read 2026-12-17. [UNVERIFIED] Whether the documented headless mode is such a permission is for the owner of the account to judge.
+- Google. Recorded: a collaborator of the repository `google-antigravity/antigravity-cli` wrote in issue 2053 to "avoid unattended periodic background polling because each run triggers a live backend quota refresh". The earlier session read the issue through a page extraction tool. [UNVERIFIED] Nobody read the terms page of the product.
+- OpenAI. Nobody read the terms for this project.
+- xAI. Recorded from search results only: the consumer terms limit the publication of benchmark results unless others can repeat the tests. [UNVERIFIED]
 
 ## Facts nobody verified
 
-- Every OpenAI and Google price, plan price and plan multiplier.
-- The step size and the JSON shape of the live Antigravity meter. The adapter parses defensively and refuses output it does not understand.
-- Whether the finer Claude Code usage report truncates or rounds.
-- What the `overageStatus` values of Claude Code mean on an account with usage credits switched on. The field names come from the SDK type definitions. The one live reading was `rejected` with the reason `org_level_disabled`, on an account with overage off. The adapter treats `allowed` and `allowed_warning` as "switched on".
-- Whether each meter is linear over its whole range.
-- How long each meter lags behind usage. The `sample` command measures this on a live account.
-- Whether a push by deploy key counts as repository activity. GitHub disables scheduled workflows in a public repository after 60 days without activity.
+- Whether any meter is linear over its whole range.
+- How long each meter trails the usage. `node bench/cli.mjs sample` measures it on a live account.
+- The display step of each meter, and whether a display rounds or truncates.
+- Whether the task flags of the `claude-code` adapter work as its header describes: a settings file together with `--safe-mode`, the value `default` for `--permission-mode`, and ask rules with `--permission-prompts none`.
+- What the init event of that harness shows as the model for a short family name.
+- What the overage fields of that harness mean on an account with paid overage on.
+- Everything about the live behavior of the `antigravity` and `codex` harnesses: the shape of the meter output, the meaning of the token fields, the sandbox and the permission rules.
+- Whether a deny rule of the `antigravity` harness removes the command tool from the request.
+- Whether the tokens of a sub-agent are inside the token report of a `codex` task unit.
+- The facts in the two worked examples of `docs/ADDING_A_VENDOR.md`.
+- Whether paid credits are spent with no question once a limit is reached. The runner assumes that they are.
+- Whether a push by deploy key keeps the scheduled workflows of a public repository active.
 
 ## How to check the benchmark yourself
 
-1. Run `node --test "tests/*.test.mjs"`. The statistics tests build meters whose true rate is known and check that the bounds contain it.
-2. Run `node bench/cli.mjs validate`. It checks every published result file, the price table and the plan table.
-3. Rebuild the site from the raw result files and compare it with the published site. The site holds no number that is not computed from `data/results/`, `data/pricing.json` and `data/plans.json`.
-4. Read the header of each file in `bench/adapters/`. Compare the flags and settings between vendors.
-5. Read the raw events of a result file. Each unit has its token counts per model, and each reading has the displayed meter values. Recompute a figure by hand with the formulas in `docs/METHODOLOGY.md`.
-6. Run the benchmark on your own account and submit the result. A second submitter is the strongest check there is.
+1. Run `node --test "tests/*.test.mjs"`.
+2. Run `node bench/cli.mjs validate`.
+3. Run `node scripts/simulate.mjs --reps 5 --weeks 8`. It compares the pooled figure with a known truth.
+4. Read the header of each file in `bench/adapters/` and compare it with the table above.
+5. Search the shared code for a branch on a vendor: `grep -rn "vendor ===" shared bench/runner.mjs bench/bracket.mjs`. The command must print nothing.
+6. Take one result file and recompute its figure, as in the worked example.
+7. Build the site from the raw files and compare it with the published site.
+8. Run the benchmark on your own account and submit the result.

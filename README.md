@@ -1,126 +1,179 @@
 # LLM subscription value benchmark
 
-This project measures one thing: how much of the usage meter of a subscription plan a fixed piece of coding work consumes. It reports that per model and per effort setting. It runs by itself once a week and publishes every raw reading to a public page.
+This project measures how much of a subscription plan a fixed set of coding tasks uses. It measures each model and each effort level that you configure, through the coding agent program of the vendor. This document calls that program the harness. The same code path, the same suite and the same arithmetic apply to every vendor.
 
-Results page: https://battlesheep85.github.io/LLM-Subscription-Value-Benchmark/ (it goes live when the owner turns on GitHub Pages for this repository).
+The benchmark runs on your own machine once a week, with your own logins. It writes every reading to a public result file. A static site shows the figures, at `https://<owner>.github.io/LLM-Subscription-Value-Benchmark/` after the owner of the repository switches on GitHub Pages.
 
-## What you get
+## The headline figure
 
-- Percent of plan per standard suite, for each model and effort you configure. This is the headline.
-- API-equivalent dollars per meter point. From that the site computes what a full week and a full month of the plan cost at API list prices.
-- Tier checks. If you hold two plans from one vendor, the site compares the measured ratio with the "5x" or "10x" claim of that vendor. It quotes the claim with its source.
-- Every skipped run, with the reason. The harness skips a run when the account is busy, near its limit, or not logged in to the subscription.
+A plan has one or more windows, such as a weekly limit, and the vendor shows a meter for each. The suite is three small coding tasks. The headline says how many percentage points of a window one suite uses, for one model at one effort level on one account, with a central 95 percent range. Three figures follow from it: the suites that fit in the window, the suites that fit in a month, and the suites per dollar of the plan price. None of them reads an API price, so every vendor gets them in the same way. A second layer prices the tokens of a suite at API list prices. The site shows that layer below the price-free figures, and it never ranks vendors by it.
 
-The benchmark does not measure answer quality or speed, and it does not rank vendors.
+`docs/METHODOLOGY.md` defines each figure and each rule.
 
-## Status on 2026-12-17
+The benchmark does not measure the quality of a model or its speed.
 
-Read this before you trust a number.
+## What ran live and what did not
 
-- The Claude Code path ran end to end against a live subscription, in a cloud sandbox, with a small model.
-- The Codex CLI path and the Antigravity CLI path ran only against fake programs. Those fakes follow the public source code and changelogs of the vendors. The first run on a real account is still to come.
-- Nothing ran on Windows yet.
-- The price table has Anthropic API prices from the Anthropic pricing page. It has no OpenAI or Google prices, because the build environment did not have access to those pages. Until someone adds them with a source, those vendors get meter and token figures and no dollar figures.
+Read this before you trust a number. The date of this status is 2026-12-17.
 
-`docs/AUDIT.md` has the full list of gaps and of differences between vendors.
+- The adapter `claude-code` ran against the live service on Linux in the build session, with one small model. Its present flags for task units ran only against a stand-in program.
+- The adapters `antigravity`, `codex` and `command` ran only against stand-in programs.
+- Nothing ran on Windows.
+- The desktop comparison never ran with a real desktop app.
+- The deploy to GitHub Pages did not run.
+- The folder `data/results/` held no result file on that date.
 
-## How a run works
-
-1. Check that the harness is logged in to the subscription and not to an API key. Where the harness shows it, also check that paid overage is switched off.
-2. Read the meter twice, a few minutes apart. If it moved, something else is using the account, and the harness skips the run.
-3. Run three small coding tasks (explain, fix a bug, add a feature) once for each configured model and effort. Read the meter after each task.
-4. Repeat tasks on one model until the meter steps twice or the run reaches its budget. The default budget is 2 points of a weekly window.
-5. Wait, read the meter a last time, write one JSON result file and push it.
-
-On a whole-percent meter a run uses between 1 and 2 percent of the weekly allowance of that account. `docs/METHODOLOGY.md` explains the arithmetic and why this is the minimum.
+`docs/AUDIT.md` has the full list, and every known difference between the adapters.
 
 ## Quick start
 
-You need Node.js 22 or later and git. You also need the command-line program of each vendor (for example `claude`, `agy` or `codex`), logged in to the subscription.
+You need Node.js 22 or later and git. You also need the harness of each vendor that you measure, logged in with the subscription. The project has no dependencies to install.
 
-```bash
-cp config.example.json bench.config.json
-```
+1. Copy the example configuration. Git ignores `bench.config.json`.
 
-Edit `bench.config.json`: set your public handle, and one account entry per plan login. `docs/CONFIG.md` describes every key.
+   ```bash
+   cp config.example.json bench.config.json
+   ```
 
-```bash
-node bench/cli.mjs doctor
-```
+2. Edit `bench.config.json`. Write your public handle in `submitter`. Keep one entry in `accounts` for each plan login, and delete the others. Replace every placeholder: the text `your-public-handle` and every value that starts with `replace-with`. `docs/CONFIG.md` lists every key.
 
-`doctor` checks each account: the login, the billing mode, and where the meter comes from. Fix what it reports.
+3. Check each account. The command checks the login, the billing mode and the meter. For some adapters a reading of the meter costs one small request.
 
-```bash
-node bench/cli.mjs run --account claude-plan-a --dry-run
-```
+   ```bash
+   node bench/cli.mjs doctor
+   ```
 
-A dry run prints what a run would do. It starts no program and uses no allowance.
+4. Print what a run would do. This command starts no harness and uses no allowance. Its exit code is 1 while a placeholder is left.
 
-```bash
-node bench/cli.mjs run --all
-```
+   ```bash
+   node bench/cli.mjs run --all --dry-run
+   ```
 
-This runs every enabled account and writes result files under `data/results/`. Set `"git": { "publish": true }` in the configuration, and it also commits and pushes them.
+5. Do one run of one account. It uses allowance of the plan.
 
-To schedule the weekly run on Windows, follow `docs/WINDOWS_SETUP.md`. Scripts for Linux and macOS are in `scripts/unix/`.
+   ```bash
+   node bench/cli.mjs run --account <id>
+   ```
+
+The run writes one file to `data/results/<submitter>/<account id>/`. With the default budget, a run moves a weekly whole-percent meter by up to about 3 points. The section "What the budget means" in `docs/METHODOLOGY.md` gives the reason.
+
+Before a run, switch off paid overage for each account in the settings of the vendor. The benchmark stops a run when the harness shows paid overage. It cannot see what a harness does not report.
+
+## One run in short
+
+1. The harness must show a subscription login. A login that bills to an API key ends the run with the status `skipped_auth`.
+2. The idle gate reads the meter, waits 5 minutes and reads again. A meter that moved means other usage, and the run does not start.
+3. Each configured model and effort level does the three tasks once. The benchmark reads the meter after each task.
+4. One of them then repeats the three tasks. It stops at a precision target, at a budget or at another stop rule.
+5. The benchmark waits, reads the meter a last time and writes one JSON result file.
+
+A skipped run also writes a result file, with its status and the reason.
+
+## The weekly schedule
+
+One run gives a wide range on a meter that shows whole percent. The analysis pools up to 8 weekly runs of the same account, and the range narrows over the weeks.
+
+- On Windows, `scripts\windows\Install-BenchTask.ps1` registers a weekly task. `docs/WINDOWS_SETUP.md` has the procedure. Nobody ran it on Windows.
+- On Linux and macOS, `scripts/unix/install-cron.sh` adds a weekly crontab line. Nobody ran that job with a real cron program for this project.
+
+Both run `node bench/cli.mjs run --all --scheduled`. With `--scheduled` the benchmark skips each account that has `"unattended": false`. Every account in `config.example.json` has that value. So the scheduler runs no account until you set `"unattended": true` on it. Read the terms of each vendor first. The owner of an account decides whether a scheduler may use it.
+
+## How results reach the site
+
+1. A run writes its result file after each account.
+2. With `"git": { "publish": true }` the benchmark commits and pushes the file at that point, with the git login of the machine. A push that fails stays as a commit in the checkout, and the next publish sends it.
+3. The workflow `ci.yml` runs the tests, checks the data files and builds the site on every push and pull request.
+4. The workflow `pages.yml` checks the data files again on `main`, builds the site and deploys it. The owner sets the Pages source to "GitHub Actions" once.
+5. The workflow `watchdog.yml` looks at the results once a day. It opens one issue when a series has no scheduled result for 9 days.
+
+GitHub runs no benchmark. A result file that cannot reach the results folder goes to the folder `llm-sub-bench-unsaved`, and the message names the file.
+
+The site has eight parts: the top of the page with the build date and the counts of runs, the plan usage headline, the plan multipliers that vendors claim, the desktop app against the command line, the value at API list prices, the history, the list of runs, and a reading guide with a flag glossary. It sorts by vendor name, then by plan price, then by account label. That order is no ranking. The pages load nothing from another host.
+
+A run flag marks a condition that a reader must know, such as a model with no price row. `shared/flags.mjs` holds the list with one text per flag, and the flag glossary of the site prints it.
+
+Prices and plan facts are in `data/pricing.json` and `data/plans.json`, not in the documents. Each row has a `source_url`, the date `retrieved` and a field `verified` that says how the row was checked. A model with no price row gets every price-free figure and no dollar figure. A plan with no row gets no figure per plan dollar.
+
+## How to submit results
+
+Anyone can run the benchmark on a plan of their own and send the result files. The site lists results by submitter and never pools two submitters in one figure. Nobody can prove a meter reading, so the site shows who submitted each result.
+
+1. Fork the repository. Write your GitHub login in `submitter`.
+2. Run the benchmark. The files go to `data/results/<your login>/<account id>/<run id>.json`.
+3. Check the files.
+
+   ```bash
+   node bench/cli.mjs validate
+   ```
+
+   With a `results_dir` outside the repository, add `--config bench.config.json`.
+
+4. Open a pull request with the result files only.
+
+The pull request goes through these checks: the test suite, the schema of each result file, a scan for private data, the path of each file, and a rule that each changed file is in the folder of the author of the pull request. `docs/AUDIT.md` describes them in the section "Checks on a submitted result".
+
+An account id is public. Choose one that holds no name and no e-mail address.
 
 ## Desktop apps
 
-A desktop app has no command line, and the harness does not automate a user interface. So the `bracket` command works with you. It reads the meter and tells you which task to paste into the app. It waits until you finish, and it reads the meter again. The result goes to the same site with a desktop label. See `docs/METHODOLOGY.md`, section "Desktop apps".
+The benchmark does not drive a desktop app. The command `bracket` reads the meter, prints a folder and a prompt, waits while the app does the task and reads the meter again.
 
 ```bash
-node bench/cli.mjs bracket --account claude-plan-a --task bugfix
+node bench/cli.mjs bracket --account <id> --task bugfix --interactive
 ```
+
+The site shows such a result next to the command-line result of the same account. `docs/WINDOWS_SETUP.md` has the procedure in the section "Measure a desktop app".
 
 ## Other vendors
 
-- Some programs print token counts and a usage figure. You add such a vendor with configuration only, through the `command` adapter. `docs/ADDING_A_VENDOR.md` has worked examples.
-- A vendor that needs more gets one adapter file in `bench/adapters/`.
-- A vendor with no readable meter still works by hand: you type the meter value before and after the run.
+- A harness that prints token counts and has a readable usage figure needs configuration only, through the adapter `command`.
+- A harness that needs more gets one adapter file in `bench/adapters/`.
+- With no readable meter, a person types the meter value before and after the run.
 
-## Other submitters
+`docs/ADDING_A_VENDOR.md` has the adapter contract and two worked examples.
 
-Anyone can run the benchmark on their own plan and send the result files in a pull request. The site lists results per submitter and never mixes submitters in one figure. Nobody can prove a meter reading, so the site shows who submitted each result.
+## Checks you can run
 
-## Checks
+The tests start no vendor program.
 
 ```bash
 node --test "tests/*.test.mjs"
 ```
 
+This command checks the price table, the plan table and every result file.
+
 ```bash
 node bench/cli.mjs validate
 ```
 
-The first command runs the unit tests. The second checks every result file, the price table and the plan table. The same two checks run on every push.
-
-To see the site on your own computer, build it and open `_site/index.html`:
+To look at the site with no real results, write sample data to a folder outside the repository and build from it. Every vendor, plan and price in the sample is invented, and every page carries a sample banner.
 
 ```bash
-node scripts/build-site.mjs --out _site
+node scripts/make-sample-data.mjs --out ../bench-sample
+node scripts/build-site.mjs --data ../bench-sample --out _site
 ```
 
-With no result files yet, `scripts/make-sample-data.mjs` writes simulated results to a folder outside `data/`. The site build then marks every page as sample data.
+Then open `_site/index.html`. The option `--sample-banner` forces the banner for other data.
 
-## What GitHub does
+`scripts/simulate.mjs` runs the real runner and the real analysis against a simulated meter with a known truth. The section "What the simulations showed" in `docs/METHODOLOGY.md` has the results.
 
-GitHub runs no benchmark. The benchmark needs the logged-in programs on your own machine. Three workflows do the rest.
-
-- `ci.yml` runs the tests and the data checks on every push and pull request. On a pull request it also checks that every result file in it is in the folder of the pull request author.
-- `pages.yml` rebuilds the site when results, site code or documents change on `main`.
-- `watchdog.yml` looks at the results once a day. If an account has no result for 9 days, it opens an issue that names the account. It closes the issue when results arrive again.
+```bash
+node scripts/simulate.mjs --reps 5 --weeks 8
+```
 
 ## Documents
 
-- `docs/METHODOLOGY.md`: what is measured and how the numbers are computed.
-- `docs/AUDIT.md`: differences between vendors, unverified facts, known weak points, and notes on terms of service.
-- `docs/CONFIG.md`: the configuration file.
-- `docs/WINDOWS_SETUP.md`: the weekly scheduled task on Windows.
-- `docs/ADDING_A_VENDOR.md`: how to add a vendor.
+| Document | Content |
+|---|---|
+| `docs/METHODOLOGY.md` | What the benchmark measures, one run step by step, the estimator, the pooling rules and the limits. |
+| `docs/AUDIT.md` | How a reviewer checks that no vendor is favored, every difference between the adapters, and a figure recomputed by hand. |
+| `docs/CONFIG.md` | Every key of the configuration file. |
+| `docs/ADDING_A_VENDOR.md` | The adapter contract and worked examples. |
+| `docs/WINDOWS_SETUP.md` | The weekly task on Windows, and the cron job on Linux and macOS. |
 
 ## Who wrote this
 
-Claude, an Anthropic model, wrote the harness for the repository owner. The owner asked for a design that favors no vendor. `docs/AUDIT.md` lets other people and other models check that.
+Claude, an AI model of Anthropic, wrote the code and the documents for the owner of the repository. Anthropic is one of the vendors that the benchmark measures. That is a conflict of interest. The owner asked for a design that favors no vendor, and `docs/AUDIT.md` says how other people and other models can check that.
 
 ## License
 

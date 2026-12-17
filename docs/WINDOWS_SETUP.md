@@ -1,178 +1,364 @@
 # Windows setup
 
-This page sets up a Windows virtual machine that runs the benchmark once a week by itself. The benchmark runs on your own machine because it needs the vendor programs, logged in to your subscriptions. GitHub only tests the code, builds the site and watches for missing results.
+This page has the procedures for a Windows machine that runs the benchmark once a week. The benchmark runs on your own machine, because it needs the harness of each vendor with your subscription login. A harness is the coding agent program of a vendor. GitHub tests the code, builds the site and watches for missing results. GitHub runs no benchmark.
 
-The author of the scripts on this page had no Windows machine. Nobody ran them before release. Report anything that fails.
+Nobody ran any step of this page on Windows. The author of the scripts had no Windows machine. Report each step that fails.
 
-## 1. Install Node.js and git
+Each step carries one of two marks.
 
-1. Install Node.js 22 or later from nodejs.org. Check in a new PowerShell window: `node --version`.
+| Mark | Meaning |
+|---|---|
+| [NOT RUN] | Nobody ran this step for this project, on any system. |
+| [LINUX] | The command ran on Linux with stand-in programs in place of the vendor programs. Nobody ran it on Windows. |
 
-2. Install Git for Windows. Check: `git --version`.
+A line with the mark [UNVERIFIED] says what the program of a vendor does. No data file of this repository holds a source for such a line. Check it in the documentation of the vendor before you rely on it.
 
-3. Set your git name and e-mail for commits. Make sure that `git push` to the repository works from this machine without a prompt. The benchmark pushes result files with this login.
+The page names adapters in alphabetical order: `antigravity`, `claude-code`, `codex`, `command`.
 
-For the push login, GitHub offers two narrow choices. One is a deploy key with write access to this one repository. The other is a fine-grained personal access token, limited to this repository, with "Contents: write".
+## Before you start
 
-A deploy key has no expiry date. A fine-grained token expires (at most 366 days, unless you choose no expiry). After that, publishing stops while runs go on. The watchdog (section 9) notices that.
+You need these things.
 
-## 2. Clone the repository
+- A Windows user account that stays logged on. The scheduled task runs only while that user is logged on.
+- One subscription login for each account that you want to measure.
+- A GitHub login that can push to the repository, if the machine publishes its results.
 
-```powershell
-git clone https://github.com/<owner>/LLM-Subscription-Value-Benchmark.git C:\bench\LLM-Subscription-Value-Benchmark
-cd C:\bench\LLM-Subscription-Value-Benchmark
-npm test
-```
+Read the terms of each vendor before a scheduler runs its account. The owner of an account decides that. Every account in `config.example.json` has `"unattended": false`, so the scheduler starts no account until you change the value. The section "Terms of service" in `docs/AUDIT.md` has notes on this subject. All of them are [UNVERIFIED].
 
-Use a path without spaces. Keep the checkout on branch `main`: the scheduled script pulls `main` and the benchmark pushes to it.
+## Install Node.js and git
 
-## 3. Install the vendor programs
-
-Install the command-line program of each vendor as that vendor documents it, as the Windows user that runs the benchmark. The Antigravity CLI README gives this PowerShell install line: `irm https://antigravity.google/cli/install.ps1 | iex` (README.md in https://github.com/google-antigravity/antigravity-cli at commit d7df0f3, read 2026-12-17). Use the unmodified program of the vendor itself. The benchmark never reads credential files or keyrings. It only runs the program.
-
-## 4. One login per account
-
-Each account in `bench.config.json` is one plan login. The way to keep two logins apart differs by program. The header comment of each adapter and `docs/CONFIG.md` describe it.
-
-### Claude Code: one folder per account
-
-Give each Claude account its own folder through `config_dir`. The adapter passes it to the program as `CLAUDE_CONFIG_DIR`. Keep these folders outside the repository.
-
-```powershell
-mkdir C:\llm-bench-homes\claude-plan-a
-$env:CLAUDE_CONFIG_DIR = 'C:\llm-bench-homes\claude-plan-a'
-claude
-```
-
-Sign in with the subscription of that account inside the program (`/login`), then close it. Repeat with a second folder for a second account. Then set `"config_dir": "C:/llm-bench-homes/claude-plan-a"` on the account. Nobody verified on Windows that the program keeps the login inside that folder and not somewhere shared. `node bench/cli.mjs doctor` shows which login each account uses. Check that two accounts do not show the same plan state.
-
-### Codex CLI: one folder per account
-
-Same idea with `config_dir`, which the adapter passes as `CODEX_HOME`. The folder must exist.
-
-### Antigravity CLI: one Windows user per Google account
-
-The Antigravity CLI keeps its settings under `~/.gemini` in the profile of the user. It keeps its login in the operating system keyring (on Windows, the Credential Manager), with a file fallback. Its changelog names no variable that moves the configuration folder (CHANGELOG.md in https://github.com/google-antigravity/antigravity-cli at commit d7df0f3, version 1.5.32, read 2026-12-17). So one Windows user holds one Google login.
-
-For a second Google account, create a second Windows user on the same machine and sign in as that user. Clone the repository again under that user, and set up a separate `bench.config.json` and scheduled task there. The default task name carries the Windows user name, so the tasks do not collide.
-
-Nobody verified these points: the exact place of the token file that the fallback uses, that two Windows users on one machine keep fully separate Antigravity logins, and that a scheduled task in a locked session can read the Credential Manager login. To check, run `agy login --status` (exit code 0 when signed in) and `node bench/cli.mjs doctor` as each user.
-
-The benchmark runs one account at a time on a machine (it holds a lock in the temporary folder of the user). Two Windows users with tasks at the same time could still overlap. Give them different days or hours.
-
-## 5. Configuration
-
-```powershell
-copy config.example.json bench.config.json
-notepad bench.config.json
-```
-
-Set `submitter` to your GitHub login. A pull request check accepts result files only under `data/results/<your login>/`. Add one account per login. Set `"git": { "publish": true }` when you want results pushed. `docs/CONFIG.md` describes every key.
-
-## 6. Turn off paid overage on every test account
-
-Each vendor lets a plan continue past its limit on paid credits. If that is on, a run near the limit can bill money, and the meter reading is wrong. A scheduled run has nobody to ask. Anthropic says of the non-interactive mode: "Claude Code never asks for consent. When a Fable request there would bill to usage credits, Claude Code bills it without asking." (https://code.claude.com/docs/en/model-config#fable-and-usage-credits, read 2026-12-17). Turn paid overage off on every account you measure, in the settings of the vendor itself:
-
-- Claude: usage credits (earlier name: extra usage). `/usage-credits` in Claude Code opens the claude.ai usage settings. There you can turn them off.
-
-- Antigravity: the AI credits setting. In the CLI it is `Use AI Credits` in `/config`. The plan text calls it "Enable AI credit overages".
-
-- ChatGPT and Codex: credits bought under Settings, Usage. Turn off auto-reload where your plan offers it. These names come from a search summary. Nobody verified them.
-
-The benchmark has three guards of its own. A run stops when it reaches its budget, and it stops when any window shows 85 percent used. A run does not start while the harness shows that paid overage is switched on. The Claude Code adapter can see that state, and the Antigravity adapter can see the AI credits setting. The Codex adapter can see only a credit balance that falls, which is after the fact. `doctor` reports what each adapter sees. Turning overage off is still your job.
-
-If you must keep overage on, set `"allow_overage_enabled": true` on the account. The run then starts, and it stops after the first task that used paid overage. That task can cost money.
-
-## 7. Check, then one manual run
-
-```powershell
-node bench/cli.mjs doctor
-node bench/cli.mjs run --all --dry-run
-node bench/cli.mjs run --all
-```
-
-`doctor` checks each login, the billing mode and the meter. Fix everything it reports. The dry run prints what each account would run. It starts no program and uses no allowance. The last command is a real run. It takes a while and writes files under `data/results/`.
-
-## 8. Install the scheduled task
-
-In a normal (not elevated) PowerShell window, as the user that owns the logins:
-
-```powershell
-.\scripts\windows\Install-BenchTask.ps1 -Day Sunday -Time 03:17
-Start-ScheduledTask -TaskName "LLM-Subscription-Benchmark-$env:USERNAME"
-```
-
-The task runs `scripts\windows\Run-Bench.ps1`. That script pulls `main` (fast-forward only) and runs `node bench/cli.mjs run --all --scheduled`. It appends the output to `logs\bench-<date>.log`, keeps the newest 20 logs and returns the exit code of the benchmark. Task Scheduler shows that code as "Last Run Result".
-
-Task settings: start as soon as possible after a missed start (Windows waits about 10 minutes first). Also: wake the computer, run on battery, one instance at a time, stop after 6 hours.
-
-The task runs only while you are logged on. Lock the screen, but do not sign out. The other mode, "Run whether user is logged on or not", would store your Windows password in Task Scheduler. It would also run without a desktop session.
-
-Desktop apps cannot run there, and a login kept in the Credential Manager may not open. The "do not store password" variant has no network access. That is why the script does not use either.
-
-To remove the task: `.\scripts\windows\Uninstall-BenchTask.ps1`.
-
-If PowerShell refuses to run the scripts, run them with `powershell -ExecutionPolicy RemoteSigned -File <script>` or change the policy for your user. The task itself starts PowerShell with `-ExecutionPolicy RemoteSigned`.
-
-## 9. Keep the machine awake and its clock right
-
-- Set the virtual machine never to sleep while plugged in (Settings, System, Power). "Wake the computer" can only wake the guest. If the Linux host is off or asleep, the guest does not exist. Keep the host on at the scheduled time, or have it wake itself. A systemd timer with `WakeSystem=true` does this, but only in the system service manager.
-
-- Keep the clock synced (Settings, Time and language, Date and time, Sync now). Result files carry timestamps, and the meter windows reset by the clock of the vendor.
-
-- The workflow `.github/workflows/watchdog.yml` checks the results from GitHub every day. It acts when an account has no result for 9 days, or only skipped or failed runs for more than 14 days. Then it opens one issue that names the account and lists what to check. It closes the issue when results arrive again.
-
-## 10. When a login expires
-
-The run for that account ends as `skipped_auth` and the result file says so. The watchdog issue lists it after two weeks. The log on the machine shows it at once.
-
-1. Log in to Windows as the user that runs the task.
-2. Sign in again with the program of the vendor (for Claude, with `CLAUDE_CONFIG_DIR` set to the folder of the account, as in section 4).
-3. Run `node bench/cli.mjs doctor`.
-4. Run `node bench/cli.mjs run --account <id>` once, or wait for the next scheduled run.
-
-## 11. Desktop comparison (bracket mode)
-
-The scripts here do not drive a desktop app, because that would mean automating its user interface. Instead, `node bench/cli.mjs bracket --account <id>` reads the plan meter and prepares a work folder. Then it waits while the app does the task, and reads the meter again. The scheduler of the app itself can start the task, so this also runs unattended.
-
-The work folder is `<work_dir>\desktop\<account id>\<task>`, with `work_dir` from `bench.config.json` (`docs/CONFIG.md`). Bracket resets it before each run and prints the prompt. After its idle check, it waits up to `desktop.wait_minutes` (default 30) for activity in that folder. It stops when the folder stays quiet for 90 seconds.
-
-### Pairing with the scheduled task of the app
-
-1. Register a second Windows task for the bracket, at a time when the weekly benchmark does not run:
+1. [NOT RUN] Install Node.js, version 22 or later.
+2. [NOT RUN] Install git.
+3. [NOT RUN] Open a new PowerShell window and check both programs.
 
    ```powershell
-   .\scripts\windows\Install-BenchTask.ps1 -BracketAccount claude-plan-a -Day Wednesday -Time 03:17
+   node --version
+   git --version
    ```
 
-2. In the desktop app, create a scheduled task in the same work folder, with the prompt that bracket prints. Set it to weekly on the same day, 20 minutes after the bracket task. The bracket first checks for 5 to 15 minutes that the account is idle (default `idle` settings). The task of the app must not start during that check.
-3. Set `desktop.wait_minutes` to 45 or more for that account, so the wait covers the 20-minute gap and the run of the app.
+4. [NOT RUN] Give git a name and an e-mail address for commits. Both go into the public history of the repository, so choose values that you want to publish.
+5. [NOT RUN] Give git a login that can push to this one repository with no prompt. The benchmark pushes result files with that login. It reads no credential of its own.
 
-These facts about Claude Desktop local scheduled tasks are verified (https://code.claude.com/docs/en/desktop-scheduled-tasks.md, read 2026-12-17):
+A login for git can expire. Publishing then stops while runs go on. Each result file stays in the checkout, and the next publish that works sends it. The watchdog reports the gap (section "Keep the machine ready").
 
-- They need Claude Desktop 1.1.5368 or later.
+## Get the repository
 
-- A local task "only fires while the app is open and your computer is awake".
+1. [NOT RUN] Clone the repository to a path with no spaces.
 
-- Schedules include "Weekly", and a custom cron expression of at most once per hour in the form.
+   ```powershell
+   git clone https://github.com/<owner>/LLM-Subscription-Value-Benchmark.git C:\bench\LLM-Subscription-Value-Benchmark
+   cd C:\bench\LLM-Subscription-Value-Benchmark
+   ```
 
-- Each task starts a few minutes after its time, by a fixed offset.
-- "If your computer sleeps through a scheduled time, the run is skipped". Desktop makes one catch-up run for the most recent missed time.
-- Each run is a fresh session.
+2. [LINUX] Run the tests. They start no vendor program.
 
-- A run stalled on a permission prompt waits until you answer it in that session. So allow file edits in that folder for the task.
-- "If a task's model requires usage credits on your plan, Desktop can skip its runs".
+   ```powershell
+   npm test
+   ```
 
-Keep the app open and signed in to the same account as the command-line login in `config_dir`.
+3. Keep the checkout on the branch `main`. The scheduled script pulls `main`, and the benchmark pushes to the branch that `git.branch` names (default `main`). On another branch the benchmark writes the result files and pushes nothing.
 
-Cloud scheduled tasks and Cowork scheduled tasks run on the servers of the vendor, not in this folder, so bracket cannot see them. Use a local task.
+## Install the harness of each vendor
 
-A search summary says that the Antigravity desktop app has a scheduler that its changelog calls Automations (earlier name: Scheduled Tasks). Nobody verified this. Nobody could open its documentation when this page was written. So how it picks a folder, what happens to missed runs and whether it needs the app open are not verified.
+1. [NOT RUN] Log on as the Windows user that runs the benchmark.
+2. [NOT RUN] Install the harness of each vendor as the vendor documents it. Install the program of the vendor itself, with no changes.
+3. [NOT RUN] Check that PowerShell finds each program by its name. If it does not, write the full path in the account key `command` (`docs/CONFIG.md`).
 
-The ChatGPT and Codex desktop app has scheduled tasks too. Nobody could open its page (https://developers.openai.com/codex/app/automations) either. Pair them the same way and check the documentation of the app first. Without an app scheduler, run `node bench/cli.mjs bracket --account <id> --interactive`. Then start the task in the app by hand and press Enter at the end.
+Two adapters refuse old versions of their harness. The table "Differences between the adapters" in `docs/AUDIT.md` has the version numbers. `doctor` prints the version that it found.
 
-A desktop unit records billing as `unknown`. The benchmark reads the meter through the command-line program, and nothing shows how the vendor billed the app itself.
+The benchmark reads no credential file and no keyring. It only starts the harness.
+
+## Make one login per account
+
+Each account in `bench.config.json` is one plan login. The adapters keep two logins apart in different ways.
+
+### Adapter `antigravity`
+
+This adapter refuses the key `config_dir`. One Windows user holds one login.
+
+1. [NOT RUN] Log on as the Windows user for this account.
+2. [NOT RUN] Start the harness once and sign in with the subscription. The adapter names the command `agy login` for this step. [UNVERIFIED]
+3. [NOT RUN] For a second account, create a second Windows user. Clone the repository again as that user, and write a separate `bench.config.json` there.
+
+Nobody verified that two Windows users on one machine keep separate logins for this harness. Nobody verified that a scheduled task in a locked session can read the login. [UNVERIFIED]
+
+### Adapter `claude-code`
+
+The adapter passes the key `config_dir` to the harness as the environment variable `CLAUDE_CONFIG_DIR`.
+
+1. [NOT RUN] Make one folder per account, outside the repository.
+
+   ```powershell
+   mkdir C:\llm-bench-homes\plan-a
+   ```
+
+2. [NOT RUN] Start the harness once with that variable, and sign in with the subscription of the account. The adapter names the command `/login` for this step. [UNVERIFIED]
+
+   ```powershell
+   $env:CLAUDE_CONFIG_DIR = 'C:\llm-bench-homes\plan-a'
+   claude
+   ```
+
+3. [NOT RUN] Close the harness. Write `"config_dir": "C:/llm-bench-homes/plan-a"` on the account.
+
+Nobody verified on Windows that the harness keeps the login inside that folder. [UNVERIFIED]
+
+### Adapter `codex`
+
+The adapter passes the key `config_dir` to the harness as the environment variable `CODEX_HOME`. The folder must exist, or `doctor` reports a problem.
+
+1. [NOT RUN] Make one folder per account, outside the repository.
+2. [NOT RUN] Start the login of the harness once with that variable. The adapter names the command `codex login` for this step. [UNVERIFIED]
+
+   ```powershell
+   mkdir C:\llm-bench-homes\plan-b
+   $env:CODEX_HOME = 'C:\llm-bench-homes\plan-b'
+   codex login
+   ```
+
+3. [NOT RUN] Write `"config_dir": "C:/llm-bench-homes/plan-b"` on the account.
+
+### Adapter `command`
+
+This adapter has no login rule of its own. The block `env` of the account sets and removes environment variables for the harness. `docs/ADDING_A_VENDOR.md` has two worked examples.
+
+### Two logins on one machine
+
+The benchmark runs one account at a time. It holds a lock file in the temporary folder of the system. Two Windows users can have two temporary folders, so their tasks can overlap. Give the two tasks different days or hours.
+
+## Write the configuration
+
+1. [NOT RUN] Copy the example file.
+
+   ```powershell
+   copy config.example.json bench.config.json
+   notepad bench.config.json
+   ```
+
+2. Write your GitHub login in `submitter`. A pull request check accepts result files only in `data/results/<your login>/`.
+3. Write one entry per plan login under `accounts`. Delete the entries that you do not need.
+4. Replace every placeholder. The text `your-public-handle` and every value that starts with `replace-with` are placeholders. A run does not start an account that still has one.
+5. Choose an account id that holds no name and no e-mail address. The site publishes the id.
+6. Write `"git": { "publish": true }` if the machine pushes its results.
+7. Write `"unattended": true` on each account that the scheduler has your permission to run.
+
+`docs/CONFIG.md` lists every key, its default and the checks at load time. A key that the loader does not know stops the program with a message.
+
+## Switch off paid overage
+
+Paid overage means that a plan continues past its limit on paid credits. A run near a limit can then bill money, and a scheduled run has nobody to ask.
+
+1. [NOT RUN] Open the usage or billing settings of each vendor.
+2. [NOT RUN] Switch off paid overage, extra credits and automatic top-up for each account that you measure.
+3. [LINUX] Run `node bench/cli.mjs doctor`. A line with the word PROBLEM names an account where the harness shows paid overage.
+
+The benchmark has guards of its own.
+
+- A run stops when it reaches its budget of points (`budget.max_pp`).
+- A run does not start when a window shows 85 percent used or more (`budget.stop_at_used_pp`).
+- A run does not start while a reading shows paid overage in use.
+- A run does not start while a reading shows that paid overage is on, unless the account has `"allow_overage_enabled": true`.
+
+The adapters `antigravity`, `claude-code` and `codex` report whether paid overage is on, where the harness shows it. The adapter `command` reports nothing about paid overage. For the adapter `antigravity` the key `allow_overage_enabled` has no effect: the login check refuses the run first.
+
+With `"allow_overage_enabled": true` a run starts with paid overage on. It stops after the first task or reading that shows paid overage in use. That task can cost money.
+
+The guards read what the harness reports. If a harness reports nothing, the guards see nothing. To switch off paid overage is your job.
+
+## Check the setup and do one run by hand
+
+1. [LINUX] Check each account.
+
+   ```powershell
+   node bench/cli.mjs doctor
+   ```
+
+   `doctor` prints the harness version, the billing mode, the source of the meter and each window. Correct each line that starts with PROBLEM or FAIL. For some adapters each reading of the meter costs one small request, and `doctor` says so.
+
+2. [LINUX] Print the plan of a run. This command starts no harness and uses no allowance. It ends with exit code 1 while a placeholder is left.
+
+   ```powershell
+   node bench/cli.mjs run --all --dry-run
+   ```
+
+3. [LINUX] Do one real run of one account. It uses allowance of the plan.
+
+   ```powershell
+   node bench/cli.mjs run --account <id>
+   ```
+
+   The run first waits for a quiet meter, 5 to 15 minutes with the default settings. It writes one file in `data/results/<submitter>/<account id>/`. With `git.publish` it commits and pushes that file.
+
+4. [LINUX] Check the data files.
+
+   ```powershell
+   node bench/cli.mjs validate
+   ```
+
+A run does not start while the harness cannot confirm that the login bills to the subscription. `doctor` reports that case as a PROBLEM. The account key `allow_billing_unknown` accepts the unknown, and each result then carries the flag `billing_unconfirmed`. Write that key only after you checked the billing page of the vendor.
+
+`--account` runs an account even when it has `"enabled": false`. `--all` runs each account with `"enabled": true`. Only `--scheduled` looks at `unattended`.
+
+## Install the weekly task
+
+1. [NOT RUN] Open a PowerShell console window with no administrator rights, as the user that owns the logins.
+2. [NOT RUN] Register the task.
+
+   ```powershell
+   .\scripts\windows\Install-BenchTask.ps1 -Day Sunday -Time 03:17
+   ```
+
+3. [NOT RUN] Start the task once by hand and read the log (section "Read the log of a scheduled run").
+
+   ```powershell
+   Start-ScheduledTask -TaskName "LLM-Subscription-Benchmark-$env:USERNAME"
+   ```
+
+If PowerShell refuses to run the script, start it in this way. [NOT RUN]
+
+```powershell
+powershell -ExecutionPolicy RemoteSigned -File .\scripts\windows\Install-BenchTask.ps1
+```
+
+`Install-BenchTask.ps1` has these parameters.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `-Day` | `Sunday` | Day of the week. |
+| `-Time` | `03:17` | Start time in local time, 24 hours, `HH:mm`. |
+| `-RepoPath` | two folders above the script | The repository folder. |
+| `-TaskName` | `LLM-Subscription-Benchmark-<user name>` | Name in Task Scheduler. |
+| `-BracketAccount` | none | Register a desktop comparison for this account in place of the weekly run. |
+| `-TimeLimitHours` | 24 | Task Scheduler stops the task after this time. The range is 1 to 72. |
+
+The task runs `scripts\windows\Run-Bench.ps1`. That script does four things.
+
+1. It pulls `main` with `git pull --ff-only`. After a pull that fails, the run continues with the code in the folder.
+2. It runs `node bench/cli.mjs run --all --scheduled`.
+3. It appends the output to `logs\bench-<date>.log` and keeps the 20 newest log files.
+4. It returns the exit code of the benchmark to Task Scheduler.
+
+`--scheduled` skips each account with `"unattended": false` and writes one log line for it.
+
+The script registers the task with these settings: start after a missed start, wake the computer, run on battery, one instance at a time. The task runs as the user who registers it, and only while that user is logged on. The header of `Install-BenchTask.ps1` gives the reasons.
+
+Choose `-TimeLimitHours` above the sum of the time limits of your accounts. One account takes up to `budget.max_minutes` (default 120), plus the idle check and the waits. The benchmark publishes after each account, so a stop loses at most the account that was running.
+
+The script looks for a PowerShell console program when you start it from another host, such as an editor. Nobody tested that part, a repository at the root of a drive, or the time limit.
+
+## Keep the machine ready
+
+1. [NOT RUN] Lock the screen when you leave. Do not sign out: the task runs only while the user is logged on.
+2. [NOT RUN] Set the machine to stay awake while it has mains power. The task asks Windows to wake the computer. On a virtual machine that works only while the host is on.
+3. [NOT RUN] Keep the clock in sync. Result files carry times, and a window resets by the clock of the vendor.
+4. [NOT RUN] Log on again after each restart of the machine.
+
+The workflow `.github/workflows/watchdog.yml` checks the results on `main` once a day. It reports a series whose newest scheduled run is older than 9 days. It also reports a series with only skipped or failed runs for more than 14 days. It opens one issue with the label `watchdog`, and it closes the issue when every series has a recent result again. The header of the workflow names one assumption that nobody verified.
+
+## Read the log of a scheduled run
+
+The log is `logs\bench-<date>.log` in the repository folder. Task Scheduler shows the exit code as the last run result.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Each account wrote its result file, and each publish worked. A skipped run counts here: it writes a result file with its status. |
+| 1 | An account did not start, an account failed with an error, a result file did not reach the results folder, or a publish failed. The code is also 1 when another run held the lock, and when `git` or `node` was not on the path. |
+
+The log shows these cases.
+
+- A second run started while one was active. The second run stops at once. The message gives the process number and the start time of the first run.
+- An earlier run left a lock file. The benchmark removes the file when its process is gone, or when the file is older than 36 hours.
+- A result file did not reach the results folder. The benchmark writes it to the folder `llm-sub-bench-unsaved`, in `work_dir` or in the temporary folder of the system. The message names the file.
+- A push failed. The commit stays in the checkout, and the next publish sends it.
+
+Ctrl-C stops a run and the harness that it started. A stop by Task Scheduler cannot be caught by the benchmark, so a harness can stay active after it. Nobody tested a stop on Windows.
+
+## Renew a login
+
+A run of an account with no valid login ends with the status `skipped_auth`. The log shows that at once, and the watchdog reports the account after 14 days.
+
+1. [NOT RUN] Log on to Windows as the user that runs the task.
+2. [NOT RUN] Sign in again with the harness, as in "Make one login per account".
+3. [LINUX] Run `node bench/cli.mjs doctor --account <id>`.
+4. [LINUX] Run `node bench/cli.mjs run --account <id>`, or wait for the next scheduled run.
+
+## Measure a desktop app
+
+The benchmark does not drive a desktop app, because it does not automate a user interface. The command `bracket` reads the meter before and after the app does one task.
+
+### By hand
+
+1. [LINUX] Start the command. The task is `explain`, `bugfix` or `feature`. The default is `bugfix`.
+
+   ```powershell
+   node bench/cli.mjs bracket --account <id> --task bugfix --interactive
+   ```
+
+2. Wait for the checks. They are the checks of a normal run: login, billing, paid overage, a quiet meter and the limit of 85 percent.
+3. Read the folder and the prompt that the command prints.
+4. [NOT RUN] Open that folder in the desktop app, in its agent mode, and give it the prompt.
+5. [NOT RUN] Press Enter in the PowerShell window when the app has finished.
+
+The command then reads the meter twice and writes a result of the kind `desktop_bracket`.
+
+### With a timer in place of the Enter key
+
+Without `--interactive` the command waits by itself. It waits up to `desktop.wait_minutes` (default 30) for activity in the work folder. It ends the wait when the folder has been quiet for 90 seconds. If nothing happens in the folder, the result has the status `error`.
+
+1. [NOT RUN] Register a second task, at a time when the weekly run is not active.
+
+   ```powershell
+   .\scripts\windows\Install-BenchTask.ps1 -BracketAccount <id> -Day Wednesday -Time 03:17
+   ```
+
+2. [NOT RUN] Start the same task in the desktop app after the checks of the command have passed, by hand or with a scheduler of the app. The checks take 5 to 15 minutes with the default `idle` settings. The app must not start the task during the checks, or the command skips the run.
+3. [NOT RUN] Raise `desktop.wait_minutes` so that it covers the gap and the task of the app.
+
+Nobody checked for this project which desktop app has a scheduler, or how such a scheduler behaves. [UNVERIFIED] Read the documentation of the app for three points: whether the app must be open, what happens after a missed start, and whether a run waits at a permission prompt.
+
+### Facts about the command
+
+- The work folder is `<work_dir>\desktop\<account id>\<task>`. Without the key `work_dir` it is in the folder `.llm-sub-bench` of your home folder. The command resets the folder before each measurement.
+- The command reads the meter through the command-line harness of the same account. So the app and the harness must have the same login.
+- The result records the billing of the desktop task as `unknown`. Nothing shows the benchmark how the vendor billed the app.
+- Only the adapter `claude-code` looks for token counts of a desktop session. For each other adapter the result has meter movement only, with the flag `no_token_report`.
+- The keys `desktop.adapter`, `desktop.model` and `desktop.effort` set the labels of the result. The options `--surface`, `--model` and `--effort` do the same for one measurement.
+- `--no-save` measures and writes no file. `bracket` has no dry run.
+- The budget of points does not apply. A bracket measures one task.
+
+The desktop bracket never ran with a real desktop app.
+
+## Remove the task
+
+1. [NOT RUN] Remove the weekly task.
+
+   ```powershell
+   .\scripts\windows\Uninstall-BenchTask.ps1
+   ```
+
+2. [NOT RUN] For a desktop comparison task, pass the name that `Install-BenchTask.ps1` printed.
+
+   ```powershell
+   .\scripts\windows\Uninstall-BenchTask.ps1 -TaskName <name>
+   ```
+
+The script keeps the result files and the logs.
 
 ## Linux and macOS
 
-`scripts/unix/install-cron.sh [day 0-6] [HH:MM]` adds a weekly crontab line that runs `scripts/unix/run-bench.sh`. That script does the same as `Run-Bench.ps1`. `install-cron.sh --remove` takes the line out. cron skips a run when the computer sleeps or is off. On a laptop, a systemd user timer with `Persistent=true` catches up on missed runs instead. A macOS launchd agent with `StartCalendarInterval` also does. These scripts set up neither.
+The scripts are in `scripts/unix/`. The test of `install-cron.sh` runs with a stand-in for the `crontab` command. Nobody ran the job with a real cron program for this project.
+
+1. [NOT RUN] Add a weekly line to the crontab of the current user. The day is 0 to 6, and 0 is Sunday. The defaults are Sunday and 03:17.
+
+   ```
+   scripts/unix/install-cron.sh 0 03:17
+   ```
+
+2. [NOT RUN] Run the script again after you install a harness in a new folder. The script writes your `PATH` of that moment into the crontab line, and the job finds each harness through it.
+3. [NOT RUN] To take the line out, run `scripts/unix/install-cron.sh --remove`.
+
+The job runs `scripts/unix/run-bench.sh`. That script does the same four things as `Run-Bench.ps1`, and it writes its log to `logs/bench-<date>.log`. The path of the repository must have no spaces.
+
+The header of `install-cron.sh` says that cron skips a run while the computer is asleep or off. It names two tools that catch a missed run: a systemd timer with `Persistent=true` and a launchd agent on macOS. The scripts of this repository configure neither.
+
+On Linux and macOS the signals SIGINT, SIGTERM and SIGHUP stop a run and the harness that it started. SIGKILL does not.

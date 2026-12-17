@@ -691,18 +691,34 @@ test('pooling: a run that disagrees with the others is left out and listed', () 
   assert.deepEqual(w.dropped_run_ids, [odd.run_id])
   assert.equal(w.n_runs + w.spare_run_ids.length, 5)
   assert.ok(w.pp_per_suite.lo <= 3 && 3 <= w.pp_per_suite.hi)
-  // When the latest run is the odd one, it stands alone and is reported as a change: the
-  // data cannot tell a new allowance from outside usage, and the next run settles it.
+  // When the latest run is the odd one, it stands alone. The data cannot tell a new
+  // allowance from outside usage during that run, so it is a possible change, not a clear
+  // one, and the next run settles it.
   const odd6 = mk(6, { rates: { p1: 0.3, p2: 12 } })
   const s2 = summarize([...good, odd6], PRICING, PLANS)
   const w2 = s2.series[0].cells.find(c => c.model === 'p2').windows.weekly
   assert.deepEqual(w2.run_ids, [odd6.run_id])
-  assert.equal(w2.rate_changed, true)
+  assert.equal(w2.rate_changed, false)
+  assert.equal(w2.possible_change, true)
+  assert.equal(w2.change.clear, false)
   assert.equal(w2.change.since_run_id, odd6.run_id)
   assert.deepEqual(w2.change.earlier_run_ids, good.map(r => r.run_id))
   assert.deepEqual(w2.dropped_run_ids, [])
   assert.ok(w2.change.ratio.lo <= 4 && 4 <= w2.change.ratio.hi, JSON.stringify(w2.change.ratio))
   assert.ok(w2.pp_per_suite.lo <= 12 && 12 <= w2.pp_per_suite.hi)
+  // A second run at the new rate makes it a clear change.
+  const s3 = summarize([...good, odd6, mk(7, { rates: { p1: 0.3, p2: 12 } })], PRICING, PLANS)
+  const w3 = s3.series[0].cells.find(c => c.model === 'p2').windows.weekly
+  assert.equal(w3.rate_changed, true)
+  assert.equal(w3.change.since_run_id, odd6.run_id)
+  assert.equal(w3.n_runs + w3.spare_run_ids.length, 2)
+  // A next run back at the old rate makes week 6 an odd run, and nothing changed.
+  const s4 = summarize([...good, odd6, mk(7)], PRICING, PLANS)
+  const w4 = s4.series[0].cells.find(c => c.model === 'p2').windows.weekly
+  assert.equal(w4.rate_changed, false)
+  assert.equal(w4.possible_change, false)
+  assert.deepEqual(w4.dropped_run_ids, [odd6.run_id])
+  assert.ok(w4.pp_per_suite.lo <= 3 && 3 <= w4.pp_per_suite.hi)
 })
 
 test('pooling: a change of rate too small for one run to show is found by groups of runs', () => {
@@ -745,8 +761,9 @@ test('pooling: a change of rate too small for one run to show is found by groups
   // p1 cannot show the change on its own. It takes the cut from p2, because a change of
   // allowance moves every model of the plan.
   const p1 = s.cells.find(c => c.model === 'p1').windows.weekly
-  assert.equal(p1.rate_changed, false)
   assert.equal(p1.cut_at, after[0].started_at)
+  assert.equal(p1.pending_change, null)
+  if (p1.change) assert.equal(p1.change.since, after[0].started_at)
   assert.ok([...p1.run_ids, ...p1.spare_run_ids].every(id => after.some(r => r.run_id === id)))
   assert.ok(p1.pp_per_suite_max >= 0.42)
   if (p1.pp_per_suite) assert.ok(p1.pp_per_suite.lo <= 0.42 && 0.42 <= p1.pp_per_suite.hi)
@@ -756,6 +773,81 @@ test('pooling: a change of rate too small for one run to show is found by groups
   const old = s2.cells.find(c => c.model === 'p1')
   assert.equal(old.in_latest_run, false)
   assert.equal(old.windows.weekly.predates_change, after[0].started_at)
+})
+
+// Like the runner: each week one model is the repeated one and gets a sharp figure. The
+// other runs one small suite, which fits almost any rate.
+function rotatingRuns({ weeks, factorFrom = Infinity, factor = 1, outside = null, rates = { p1: 2.3, p2: 4.1 }, seed = 5 }) {
+  const rnd = rng(seed)
+  const out = []
+  for (let w = 0; w < weeks; w++) {
+    const k = w >= factorFrom ? factor : 1
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sharp = w % 2 ? 'p1' : 'p2'
+    // Steady usage from somewhere else while the repeated model works: its block moves the
+    // meter `outside.factor` times as fast, and nothing else differs.
+    const extra = m => (outside && outside.week === w && m === sharp ? outside.factor : 1)
+    const sim = new Sim({ start, rates: Object.fromEntries(Object.entries(rates).map(([m, v]) => [m, v * k * extra(m)])), meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: rnd(), startPp: 5 + Math.floor(rnd() * 40) }] })
+    sim.read().read()
+    sim.suite(sharp === 'p1' ? 'p2' : 'p1', 'low', { scale: 0.15 })
+    for (let i = 0; i < 4; i++) sim.suite(sharp, 'low', { scale: 0.9 + 0.2 * rnd() })
+    out.push(sim.wait(60_000).read().result())
+  }
+  return out
+}
+
+test('pooling: sharp runs at the old rate between runs that say little are a change, not odd runs', () => {
+  // The rate rises 1.5 times from week 6 on. Week 6 is sharp for p2, week 7 for p1.
+  const runs = rotatingRuns({ weeks: 8, factorFrom: 6, factor: 1.5 })
+  const s = summarize(runs, PRICING, PLANS).series[0]
+  for (const model of ['p1', 'p2']) {
+    const w = s.cells.find(c => c.model === model).windows.weekly
+    assert.deepEqual(w.dropped_run_ids, [], `${model}: the sharp runs before the change are not odd runs`)
+    assert.ok(w.rate_changed, `${model}: ${JSON.stringify(w.change)}`)
+    assert.equal(w.change.since, runs[6].started_at, `${model}: the models place the change together`)
+    assert.ok(w.run_ids.every(id => id === runs[6].run_id || id === runs[7].run_id))
+    // Points per work unit: the suites of this test differ in size, so the rate is compared.
+    const truth = (model === 'p1' ? 2.3 : 4.1) * 1.5
+    assert.ok(w.slope.lo <= truth && truth <= w.slope.hi, `${model}: ${JSON.stringify(w.slope)}`)
+  }
+  // No change: nothing is reported, and every run is in the pool or spare.
+  const steady = summarize(rotatingRuns({ weeks: 8 }), PRICING, PLANS).series[0]
+  for (const c of steady.cells) {
+    const w = c.windows.weekly
+    assert.equal(w.rate_changed, false)
+    assert.equal(w.possible_change, false)
+    assert.equal(w.cut_at, null)
+    assert.equal(w.pending_change, null)
+    assert.deepEqual(w.dropped_run_ids, [])
+  }
+})
+
+test('pooling: one run with usage from outside does not move the figures of the other models', () => {
+  // Week 7 is sharp for p1, and someone else uses the account during that block.
+  const runs = rotatingRuns({ weeks: 8, outside: { week: 7, factor: 2 } })
+  const s = summarize(runs, PRICING, PLANS).series[0]
+  const p1 = s.cells.find(c => c.model === 'p1').windows.weekly
+  const p2 = s.cells.find(c => c.model === 'p2').windows.weekly
+  // p1 cannot tell this from a new allowance: a possible change, never a clear one.
+  assert.equal(p1.rate_changed, false)
+  assert.equal(p1.possible_change, true)
+  assert.ok(p1.run_ids.includes(runs[7].run_id))
+  assert.ok(p1.run_ids.every(id => id === runs[6].run_id || id === runs[7].run_id), 'the run before it said little and fits both rates')
+  // p2 keeps its figure from the earlier runs and is marked.
+  assert.equal(p2.rate_changed, false)
+  assert.equal(p2.cut_at, null)
+  assert.equal(p2.pending_change, p1.change.since)
+  assert.ok(p2.n_runs + p2.spare_run_ids.length >= 4)
+  assert.ok(p2.slope.lo <= 4.1 && 4.1 <= p2.slope.hi, JSON.stringify(p2.slope))
+  // Two weeks later p1 was sharp again at the old rate. Week 7 is then an odd run.
+  const later = rotatingRuns({ weeks: 10, outside: { week: 7, factor: 2 } })
+  const s2 = summarize(later, PRICING, PLANS).series[0]
+  const q1 = s2.cells.find(c => c.model === 'p1').windows.weekly
+  assert.equal(q1.possible_change, false)
+  assert.equal(q1.rate_changed, false)
+  assert.deepEqual(q1.dropped_run_ids, [later[7].run_id])
+  assert.ok(q1.slope.lo <= 2.3 && 2.3 <= q1.slope.hi, JSON.stringify(q1.slope))
+  assert.equal(s2.cells.find(c => c.model === 'p2').windows.weekly.pending_change, null)
 })
 
 test('pooling: a fine meter needs few runs, and the older ones are spare', () => {
