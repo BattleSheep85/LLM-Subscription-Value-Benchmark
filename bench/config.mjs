@@ -41,6 +41,18 @@ function merge(base, over) {
   return out
 }
 
+// Keys that start with "_comment" are notes for the person who edits the file. They are
+// removed at every depth, so a note can sit next to any setting.
+function stripComments(v) {
+  if (Array.isArray(v)) return v.map(stripComments)
+  if (v && typeof v === 'object') {
+    const out = {}
+    for (const [k, x] of Object.entries(v)) if (!k.startsWith('_comment')) out[k] = stripComments(x)
+    return out
+  }
+  return v
+}
+
 // A wrong limit must fail here, before a run uses any plan allowance.
 function checkLimits(acct, where, problems) {
   const num = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
@@ -70,7 +82,8 @@ function checkLimits(acct, where, problems) {
 }
 
 /** Validate a parsed configuration. Returns { config, problems }. */
-export function normalizeConfig(raw, baseDir = process.cwd()) {
+export function normalizeConfig(rawInput, baseDir = process.cwd()) {
+  const raw = stripComments(rawInput)
   const problems = []
   const cfg = {
     submitter: raw?.submitter,

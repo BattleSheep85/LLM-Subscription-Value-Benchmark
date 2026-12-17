@@ -183,3 +183,29 @@ test('capacityByCell: missing pieces give nulls, never guesses', () => {
   // No window at all.
   assert.deepEqual(capacityByCell({ windows: {}, cells: [cell('m1', 'low', 0.2)] }, [], {}, null), [])
 })
+
+test('an empty token report is unknown cost, never a cost of zero', async () => {
+  const { analyzeResult } = await import('../shared/analyze.mjs')
+  const meter = (seq, at, pp) => ({ type: 'meter', seq, at, source: 'x', free: true, windows: [{ id: 'weekly', kind: 'weekly', used_pp: pp, step_pp: 1 }] })
+  const result = {
+    run_id: 'r',
+    kind: 'manual',
+    status: 'ok',
+    submitter: 's',
+    account: { id: 'a', plan: 'v/p', vendor: 'v' },
+    harness: { adapter: 'x', surface: 'cli', version: null },
+    started_at: '2026-12-01T00:00:00Z',
+    finished_at: '2026-12-01T00:10:00Z',
+    protocol_version: '1.0.0',
+    flags: [],
+    events: [
+      meter(0, '2026-12-01T00:00:00Z', 10),
+      { type: 'unit', seq: 1, at: '2026-12-01T00:05:00Z', role: 'suite', cell: { model: 'm', effort: null }, task: 't', duration_ms: 1, ok: true, usage_by_model: {} },
+      meter(2, '2026-12-01T00:06:00Z', 12),
+    ],
+  }
+  const a = analyzeResult(result, { schema_version: 1, currency: 'USD', unit: 'per_million_tokens', models: [] })
+  assert.ok(a.flags.includes('no_token_report'))
+  assert.ok(a.flags.includes('cost_incomplete'))
+  assert.equal(a.cost.complete, false)
+})

@@ -150,6 +150,9 @@ export async function runAccount(account, deps) {
 
   const finish = async (status, detail) => {
     await rm(workDir, { recursive: true, force: true }).catch(() => {})
+    // Flags an adapter set for the whole run (for example that billing was assumed, or
+    // that the harness reports no tokens). Names that are not plain ids are dropped.
+    for (const f of adapter.flags ?? []) if (typeof f === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(f)) flags.add(f)
     const result = build(status, detail)
     const problems = validateResult(result)
     if (problems.length) {
@@ -205,6 +208,11 @@ export async function runAccount(account, deps) {
   const pr = await adapter.probe()
   harnessVersion = pr.version ?? null
   if (adapter.envScrubbed === false) flags.add('env_not_scrubbed')
+  // Flags an adapter sets for the whole run (for example that billing was assumed).
+  const copyAdapterFlags = () => {
+    for (const f of adapter.flags ?? []) if (typeof f === 'string') flags.add(f)
+  }
+  copyAdapterFlags()
   if (!pr.ok) return finish('skipped_auth', pr.problems[0] ?? 'the harness is not ready')
   if (pr.billing && pr.billing !== 'subscription' && pr.billing !== 'unknown') return finish('skipped_auth', `billing mode is ${pr.billing}, not the subscription`)
 

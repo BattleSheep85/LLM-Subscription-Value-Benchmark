@@ -1,0 +1,72 @@
+# Build the site from the files on main and deploy it to GitHub Pages.
+#
+# Setup, once: repository Settings, Pages, "Build and deployment", Source: "GitHub Actions".
+#
+# Job shape, permissions and concurrency follow the Pages documentation and starter workflow
+# of GitHub, read in the github/docs repository on 2026-12-17.
+# Actions are pinned to the commits of release tags, checked against the action
+# repositories with `git ls-remote` on 2026-12-17: checkout v7.0.1, setup-node v7.2.0,
+# configure-pages v6.0.0, upload-pages-artifact v5.0.0, deploy-pages v5.0.1.
+# The examples in the GitHub docs name older majors. This set has not deployed yet: the
+# first push to main is its test.
+#
+# The validator runs again here, from main, so a file that reached main is checked by code
+# that a pull request could not change in the same step.
+
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/**'
+      - 'site/**'
+      - 'shared/**'
+      - 'scripts/**'
+      - 'docs/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time. A queued run waits; a running deployment is not cancelled.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Validate the data files
+        run: node bench/cli.mjs validate
+      - name: Build the site
+        env:
+          REPO: ${{ github.repository }}
+        run: node scripts/build-site.mjs --out _site --strict --repo "$REPO"
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

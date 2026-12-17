@@ -1,0 +1,61 @@
+# Tests, data validation and a site build on every push and pull request.
+#
+# Runs on a GitHub-hosted runner with a read-only token and no secrets. It never runs the
+# benchmark: that needs the logged-in vendor programs on the owner's machine.
+#
+# Action pins: each action is pinned to the commit of a release tag. The commits were
+# checked against the tags of the action repositories with `git ls-remote` on 2026-12-17
+# (actions/checkout v7.0.1, actions/setup-node v7.2.0).
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Tests
+        run: npm test
+      - name: Validate pricing, plans and result files
+        run: node bench/cli.mjs validate
+      - name: Build the site
+        run: node scripts/build-site.mjs --out _site --strict
+
+  # One person cannot file runs under another person's name. Every changed path under
+  # data/results/ must be in data/results/<pull request author>/.
+  # A pull request from a fork runs this workflow from the fork's own merge commit, so a
+  # submitter could edit this check. The owner still reads "Files changed", and any change
+  # under .github/ or scripts/ in a results pull request is a reason to stop.
+  submitter:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Result files are in the author's folder
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          MAINTAINERS: ${{ vars.RESULTS_MAINTAINERS }}
+        run: |
+          # The checkout is the pull request's merge commit. Its first parent is the base branch.
+          git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"
+          node scripts/check-pr-results.mjs --author "$AUTHOR" --maintainers "$MAINTAINERS" --files-from "$RUNNER_TEMP/changed.txt"

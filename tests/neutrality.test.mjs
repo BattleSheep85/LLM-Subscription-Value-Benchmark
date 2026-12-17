@@ -20,6 +20,7 @@ const NEUTRAL_FILES = [
   'bench/cli.mjs',
   'bench/workload',
   'bench/adapters/common.mjs',
+  'bench/adapters/command.mjs',
   'scripts/build-site.mjs',
   'site',
 ]

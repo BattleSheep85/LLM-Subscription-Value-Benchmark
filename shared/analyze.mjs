@@ -16,7 +16,9 @@ const fin = x => (typeof x === 'number' && Number.isFinite(x) ? x : null)
 const cellKey = c => `${c.model}|${c.effort ?? ''}`
 
 function unitCosts(unit, pricing, vendor, date) {
-  if (!unit.usage_by_model) return { usd: null, usdAsReported: null, tokens: null, complete: false, flags: ['no_token_report'] }
+  // An empty report is not a report of zero tokens. Pricing it at $0 would make meter
+  // movement look free, so it counts as unknown.
+  if (!unit.usage_by_model || Object.keys(unit.usage_by_model).length === 0) return { usd: null, usdAsReported: null, tokens: null, complete: false, flags: ['no_token_report'] }
   const a = costOfUsage(unit.usage_by_model, pricing, vendor, date, { cacheWrites: 'api_default' })
   const b = costOfUsage(unit.usage_by_model, pricing, vendor, date, { cacheWrites: 'as_reported' })
   let tokens = 0

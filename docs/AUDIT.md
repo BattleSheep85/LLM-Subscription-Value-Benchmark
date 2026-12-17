@@ -56,6 +56,18 @@ Each item names the direction of the possible error where it is known.
 - Speed tiers and extra agents can change what a harness charges. The Codex adapter asks for the default service tier and turns subagents off. The Claude Code adapter turns off connectors, slash commands and session storage.
 - Harnesses update themselves. Every result records the harness version. A change between weeks may come from the harness and not from the plan.
 
+### The generic adapter
+
+`bench/adapters/command.mjs` measures a vendor from a configuration block, with no vendor-specific code. Its rules differ from the dedicated adapters in these ways.
+
+- It refuses generic HTTP clients (`curl`, `wget` and similar) as the program of any command. A vendor whose only meter is a web API then needs a manual meter or its own program.
+- A manual meter needs a person at a terminal. Such an account never runs from the scheduler.
+- The setting `assume_subscription` gives billing "unknown" and the flag `billing_assumed`. It never gives "subscription".
+- It attributes all tokens of a unit to one model. A unit whose output names two models fails. That works against a harness that sends background work to a second model.
+- A percent meter gets a step of 1 point unless the owner states a finer one. That widens the ranges until the owner knows the real step.
+- A harness with no token report gets the flag `no_token_report`, and the analysis gives it meter movement only. It never prices missing tokens at zero.
+- The worked examples in `docs/ADDING_A_VENDOR.md` rest on facts that nobody verified. That file marks each one.
+
 ## Weak points in the numbers
 
 - The floor survives outside usage. Usage by another program on the same account can only push the meter up. That makes the plan look smaller, so "at least $X per point" stays true.
