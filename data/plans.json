@@ -1,0 +1,106 @@
+{
+ "schema_version": 1,
+ "notes": "Prices are monthly billing in USD, before tax, for web subscriptions. A claim is the vendor's own statement of how much more usage a plan gives than a base plan. Bundled extras (API credits, other products) are listed in notes and are not part of any measured figure.",
+ "plans": [
+  {
+   "id": "anthropic/pro",
+   "vendor": "anthropic",
+   "name": "Claude Pro",
+   "price_usd_month": 20,
+   "claims": [],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "$20 billed monthly, or $200 a year. Plan card: \"More usage than Free, every 5 hours and every week\". Fable models are paid with usage credits on this plan."
+  },
+  {
+   "id": "anthropic/max",
+   "vendor": "anthropic",
+   "name": "Claude Max",
+   "price_usd_month": 100,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "session",
+     "multiple": 5,
+     "quote": "5x Pro usage every 5 hours and every week",
+     "source_url": "https://claude.com/pricing"
+    },
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "weekly",
+     "multiple": 5,
+     "quote": "5x Pro usage every 5 hours and every week",
+     "source_url": "https://claude.com/pricing"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "former_names": [
+    "Max 5x"
+   ],
+   "notes": "Also includes $100 a month of API credit, which the vendor says does not change usage limits. Fable is included up to half the weekly limit. Not counted in any measured figure."
+  },
+  {
+   "id": "anthropic/ultra",
+   "vendor": "anthropic",
+   "name": "Claude Ultra",
+   "price_usd_month": 200,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "weekly",
+     "multiple": 10,
+     "quote": "10x Pro usage every week",
+     "source_url": "https://claude.com/pricing"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "former_names": [
+    "Max 20x"
+   ],
+   "notes": "Renamed from Max 20x on October 30, 2026 (https://claude.com/changelog/ultra-plan). Plan card: \"No 5-hour limit\" for verified accounts. Also includes $200 a month of API credit. No current vendor page says what the old \"20x\" applied to."
+  },
+  {
+   "id": "anthropic/team-standard",
+   "vendor": "anthropic",
+   "name": "Claude Team, standard seat",
+   "price_usd_month": 25,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "session",
+     "multiple": 1.25,
+     "quote": "Team plan Standard seats include 1.25x the Pro plan's per-session usage allowance",
+     "source_url": "https://support.claude.com/en/articles/9266767-what-is-the-team-plan"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "$25 a seat billed monthly, $20 billed annually."
+  },
+  {
+   "id": "anthropic/team-premium",
+   "vendor": "anthropic",
+   "name": "Claude Team, premium seat",
+   "price_usd_month": 125,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "session",
+     "multiple": 6.25,
+     "quote": "Team plan Premium seats include 6.25x the Pro plan's per-session usage allowance",
+     "source_url": "https://support.claude.com/en/articles/9266767-what-is-the-team-plan"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "$125 a seat billed monthly, $100 billed annually."
+  }
+ ]
+}
