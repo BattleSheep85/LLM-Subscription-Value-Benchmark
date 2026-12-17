@@ -261,6 +261,7 @@ export const TIER_VERDICTS = {
   no_common_cell: ['-', 'Not judged', 'The two plans ran no model at the same effort setting.'],
   base_has_no_such_window: ['-', 'Not judged', 'The runs of the base plan show no window of this kind.'],
   plan_has_no_such_window: ['-', 'Not judged', 'The runs of the plan show no window of this kind.'],
+  no_unscoped_window: ['-', 'Not judged', 'The claim names no window, and the runs of the plan or of the base plan show only windows of one group of models.'],
 }
 
 // Each verdict of a surface check.
@@ -282,6 +283,7 @@ const ROLE_WORDS = {
   odd: 'left out: it does not fit the runs around it',
   unfit: 'left out: its own readings fit no single rate',
   earlier: 'before the change',
+  after: 'since a possible change: not in this figure',
   excluded: 'not pooled: see the flags of the run',
   outside: 'not in the pool',
 }
@@ -318,12 +320,14 @@ const cellOrder = (a, b) => cmp(a.model ?? '', b.model ?? '') || cmp(a.effort ??
 
 // The runs of one series that hold a cell, each with its own estimate on the cell's main
 // window and with what became of it in the pooled figure.
-function historyOf(rawSeries, cell) {
+export function historyOf(rawSeries, cell) {
   const id = cell.main_window_id
   const out = { model: cell.model, effort: cell.effort, window_id: id, points: [] }
   if (!id) return out
   const w = cell.windows[id]
   const since = w.change?.since ?? w.cut_at ?? null
+  // The figure is from the runs before a possible change: the runs since are not in it.
+  const later = w.pending_change ?? w.lone_change ?? null
   for (const a of rawSeries.runs) {
     const c = a.cells.find(k => sameCell(k, cell))
     const e = c ? c.windows[id] : null
@@ -335,6 +339,7 @@ function historyOf(rawSeries, cell) {
     else if (!usable(a)) role = 'excluded'
     else if (since && a.started_at < since) role = 'earlier'
     else if (w.dropped_run_ids.includes(a.run_id)) role = 'odd'
+    else if (later && a.started_at >= later) role = 'after'
     out.points.push({
       run_id: a.run_id,
       at: a.started_at,
@@ -457,6 +462,8 @@ export function buildSummary(data, opts = {}) {
     cmp(a.base_plan_id, b.base_plan_id) ||
     cmp(a.claimed_multiple, b.claimed_multiple) ||
     cmp(a.submitter, b.submitter) ||
+    cmp(a.account_id, b.account_id) ||
+    cmp(a.base_account_id, b.base_account_id) ||
     cmp(a.adapter, b.adapter) ||
     cmp(SURFACE_ORDER[a.surface] ?? 9, SURFACE_ORDER[b.surface] ?? 9) ||
     cmp(a.window_kind, b.window_kind) ||
@@ -873,7 +880,7 @@ function windowMarks(x, c, w, { main = false, runAt = {} } = {}) {
   if (!w) return out
   const unit = w.unit === 'percent' ? fmt.pct : fmt.num
   const fig = useFigure(w, w.unit)
-  if (fig.kind === 'upper') out.push(mark('info', 'Upper bound only', 'The display did not move twice during this work, so only "at most" is known.'))
+  if (fig.kind === 'upper') out.push(mark('info', 'Upper bound only', 'The display did not move by a full step during this work, so only "at most" is known.'))
   if (fig.kind === 'wide') out.push(mark('info', 'Wide range', 'No point value is shown: the median of a wide range sits low.'))
   if (fig.kind === 'inconsistent') out.push(mark('caution', 'Readings fit no rate', 'Usage from outside the benchmark during the run is the usual cause.'))
   if (w.lag_allowed) out.push(mark('info', 'Display trails the work', 'In a run of this series the display rose with no task between two readings, so the range allows for a late display.'))
@@ -894,6 +901,11 @@ function windowMarks(x, c, w, { main = false, runAt = {} } = {}) {
   // it give this model no useful range. The figure is from the runs before that date.
   if (w.pending_change && w.pending_change !== w.predates_change) {
     out.push(mark('caution', `Figure from before a possible change of ${fmt.date(w.pending_change)}`, `The models of this plan together show a possible change of rate on this window from that date. The runs since then give this model no useful range, so this figure is from the runs before it. ${POSSIBLE_CHANGE_NOTE}`))
+  }
+  // A possible change that this model alone shows, where the models of the series together
+  // favour no change. The figure is from the runs before that date.
+  if (w.lone_change) {
+    out.push(mark('caution', `Figure from before ${fmt.date(w.lone_change)}`, 'The runs of this model since then show a higher rate, and the models of this plan together favour no change at that time or later. A change of allowance shows in every model, so usage from outside the benchmark during a run is the likely cause. This figure is from the runs before that date. When the next runs of this model show the new rate too, the page reports the change.'))
   }
   // A run that was left out and is older than the change belongs to the earlier rate. It
   // is not an odd run.
@@ -1088,7 +1100,7 @@ function sectionTiers(S) {
   // One block for each claim and pair of series.
   const groups = new Map()
   for (const t of S.tier_checks) {
-    const key = [t.plan_id, t.base_plan_id, t.claimed_multiple, t.claim_window_kind, t.claim_quote, t.submitter, t.adapter, t.surface].join('\u0000')
+    const key = [t.plan_id, t.base_plan_id, t.claimed_multiple, t.claim_window_kind, t.claim_quote, t.submitter, t.account_id, t.base_account_id, t.adapter, t.surface].join('\u0000')
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(t)
   }
@@ -1105,7 +1117,7 @@ function sectionTiers(S) {
     return `<article class="series">
 <h3>${esc(t.plan_name ?? t.plan_id)} against ${esc(t.base_plan_name ?? t.base_plan_id)} <span class="tag">${esc(t.vendor)}</span></h3>
 <p class="claim">${claimLine({ ...t, window_kind: t.claim_window_kind })}</p>
-<p class="meta">Compared: submitter ${code(t.submitter)}, harness ${code(t.adapter)}, ${esc(surfaceWord(t.surface))}. The latest runs of the two plans are ${esc(daysApart(t.days_apart) ?? 'an unknown time apart')}.</p>
+<p class="meta">Compared: submitter ${code(t.submitter)}, account ${code(t.account_id)} against account ${code(t.base_account_id)}, harness ${code(t.adapter)}, ${esc(surfaceWord(t.surface))}. The latest runs of the two plans are ${esc(daysApart(t.days_apart) ?? 'an unknown time apart')}.</p>
 ${table(head, body)}
 </article>`
   })
@@ -1187,10 +1199,15 @@ function sectionValue(S) {
       let level = 'This series has no multiple yet. The table gives the reason for each model.'
       if (m && m.n_cells === 1) level = `One model of this series has a multiple. Its median is ${esc(fmt.ratio(m.min))}.`
       else if (m) level = `Over the ${esc(fmt.int(m.n_cells))} models of this series that have a multiple, its median runs from ${esc(fmt.ratio(m.min))} to ${esc(fmt.ratio(m.max))}. The multiple depends on the model that the plan is spent on.`
+      // The reason a series has no dollar figure comes from its cells, as in the table. Only
+      // a missing price row is a matter of the price file.
       const priced = x.cells.some(c => c.suite.usd != null)
+      const gaps = new Set(x.cells.map(priceGap).filter(Boolean))
       const relative = priced
         ? `Relative to the API list prices of ${code(x.vendor)} in ${code('data/pricing.json')}.`
-        : `The file ${code('data/pricing.json')} holds no price row for the models of this series.`
+        : gaps.size === 1 && gaps.has('no price row')
+          ? `The file ${code('data/pricing.json')} holds no price row for the models of this series.`
+          : 'No model of this series has a dollar figure yet. The table gives the reason for each model.'
       return `<article class="series">
 ${seriesHead(x, 'value')}
 <p class="meta">${relative} ${level}</p>
@@ -1295,7 +1312,7 @@ function historyChart(x, c, h, domain) {
     if (s) out.push(`<rect class="band-earlier" x="${r1(s[0])}" y="${r1(yOf(earlier.hi))}" width="${r1(s[1] - s[0])}" height="${r1(Math.max(1, yOf(earlier.lo) - yOf(earlier.hi)))}"/>`)
   }
   // The rate change: a dashed line between the last run before it and the first run since.
-  const changeAt = w.change?.since ?? w.cut_at ?? w.predates_change ?? w.pending_change ?? null
+  const changeAt = w.change?.since ?? w.cut_at ?? w.predates_change ?? w.pending_change ?? w.lone_change ?? null
   if (changeAt) {
     const i = pts.findIndex(p => p.at >= changeAt)
     let cx
@@ -1458,9 +1475,9 @@ function sectionGuide() {
   const items = [
     ['A range', 'A figure such as "0.745% (0.618% to 0.869%)" is a median with its central 95% range. Given the readings and the method, the true value lies in the range with a probability of 95%. A meter display moves in steps, so a figure from few readings has a wide range.'],
     ['A pooled figure', `A pooled figure rests on several runs of one series on the same plan, with the same protocol and the same suite. It takes runs from the newest back until the range is within ${target} of the median. A run that does not fit the others is left out and counted in the notes.`],
-    ['"At most" and "at least"', 'Until the display has moved twice during a block of work, the readings give only an upper bound for the share that one suite uses. The page then says "at most". The number of suites that fit in a window then has only a lower bound, and the page says "at least".'],
+    ['"At most" and "at least"', 'Until the display has moved by a full step during a block of work, the readings give only an upper bound for the share that one suite uses. The page then says "at most". The number of suites that fit in a window then has only a lower bound, and the page says "at least".'],
     ['A wide range', `When half the width of a range is above ${wide} of its median, the page shows the range with no point value. The median of such a range sits low.`],
-    ['A rate change', `When the runs before some point and the runs after it fit two different rates, the pooled figure uses only the runs after it. The page reports a rate change only when the difference is clear: odds of ${fmt.int(CHANGE_ODDS.clear)} to 1 or more, two runs or more on each side, and a difference that stays when any one run is left out. The models of a plan place a change together and their odds multiply, but the evidence of one model that rests on one run counts for at most ${fmt.int(JOINT_ODDS.single)} to 1. A weaker sign is a possible change. When the newest run alone differs from the runs before it, the data cannot tell a change of allowance from usage outside the benchmark during that run. The next run with a narrow range for that model settles it.`],
+    ['A rate change', `When the runs before some point and the runs after it fit two different rates, the pooled figure uses only the runs after it. The page reports a rate change only when the difference is clear: odds of ${fmt.int(CHANGE_ODDS.clear)} to 1 or more, two runs or more on each side, and a difference that stays when any one run is left out. The models of a plan place a change together and their odds multiply, but the evidence of one model that rests on one run counts for at most ${fmt.int(JOINT_ODDS.single)} to 1 when the rate rises there. Usage outside the benchmark only raises what a meter shows, so a fall counts for up to ${fmt.int(JOINT_ODDS.confirmed)} to 1. A weaker sign is a possible change. A change that one model alone shows is clear only with three runs or more after it, because outside usage in two runs on the work of one model looks the same. A rise that one model alone shows, where the models together favour no change at that point or later, is taken as usage outside the benchmark: the figure of that model is from the runs before it, marked. That figure can be a bound. When the newest run alone differs from the runs before it, the data cannot tell a change of allowance from usage outside the benchmark during that run. The next run with a narrow range for that model settles it.`],
     ['A month', `A weekly window counts ${fmt.num(PERIODS_PER_MONTH.weekly)} times in a month, and a daily window ${fmt.num(PERIODS_PER_MONTH.daily)} times. A session window has no fixed number in a month, so the page converts no session figure to a month.`],
     ['The multiple at API list prices', 'This figure divides the API list price of one month of plan usage by the plan price. Both prices are of the same vendor. It says how the plan compares with that vendor\'s own API. It does not compare two vendors, because a vendor with high API prices gets a high multiple for the same work.'],
     ['Effort settings', 'The name of an effort setting belongs to one harness. The same name at two vendors does not mean the same thing, so the page puts no two vendors on one effort scale.'],
@@ -1528,11 +1545,12 @@ export function renderDocPage(summary, template, { title, active, markdown, sour
 // Build
 
 // The site builder names no vendor (tests/neutrality.test.mjs checks that). The statement
-// of who wrote the harness is therefore quoted from the documents, where it is written in
-// full: one sentence that says who "wrote the harness" or what "the harness was written
-// with". The fallback says where to find it.
-export const DISCLOSURE_FALLBACK = 'The harness was written with an AI model from one of the vendors this site measures. The audit guide and the README name it.'
-const DISCLOSURE_FORMS = [/The harness was written with [^.\n]+\./, /[A-Z][^.\n]*\bwrote the harness\b[^.\n]*\./]
+// of who wrote the benchmark program is therefore quoted from the documents, where it is
+// written in full: one sentence that says who "wrote the benchmark program" or what "the
+// benchmark program was written with". On the site the word harness means the program
+// of a vendor, so the sentence does not use it. The fallback says where to find it.
+export const DISCLOSURE_FALLBACK = 'The benchmark program was written with an AI model from one of the vendors this site measures. The audit guide and the README name it.'
+const DISCLOSURE_FORMS = [/The benchmark program was written with [^.\n]+\./, /[A-Z][^.\n]*\bwrote the benchmark program\b[^.\n]*\./]
 
 export function findDisclosure(...docs) {
   for (const d of docs) {

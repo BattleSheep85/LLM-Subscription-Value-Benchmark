@@ -238,11 +238,6 @@ export function slopePosterior(segments, opts = {}) {
   return out
 }
 
-/**
- * Distribution of the ratio a / b of two independent quantities, each given as equally
- * likely quantile points (the `q` of slopePosterior).
- * @returns {{median:number, lo:number, hi:number}|null}
- */
 const prepare = segments =>
   segments.map(s => ({ q: s.q, points: clean(s.points) })).filter(s => s.points.length >= 2 && s.points[s.points.length - 1].x - s.points[0].x > EPS)
 
@@ -278,9 +273,14 @@ const sawStep = segs =>
  * exp(spread) either way, with every value in that band equally likely. So the run's
  * likelihood is averaged over the band. With spread 0 it is the run's own likelihood.
  *
+ * The grid samples the likelihood at the centre of each cell. A run whose likelihood is
+ * narrower than one cell can miss every centre. Given the run's hard `range`, such a run
+ * gets its weight in the cells that the range overlaps, each in proportion to its part of
+ * the range, so it still counts.
+ *
  * @returns {Float64Array|null} values relative to the largest one, or null if all are zero
  */
-function runLikelihood(segs, from, h, G, spread) {
+function runLikelihood(segs, from, h, G, spread, range) {
   const W = spread > 0 ? Math.max(1, Math.round(spread / h)) : 0
   const N = G + 2 * W
   const raw = new Float64Array(N)
@@ -298,6 +298,19 @@ function runLikelihood(segs, from, h, G, spread) {
     }
     raw[g] = ll
     if (ll > best) best = ll
+  }
+  if (best === -Infinity && range && range.ok && range.lo > 0 && Number.isFinite(range.hi)) {
+    // Each cell gets the share of the hard range that it holds, so that runs whose ranges
+    // share a rate also share cells, wherever the cell edges fall.
+    const u0 = (Math.log(range.lo) - from) / h + W
+    const u1 = (Math.log(range.hi) - from) / h + W
+    for (let g = Math.max(0, Math.floor(u0)); g < Math.min(N, Math.ceil(u1)); g++) {
+      const part = Math.min(g + 1, u1) - Math.max(g, u0)
+      if (part > 0) {
+        raw[g] = Math.log(part)
+        if (raw[g] > best) best = raw[g]
+      }
+    }
   }
   if (best === -Infinity) return null
   const prefix = new Float64Array(N + 1)
@@ -451,7 +464,7 @@ export function sameRateTest(a, b, opts = {}) {
   const group = sets => {
     const w = new Float64Array(G)
     for (const segs of sets) {
-      const like = runLikelihood(segs, from, h, G, spread)
+      const like = runLikelihood(segs, from, h, G, spread, hardRange(segs))
       if (!like) return null
       for (let g = 0; g < G; g++) w[g] += like[g] > 0 ? Math.log(like[g]) : -Infinity
     }
@@ -488,6 +501,171 @@ export function sameRateTest(a, b, opts = {}) {
 }
 
 /**
+ * Where did the rate change? For runs in time order, newest first, the marginal likelihood
+ * of "one rate for all runs" (`logSame`) and, for each split, of "one rate for the newest
+ * m runs and another for the rest" (`logDiff[m - 1]`). All values are on one scale, so
+ * any two of them can be compared.
+ *
+ * Unlike `sameRateTest`, this allows odd runs. A run saw usage from outside the benchmark
+ * with prior `odd`. Such usage can only raise what the meter shows, so such a run is at a
+ * rate at or above the rate of its group, up to a factor `wideFactor` higher, with every
+ * value in that band equally likely (on a log scale). Beyond the band the prior falls by a
+ * factor e for each further factor of sqrt(`wideFactor`). This tail adds half as much
+ * again as the band holds, so a run far above every other run is odd under every
+ * hypothesis and makes no change on its own. A run that reads low needs a meter that
+ * counted less than it should. That has prior `oddLow`, with the same band and tail below
+ * the rate of the group. Otherwise the run is at the rate of its group. So one odd run in
+ * the middle of the runs costs every hypothesis about the same. At the ends of the runs it
+ * does not: a split right after the oldest run, or right before the newest one, explains
+ * that one run with a rate of its own. The caller decides how much a split with one run on
+ * a side may count.
+ *
+ * The second rate lies within a factor `factor` of the first with prior 1 - `wideShare`,
+ * and within a factor `wideFactor` with prior `wideShare`, uniform on a log scale. So a
+ * change larger than `factor` still counts as a change and is not read as a set of odd
+ * runs. Both priors have a fixed width. Where the grid ends inside a band, the part of the
+ * band beyond the grid is lost, which favours one rate a little.
+ *
+ * The grid reaches from a factor `factor` below the lowest bound of any run to a factor
+ * `factor` above the highest upper bound of the runs that also bound the rate from below.
+ * A run that gives only an upper bound (the display did not move) does not stretch the
+ * grid upwards. A run that gives only a lower bound sets the top by that lower bound. The
+ * top is at most a factor 1e4 above the lowest bound, so one run with a very wide range
+ * does not lift the grid off the runs that say more, and a run that says little does not
+ * change the odds of the others.
+ *
+ * A run whose readings fit no rate at all, or that has no usable readings, says nothing
+ * about where the rate changed. It counts the same for every hypothesis.
+ *
+ * @param {{q:number, points:object[]}[][]} runs   newest first
+ * @param {{odd?: number, oddLow?: number, factor?: number, wideFactor?: number, wideShare?: number, spread?: number, grid?: number}} [opts]
+ * @returns {{logSame:number, logDiff:number[], up:number[]}|null} `up[m - 1]` is the
+ *   probability, given the split, that the newer rate is the higher one. Null with fewer
+ *   than two runs that fit a rate, or when no run bounds the rate at all.
+ */
+export function splitScan(runs, opts = {}) {
+  const odd = opts.odd ?? 0.03
+  const oddLow = opts.oddLow ?? odd / 10
+  const F = opts.factor ?? 3
+  const WF = Math.max(F, opts.wideFactor ?? 30)
+  const wide = opts.wideShare ?? 0.25
+  const G = opts.grid ?? 1024
+  const spread = opts.spread ?? 0
+  if (!(odd >= 0 && oddLow >= 0 && odd + oddLow < 1)) throw new RangeError('odd and oddLow must be at least 0, and below 1 together')
+  const R = runs.map(prepare)
+  const range = R.map(segs => hardRange(segs))
+  const fit = range.map(r => r.ok)
+  if (fit.filter(Boolean).length < 2) return null
+  // The grid depends on all runs together, never on the split.
+  let top = 0
+  let anyTop = 0
+  let low = Infinity
+  for (let i = 0; i < R.length; i++) {
+    if (!fit[i]) continue
+    const r = range[i]
+    if (r.lo > 0) top = Math.max(top, Number.isFinite(r.hi) ? r.hi : r.lo)
+    if (Number.isFinite(r.hi)) anyTop = Math.max(anyTop, r.hi)
+    // The grid must reach below the lowest upper bound, or a run that only gives an upper
+    // bound has no support on it.
+    const floorOf = r.lo > 0 ? r.lo : r.hi
+    if (Number.isFinite(floorOf)) low = Math.min(low, floorOf)
+  }
+  if (!(top > 0)) top = anyTop
+  if (!(top > 0)) return null
+  // At most a factor 1e4 from the lowest bound up. A run with a very wide range then does
+  // not lift the grid above the runs that say more. A run wholly above the grid says
+  // nothing.
+  if (Number.isFinite(low)) top = Math.min(top, low * 1e4)
+  const bottom = Math.max(top / 1e4, Math.min(low, top))
+  const from = Math.log(bottom / F) - spread
+  const h = (Math.log(top * F) + spread - from) / G
+  const W1 = Math.max(1, Math.round(Math.log(F) / h))
+  const W2 = Math.max(W1, Math.round(Math.log(WF) / h))
+  // Beyond the band of a factor `wideFactor`, the prior of an odd run falls by a factor e
+  // for each further factor of sqrt(wideFactor). The tail holds half as much as the band.
+  const r = Math.exp((-2 * h) / Math.log(WF))
+  const n = R.length
+  // Per run and grid cell, the log of its prior mixture: at the rate of the group, or odd
+  // at a rate up to a factor `wideFactor` above it (or, rarer, below it). Null for a run
+  // that says nothing.
+  const terms = R.map((segs, i) => {
+    const like = fit[i] ? runLikelihood(segs, from, h, G, spread, range[i]) : null
+    if (!like) return null
+    const pre = new Float64Array(G + 1)
+    for (let g = 0; g < G; g++) pre[g + 1] = pre[g] + like[g]
+    // tailUp[g]: like[g] + r like[g + 1] + r^2 like[g + 2] + ..., and tailDown the same
+    // downwards.
+    const tailUp = new Float64Array(G + 1)
+    for (let g = G - 1; g >= 0; g--) tailUp[g] = like[g] + r * tailUp[g + 1]
+    const tailDown = new Float64Array(G)
+    for (let g = 0; g < G; g++) tailDown[g] = like[g] + (g > 0 ? r * tailDown[g - 1] : 0)
+    const t = new Float64Array(G)
+    for (let g = 0; g < G; g++) {
+      const hiEnd = g + W2 + 1
+      const loEnd = g - W2 - 1
+      const above = (pre[Math.min(G, hiEnd)] - pre[g] + (hiEnd < G ? r * tailUp[hiEnd] : 0)) / (W2 + 1)
+      const below = (pre[g + 1] - pre[Math.max(0, g - W2)] + (loEnd >= 0 ? r * tailDown[loEnd] : 0)) / (W2 + 1)
+      t[g] = Math.log((1 - odd - oddLow) * like[g] + odd * above + oddLow * below)
+    }
+    return t
+  })
+  // cum[k]: the sum over the newest k runs. suf[k]: the sum over runs k to n - 1.
+  const sums = order => {
+    const out = [new Float64Array(G)]
+    for (const i of order) {
+      const prev = out[out.length - 1]
+      const next = new Float64Array(G)
+      if (terms[i]) for (let g = 0; g < G; g++) next[g] = prev[g] + terms[i][g]
+      else next.set(prev)
+      out.push(next)
+    }
+    return out
+  }
+  const cum = sums([...Array(n).keys()])
+  const sufRev = sums([...Array(n).keys()].reverse())
+  const suf = k => sufRev[n - k]
+  const norm = v => {
+    let s = -Infinity
+    for (let g = 0; g < G; g++) if (v[g] > s) s = v[g]
+    const w = new Float64Array(G)
+    if (s === -Infinity) return { w, s }
+    for (let g = 0; g < G; g++) w[g] = Math.exp(v[g] - s)
+    return { w, s }
+  }
+  const all = norm(cum[n])
+  let same = 0
+  for (let g = 0; g < G; g++) same += all.w[g]
+  const logSame = same > 0 ? Math.log(same) + all.s : -Infinity
+  const logDiff = []
+  const up = []
+  for (let m = 1; m < n; m++) {
+    const newer = norm(cum[m])
+    const older = norm(suf(m))
+    if (newer.s === -Infinity || older.s === -Infinity) {
+      logDiff.push(-Infinity)
+      up.push(0.5)
+      continue
+    }
+    const prefix = new Float64Array(G + 1)
+    for (let g = 0; g < G; g++) prefix[g + 1] = prefix[g] + older.w[g]
+    // The older group over a band of fixed width around g: the part below g (the newer
+    // rate is higher) and the whole band. Cells beyond the grid count as zero.
+    const below = (g, W) => (prefix[g] - prefix[Math.max(0, g - W)] + older.w[g] / 2) / (2 * W + 1)
+    const mean = (g, W) => (prefix[Math.min(G, g + W + 1)] - prefix[Math.max(0, g - W)]) / (2 * W + 1)
+    let diff = 0
+    let rise = 0
+    for (let g = 0; g < G; g++) {
+      if (!(newer.w[g] > 0)) continue
+      diff += newer.w[g] * ((1 - wide) * mean(g, W1) + wide * mean(g, W2))
+      rise += newer.w[g] * ((1 - wide) * below(g, W1) + wide * below(g, W2))
+    }
+    logDiff.push(diff > 0 ? Math.log(diff) + newer.s + older.s : -Infinity)
+    up.push(diff > 0 ? rise / diff : 0.5)
+  }
+  return { logSame, logDiff, up }
+}
+
+/**
  * The Bayes factor of `sameRateTest` alone: one common rate over two. 0 where the two
  * groups do not overlap at all, and also where the runs of one group fit no common rate.
  * Null when a group has no usable readings.
@@ -497,6 +675,11 @@ export function sameRateFactor(a, b, opts = {}) {
   return t == null ? null : t.bf
 }
 
+/**
+ * Distribution of the ratio a / b of two independent quantities, each given as equally
+ * likely quantile points (the `q` of slopePosterior).
+ * @returns {{median:number, lo:number, hi:number}|null}
+ */
 export function ratioQuantiles(qa, qb) {
   if (!qa || !qb || !qa.length || !qb.length) return null
   const r = new Float64Array(qa.length * qb.length)

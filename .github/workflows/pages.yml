@@ -24,6 +24,8 @@ on:
       - 'shared/**'
       - 'scripts/**'
       - 'docs/**'
+      - 'bench/**'
+      - 'README.md'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 

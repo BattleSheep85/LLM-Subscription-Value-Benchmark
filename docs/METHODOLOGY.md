@@ -70,8 +70,10 @@ The check runs `node --test` in the work folder. That executes code that the mod
 1. The command line takes a lock file in the temporary folder of the system. A second run on the same machine stops at once with a message.
 2. The adapter checks the login. A login that is not ready ends the run as `skipped_auth`. So does a login that bills to an API key or to credits.
 3. A login whose billing the harness cannot confirm also ends the run as `skipped_auth`. With `allow_billing_unknown` on the account, the run goes on and gets the flag `billing_unconfirmed`.
-4. The runner takes a first reading. A reading that fails ends the run as `error`. Paid overage in use ends the run as `skipped_near_limit`. Paid overage that is switched on does the same, unless the account sets `allow_overage_enabled`.
-5. The idle gate waits `idle.wait_seconds` (300) and reads again. The wait is quiet when no window moved by a display step. Where the adapter can see local sessions, no such session may show use of the login in the last `idle.recent_activity_minutes` (10). One quiet wait is enough when nothing moved. After a wait that was not quiet, the gate needs two quiet waits in a row, and the run gets the flag `idle_gate_saw_movement`. After `idle.attempts` (3) waits with no pass, the run ends as `skipped_not_idle`.
+4. The runner takes a first reading. A reading that fails ends the run as `error`. A reading whose meter request was billed to anything but the plan ends the run as `skipped_auth`. Paid overage in use ends the run as `skipped_near_limit`. Paid overage that is switched on does the same, unless the account sets `allow_overage_enabled`.
+5. The idle gate waits `idle.wait_seconds` (300) and reads again. The wait is quiet when no window moved by a display step. Where the adapter can see local sessions, no such session may show use of the login in the last `idle.recent_activity_minutes` (10). One quiet wait is enough when nothing moved. After a wait that was not quiet, the gate needs two quiet waits in a row, and the run gets the flag `idle_gate_saw_movement`. After `idle.attempts` (3) waits with no pass, the run ends as `skipped_not_idle`. The checks of step 4 apply to every reading of the gate.
+
+   Some harnesses show the meter only with a model response. A reading there sends one small request first (a meter probe), and that request moves the meter too. On a display with a step of 0.1 points or less, a probe moves the display at almost every reading. With a probe, the gate counts such a window as moved only when it rose by one step plus 0.1 points (`PROBE_ALLOWANCE_PP` in `bench/runner.mjs`). On a coarser display one step counts, as without a probe. The 0.1 points are an assumption. If a probe costs more, every wait looks busy and the run ends as `skipped_not_idle`. Outside use below that rise passes the gate.
 6. The last reading of the idle gate is the baseline. A window at `budget.stop_at_used_pp` (85) or more ends the run as `skipped_near_limit`.
 7. The runner orders the cells. The list rotates by the week number, which is the count of whole weeks since 1970-01-01 UTC. One cell is the repeated cell: the last cell of the rotated list (`"filler": "rotate"`), a cell that the account names, or none. The repeated cell runs last.
 8. Each cell runs `suites_per_cell` (1) suites. The adapter starts the harness for each task unit with a time limit of `unit_timeout_seconds` (900). After the limit the runner stops the process tree.
@@ -93,9 +95,9 @@ The check runs `node --test` in the work folder. That executes code that the mod
 | Time cap | The run took 120 minutes. | `budget.max_minutes` |
 | Stale meter | By the rate of earlier runs the work is worth 3 times two budgets plus two steps, and the window moved less than one budget. | `budget.stale_meter_factor` (3), flag `meter_stale` |
 | No movement | No window moved after 30 task units. | `budget.max_units_without_movement`, flag `no_meter_movement` |
-| Paid overage | A task unit or a reading shows paid overage in use. | flag `overage_in_use` |
+| Paid overage | A task unit or a reading shows paid overage in use. A reading shows paid overage switched on, and the account does not set `allow_overage_enabled`. | flags `overage_in_use`, `overage_enabled` |
 | Limit reached | The harness reports that a limit stopped a task unit. | |
-| Wrong billing | A task unit reports billing other than the subscription. | flag `not_subscription_billing` |
+| Wrong billing | A task unit or a meter probe reports billing other than the subscription. | flag `not_subscription_billing` |
 | Failures | Three task units in a row failed, or a reading failed. | |
 
 The first two rules apply only to the repeated cell. The rule for the precision target reads no price.
@@ -210,28 +212,33 @@ A run is usable (`usable`) when three conditions hold. Its status is `ok` or `pa
 `poolCellWindow` pools one cell on one window. The rules, in order:
 
 1. A run whose own readings fit no rate is left out (`unfit_run_ids`).
-2. The pool takes runs from the newest to the oldest. It widens the hard bounds of each run by `RUN_SPREAD`. A run whose bounds do not overlap the kept runs is left out.
-3. A run that was left out is an odd run (`dropped_run_ids`) when an older kept run contradicts it. The rate that it shows came and went, so it saw usage from outside the benchmark. With no such older run, the rate changed. Every run from that one back then belongs to the time before the change, and the pool leaves those runs out. A kept run that fits both rates contradicts nothing.
-4. The pool splits the kept runs at every point into the newest m runs and the runs before them. `sameRateTest` in `shared/stats.mjs` says how well one common rate explains the runs, and how well a second rate within a factor 3 for the newest m runs explains them. The split that the second rate explains best is the candidate. At odds of 3 to 1 for a change there (`CHANGE_ODDS.possible`), the pool keeps only the newest m runs and reports a change.
-5. A change is clear only when three conditions hold. The odds reach 20 to 1 (`CHANGE_ODDS.clear`), or the bounds of the two groups do not overlap. Each side has two runs or more. With any one run left out, on either side, the other runs still give odds of 3 to 1 or more for a change. A clear change sets `rate_changed`. Any other change sets `possible_change`.
-6. Of the runs that remain, the pool uses only as many of the newest as the precision target needs (`POOL_TARGET`, 0.1). The others are `spare_run_ids`.
-7. `poolPosterior` computes the pooled estimate. Each run can sit off the common rate by the factor of `RUN_SPREAD`.
+2. A run that another cell of the series found odd on this window, reading high there, is left out too, unless no other run would remain. Usage from outside during a run can reach every cell of that run. Such a run is listed in `dropped_run_ids`.
+3. The pool takes runs from the newest to the oldest. It widens the hard bounds of each run by `RUN_SPREAD`. A run whose bounds do not overlap the kept runs is left out.
+4. A run that was left out is an odd run (`dropped_run_ids`) when an older run reads lower than it. That is an older kept run, or a run from before the pool whose bounds agree with the kept runs. Outside usage only raises a reading, so only a run that reads lower can show that another run saw it. `summarize` passes up to 8 runs from before the pool for this (`CONTEXT_RUNS`). These context runs never enter a figure. A kept run that fits both rates contradicts nothing. Only the odd runs that read higher than the rate they are taken against pass to the other cells by rule 2.
+5. When no older run reads lower than a run that was left out, the rate changed. Every run from that one back belongs to the time before the change, and the pool leaves those runs out. Where the earlier rate is higher than the kept runs, this needs two runs or more at the earlier rate that the kept runs rule out, context runs that agree with them included. One such run alone stays an odd run. Where the earlier rate is lower, one run is enough, because outside usage cannot lower a reading. The earlier rate comes from the largest group of those runs whose bounds share a rate. Between two groups of one size, the group at the lower rate wins, because outside usage only adds to what a meter shows. A run before the change that reads above the earlier rate, and not below the later one, is an odd run. Every other run before the change is not.
+6. The pool splits the kept runs at every point into the newest m runs and the runs before them. `sameRateTest` in `shared/stats.mjs` says how well one common rate explains the runs, and how well a second rate within a factor 3 for the newest m runs explains them. The split that the second rate explains best is the candidate. Splits within 0.01 of it in log odds count as equal (`TIE_LOG_ODDS`), and of those the later point wins. At odds of 3 to 1 for a change there (`CHANGE_ODDS.possible`), the pool keeps only the newest m runs and reports a change.
+7. A change is clear only when three conditions hold. The odds reach 20 to 1 (`CHANGE_ODDS.clear`), or the bounds of the two groups do not overlap. Each side has two runs or more. With any one run left out, on either side, the other runs still give odds of 3 to 1 or more for a change. A clear change sets `rate_changed`. Any other change sets `possible_change`. The pool also notes whether three runs or more carry the newer side, with any two of them left out (`firm`). Rule 9 of the series uses it.
+8. Of the runs that remain, the pool uses only as many of the newest as the precision target needs (`POOL_TARGET`, 0.1). The others are `spare_run_ids`.
+9. `poolPosterior` computes the pooled estimate. Each run can sit off the common rate by the factor of `RUN_SPREAD`.
 
-When the newest run alone differs from all runs before it, the data cannot tell a change of allowance from outside usage in that run. The pool then holds that one run and sets `possible_change`. A second run at the new rate makes the change clear. A next run at the old rate makes the newest run an odd run.
+When the newest run alone differs from all runs before it, the data cannot tell a change of allowance from outside usage in that run. The pool then holds that one run and sets `possible_change`. A second run at the new rate makes the change clear when the change still shows with either run left out, by rule 7 above and rule 5 of the series. A change that one cell alone shows needs a third run, by rule 9 of the series. A next run at the old rate makes the newest run an odd run.
 
 A change of allowance moves every model of a plan. One cell alone often cannot say when the rate changed, because a run in which it did little work fits both rates. So `poolSeries` places a change for the whole series, on each window:
 
 1. The candidate points are the start times of the pooled runs, except the oldest run.
-2. Each cell votes at each point. Its vote has two parts. The first is its odds for a change at its own best point over no change at all. `JOINT_ODDS` caps this part: 10 to 1 when the change at the cell's best point is not clear by rule 5 above, 100 to 1 when it is. The second part has no cap. Every other point loses by as much as it explains the runs of the cell worse than the cell's best point does. A vote is never below 1 to 100. So a cell that is sure of a change still says where it was, and one cell with one differing run cannot reach 20 to 1 alone.
-3. A cell whose runs on one side of a point fit no common rate rules that point out.
-4. The votes of the cells multiply. The point with the highest product wins, and between equal points the later one wins. A product of 3 to 1 or more is a possible change of the series at that point, and 20 to 1 or more is a clear one.
-5. After a clear change, each cell pools only its runs from that point on (`cut_at`) and reports `rate_changed`. Its field `change` holds the odds of the series and the earlier figure of the cell. A cell with no run after the point keeps its old figure with the mark `predates_change`.
-6. After a possible change, a cell whose runs since the point give an estimate with a half width of 50 percent of the median or less (`SINCE_CHANGE_WIDTH`) pools only those runs and reports `possible_change`. That figure holds whether the change is real or not. Every other cell shows the figure from its runs before the point, with the mark `pending_change`. The runs before and after the point are never pooled together.
-7. A cell keeps a change of its own that is later than the point of the series only when its own point explains its runs better by 3 to 1 or more.
+2. Each cell votes at each point. The test behind the vote is `splitScan` in `shared/stats.mjs`. It takes every run of the cell that fits a rate on its own, and the context runs. It leaves out each run that any cell found odd, reading high, on that window by the rules above. A point needs two runs or more before it, context runs included. One run at the old end can be odd, and with nothing older there is no way to tell.
+3. The test allows any run to be odd. A run reads high, by up to a factor 30, with a prior of 3 percent (`ODD_RUN_SHARE`). It reads low with a prior of 0.3 percent (`ODD_LOW_SHARE`). Beyond a factor 30 the prior falls by a factor e for each further factor of about 5.5, the square root of 30. This tail adds half as much again, so a run far above every other run is odd under every hypothesis and makes no change on its own. Otherwise it is at the rate of its side. Outside usage only adds to what the meter shows, so a high odd run is ten times as likely as a low one. With these priors, one newest run at four times the earlier rate favours a change over an odd run by about 5 to 1, and one at twice the earlier rate by about 40 to 1. The second rate lies within a factor 3 of the first with a prior of 75 percent, and within a factor 30 with a prior of 25 percent. So a change by a factor 8 counts as a change and not as a set of odd runs.
+4. A vote has two parts. The first is the odds of the cell for a change at its own best point over no change at all. `JOINT_ODDS` caps this part at 10 to 1. The cap is 100 to 1 in two cases: the change at that point is clear by the conditions of rule 7 above, judged with the same test, or the rate falls there. Outside usage cannot lower a meter, so one run that reads lower is better evidence than one that reads higher. The second part has no cap. Every other point loses by as much as it explains the runs of the cell worse than the cell's best point does. A vote is never below 1 to 100. So a cell that is sure of a change still says where it was, and one cell with one higher run cannot reach 20 to 1 alone.
+5. The votes of the cells multiply. The point with the highest product wins. Points within 0.01 of it in log odds count as equal, and of those the later point wins. A product of 3 to 1 or more is a possible change of the series at that point. A product of 20 to 1 or more is a clear change when two conditions hold. Each side of the point has two runs or more, context runs included. With any one run left out, from the pool or the context, the product at that point is still 3 to 1 or more. Usage from outside during one run can reach every cell of that run, so the odds of several cells do not replace a second run.
+6. After a clear change, each cell pools only its runs from that point on (`cut_at`) and reports `rate_changed`. Its field `change` holds the odds of the series and the earlier figure of the cell. The earlier figure comes from the largest group of its runs before the point whose bounds share a rate. Runs that other cells found odd are left out of it. A cell with no run after the point keeps its old figure with the mark `predates_change`.
+7. Every cell should show about the same change. A cell whose range for the ratio lies wholly above the range of another cell may rest on outside usage. Its change counts as possible, by rule 8.
+8. After a possible change, a cell whose runs since the point give an estimate with a half width of 50 percent of the median or less (`SINCE_CHANGE_WIDTH`) pools only those runs and reports `possible_change`. When the change is real, that figure is right. When the runs since the point saw usage from outside instead, it is too high, and the mark says that it can be. Every other cell shows the figure from its runs before the point, with the mark `pending_change`. Where the runs before the point give only a bound, the cell shows the figure from its runs since the point with `possible_change` instead, because a bound from before a change may no longer hold. A point just before the best one with a product within a factor 3 of the best is almost as good. The runs between such a point and the best one could be on either side, so the figure from before leaves them out. The runs before and after the point are never pooled together.
+9. A cell keeps a change of its own in place of the change of the series in two cases. Its own change is later than the point of the series, and its own point explains its runs better by 3 to 1 or more. Or its own change is clear and the change of the series is only possible. A clear change of one cell at a point that the series did not place as clear needs three runs or more after it that still show it with any two of them left out (`firm`). Otherwise it counts as possible. Outside usage in two runs that both fall on the repeated block of one model looks the same as a change of that model alone.
+10. A possible rise of one cell alone, where the series has no change, stands only when the votes of all cells multiply to 1 or more at its point or at a later one. A cell can place a change at a run in which it did little work, one run before the run that carries its evidence, so the later points count too. Below 1 at all of them, the series favours no change there. A change of allowance would show in the other cells too, so usage from outside during a run is the likely cause. The cell then shows the figure from its runs before that point, with the mark `lone_change`. That figure can be an upper bound, which holds when outside usage raised the runs since. Runs that any cell found odd are left out of it. Where that figure shows a rise of its own of the same kind, the rule applies to it again. A possible fall stands, because outside usage cannot lower a meter.
 
 The field `change` holds `since`, `since_run_id`, `odds`, `clear`, `ratio` and the earlier figure. `ratio` is the new rate over the old rate.
 
-A meter that trailed the work in one pooled run counts as one that can trail in every pooled run (`lag_allowed`). `runs_agree` is true when no run was odd and no change was found.
+A meter that trailed the work in one pooled run counts as one that can trail in every pooled run (`lag_allowed`). `runs_agree` is true when no run was odd, no change was found, and the figure carries none of the marks `pending_change`, `predates_change` and `lone_change`.
 
 ## The display step guard
 
@@ -249,9 +256,9 @@ Until the evidence is in, such a display is measured too narrowly, by up to the 
 
 ## Tier checks
 
-A plan row in `data/plans.json` can hold a claim, for example "5 times the usage of the base plan". `summarize` checks each claim. It needs a series on the plan and a series on the base plan from the same submitter, adapter and surface.
+A plan row in `data/plans.json` can hold a claim, for example "5 times the usage of the base plan". `summarize` checks each claim. It needs a series on the plan and a series on the base plan from the same submitter, adapter and surface. Each pair of such series gets its own rows, which name both accounts.
 
-For each cell that both series ran, the ratio is the rate of the base plan over the rate of the plan. A plan that gives m times the usage gives a ratio of m. The claim names a window kind, and the check uses the window of that kind in each series.
+For each cell that both series ran, the ratio is the rate of the base plan over the rate of the plan. A plan that gives m times the usage gives a ratio of m. The claim names a window kind, and the check uses the window of that kind in each series. A claim that names none (`unspecified`) is checked on each kind of window that the latest run of the plan shows for the whole plan, not for one group of models.
 
 | Verdict | Condition |
 |---|---|
@@ -263,6 +270,7 @@ For each cell that both series ran, the ratio is the rate of the base plan over 
 | `inconsistent_run` | One side has readings that fit no rate. |
 | `no_common_cell` | The two series ran no common cell. |
 | `base_has_no_such_window`, `plan_has_no_such_window` | One series has no window of the kind the claim names. |
+| `no_unscoped_window` | The claim names no window kind, and the runs of the plan or of the base plan show only windows of one group of models. |
 
 A verdict against a claim needs the 99 percent range, because the table has many rows.
 
@@ -337,7 +345,7 @@ The columns, per cell, from the pooled figure after the last run:
 - Median over truth: mean, over those estimates, of the median over the true points per suite at the end.
 - In range: share of those estimates whose 95 percent range holds that truth.
 - Half width: mean half width of the range over its median.
-- Marked: share of campaigns whose figure carries `pending_change` or `predates_change`. These figures are not in the three columns before. In brackets, the share of them whose range holds the truth from before the change.
+- Marked: share of campaigns whose figure carries `pending_change`, `predates_change` or `lone_change`. These figures are not in the three columns before. In brackets, the share of them whose range holds the truth from before the change.
 - Clear and Possible: share of campaigns whose figure reports a clear or a possible change.
 
 | Options | Cell | Estimate | Median over truth | In range | Half width | Marked | Clear | Possible |
@@ -346,18 +354,24 @@ The columns, per cell, from the pooled figure after the last run:
 | | expensive | 1.00 | 1.009 | 1.00 | 0.134 | 0.00 | 0.00 | 0.00 |
 | `--weeks 7 --change-at 6 --factor 1.5` | cheap | 0.50 | 0.668 | 0.00 | 0.096 | 0.50 (1.00) | 0.00 | 0.00 |
 | | expensive | 1.00 | 0.918 | 0.50 | 0.212 | 0.00 | 0.00 | 0.50 |
-| `--weeks 8 --change-at 6 --factor 1.5` | cheap | 1.00 | 0.997 | 1.00 | 0.138 | 0.00 | 0.60 | 0.40 |
-| | expensive | 0.70 | 1.071 | 1.00 | 0.301 | 0.30 (0.83) | 0.60 | 0.10 |
+| `--weeks 8 --change-at 6 --factor 1.5` | cheap | 1.00 | 0.997 | 1.00 | 0.138 | 0.00 | 0.45 | 0.55 |
+| | expensive | 0.70 | 1.071 | 1.00 | 0.301 | 0.30 (0.83) | 0.45 | 0.25 |
 | `--weeks 10 --change-at 6 --factor 1.5` | cheap | 1.00 | 1.001 | 1.00 | 0.110 | 0.00 | 1.00 | 0.00 |
 | | expensive | 1.00 | 1.049 | 1.00 | 0.224 | 0.00 | 1.00 | 0.00 |
-| `--weeks 8 --change-at 6 --factor 2` | cheap | 0.85 | 1.009 | 1.00 | 0.162 | 0.00 | 1.00 | 0.00 |
-| | expensive | 1.00 | 0.970 | 1.00 | 0.324 | 0.00 | 1.00 | 0.00 |
+| `--weeks 8 --change-at 6 --factor 2` | cheap | 0.85 | 1.009 | 1.00 | 0.162 | 0.05 (1.00) | 0.90 | 0.05 |
+| | expensive | 1.00 | 0.970 | 1.00 | 0.324 | 0.00 | 0.90 | 0.10 |
 | `--weeks 10 --change-at 6 --factor 2` | cheap | 1.00 | 1.007 | 1.00 | 0.137 | 0.00 | 1.00 | 0.00 |
 | | expensive | 1.00 | 1.006 | 1.00 | 0.229 | 0.00 | 1.00 | 0.00 |
-| `--weeks 10 --change-at 6 --factor 1.25` | cheap | 1.00 | 0.977 | 0.75 | 0.093 | 0.00 | 0.15 | 0.55 |
-| | expensive | 1.00 | 0.967 | 0.85 | 0.189 | 0.00 | 0.15 | 0.35 |
+| `--weeks 10 --change-at 6 --factor 1.25` | cheap | 0.95 | 0.982 | 0.74 | 0.095 | 0.05 (1.00) | 0.15 | 0.55 |
+| | expensive | 1.00 | 0.973 | 0.80 | 0.191 | 0.00 | 0.15 | 0.40 |
 | `--weeks 10 --change-at 6 --factor 0.67` | cheap | 1.00 | 1.001 | 1.00 | 0.097 | 0.00 | 1.00 | 0.00 |
 | | expensive | 1.00 | 1.007 | 1.00 | 0.141 | 0.00 | 1.00 | 0.00 |
+| `--weeks 8 --change-at 6 --factor 5` | cheap | 0.45 | 1.277 | 1.00 | 1.149 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 1.056 | 1.00 | 0.275 | 0.00 | 0.95 | 0.05 |
+| `--weeks 10 --change-at 6 --factor 5` | cheap | 0.75 | 0.890 | 1.00 | 1.181 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 1.067 | 1.00 | 0.196 | 0.00 | 0.95 | 0.05 |
+| `--weeks 10 --change-at 6 --factor 0.2` | cheap | 1.00 | 0.900 | 1.00 | 0.498 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 1.000 | 1.00 | 0.102 | 0.00 | 1.00 | 0.00 |
 | `--weeks 8 --step 0.1` | cheap | 1.00 | 0.996 | 1.00 | 0.095 | 0.00 | 0.00 | 0.00 |
 | | expensive | 1.00 | 1.008 | 1.00 | 0.102 | 0.00 | 0.00 | 0.00 |
 | `--weeks 8 --rates 1,5` | cheap | 0.90 | 1.090 | 1.00 | 0.559 | 0.00 | 0.00 | 0.00 |
@@ -367,9 +381,12 @@ What the table says:
 
 - With no change, no campaign reported a change, and every range held the truth. A display in steps of 0.1 points narrows the ranges of the expensive cell from 13 to 10 percent.
 - One run after a change by 1.5, half the campaigns showed no sign of it. In those, both figures still showed the old rate with no mark. In the other half the expensive cell had its repeated block in that run: it showed a possible change with a figure at the new rate, and the cheap cell showed its figure from before with the mark.
-- From the second run after a change by 1.5 or 2 on, every estimate was either near the new truth, with the truth in its range, or marked as a figure from before the change. Five of the six marked figures held the old truth.
-- A change by 1.25 stays hard to see. Four runs after it, the change was clear in 3 of 20 campaigns and possible in 7 to 11. The ranges held the truth in 75 to 85 percent of the campaigns, because some pools still held runs from both sides. A change of 25 percent is close to the spread of `RUN_SPREAD` that the pool allows between runs.
-- In the two cases with a factor 2, 3 of 160 and 7 of 200 runs ended as `partial`, because the doubled rate reached a budget before the suites were complete. With `--weeks 8` the cheap cell then had only an upper bound in 3 of 20 campaigns.
+- From the second run after a change by 1.5 or 2 on, every estimate was either near the new truth, with the truth in its range, or marked as a figure from before the change. Six of the seven marked figures held the old truth.
+- A clear change needs two runs or more on each side of it. With two runs after a change by 1.5, the cheap cell showed a clear change in 9 of 20 campaigns and a possible one in the other 11. The expensive cell showed a clear change in 9, a possible one in 5, and a marked figure from before the change in 6. With two runs after a change by 2, 18 of 20 campaigns showed it as clear. With four runs after either change, every campaign showed it as clear. In some campaigns where the change stayed possible, the odds for it were 20 to 1 or more, but it did not show with every single run left out.
+- A change by a factor 5 or 0.2 is far outside the band of a factor 3 that the series test expects first. It was still clear in all 20 campaigns for the cheap cell, and in 19 of 20 for the expensive one, which showed a possible change in the last. In the detailed output of `--weeks 8 --factor 5`, every campaign placed the change at run 6.
+- After a rise by a factor 5, one suite of the expensive cell uses most of the weekly budget of 2 points. Of the runs, 26 of 160 and 48 of 200 ended as `partial`. The cheap cell then often had one usable run since the change: an estimate in 9 of 20 and 15 of 20 campaigns, with a half width above 100 percent, and an upper bound in the others. After a fall to 0.2, the cheap cell moves the whole-percent display by 0.02 points per suite. Its figure sat 10 percent low on average, with a half width of 50 percent.
+- A change by 1.25 stays hard to see. Four runs after it, the change was clear in 3 of 20 campaigns and possible in 8 to 11. The ranges held the truth in 74 to 80 percent of the estimates, because some pools still held runs from both sides. A change of 25 percent is close to the spread of `RUN_SPREAD` that the pool allows between runs.
+- In the two cases with a factor 2, 3 of 160 and 7 of 200 runs ended as `partial`, because the doubled rate reached a budget before the suites were complete. With `--weeks 8` the cheap cell then had only an upper bound in 2 of 20 campaigns.
 - With the rates 1 and 5, one suite of the expensive cell uses most of the weekly budget of 2 points. Of the 160 runs, 68 ended as `partial`. The cheap cell had an estimate in 18 of 20 campaigns, with a half width of 56 percent on average. The owner fixes this with a larger budget or fewer cells.
 
 To see one line per campaign and model, add `--detail`. `--dump DIR` saves the result files of each campaign, and `--from DIR` analyses saved campaigns again without new runs.
@@ -382,6 +399,11 @@ To see one line per campaign and model, add `--detail`. `--dump DIR` saves the r
 - A figure with a wide range sits low. The site shows a range with no point value when the half width is above 50 percent of the median.
 - One run after a change of allowance by a factor 1.5, half the simulated campaigns showed no sign of it, and every figure still showed the old rate with no mark. From the second run on, each figure was near the new rate or marked as from before the change. A change by a factor 1.25 stayed hard to see four runs after it.
 - A change that only the newest run shows can be outside usage in that run. The page calls it a possible change.
+- Usage from outside in the two newest runs that say much about the rate, in every model, looks the same as a change of allowance. The page reports a clear change until a later run shows the old rate again.
+- Outside usage that raises one run by about a third can stay in the pool. Each run may sit off the common rate by `RUN_SPREAD`, and the bounds of such a run still overlap those of the others. In a simulation of 8 weekly runs with one run 1.3 times high in every model, 5 of 20 campaigns (with that run fourth of eight) and 8 of 20 (sixth of eight) had an unmarked figure 13 to 17 percent high, and each of those ranges missed the truth. As the newest run it gave a mark or a possible change in all 20. At a factor 1.2 or 1.5, no unmarked figure was more than 10 percent off.
+- When the first run after a change also saw usage from outside, the pool leaves it out as an odd run. The series then places the change one run late.
+- A run that one model finds odd leaves the votes of every model. A run that one model finds odd by chance costs the others evidence, so a small change can stay possible for a run longer.
+- The prior share of runs that read low (`ODD_LOW_SHARE`) is a choice. No meter seen so far reads low. A meter that counts too little in some runs would make a fall look clearer than it is, because a fall that one run shows counts for up to 100 to 1.
 - Outside usage can only push a display up. The bound "less than X" survives it. The lower end of a range and a verdict against a claim do not. The idle gate lowers the chance, and it cannot see usage that starts after the gate.
 - A meter that trails the work by more than the waits allow gives readings that fit no rate, or a rate that is too low. `node bench/cli.mjs sample` shows how a meter moves with no work.
 - A display with a coarse step that the harness did not declare is measured too narrowly until the guard has its evidence.
@@ -399,6 +421,6 @@ To see one line per campaign and model, add `--detail`. `--dump DIR` saves the r
 
 ## Who wrote the benchmark
 
-The harness was written with Claude, an AI model of Anthropic. In that one sentence the word harness means the benchmark program. The site build reads the sentence from this document and prints it at the foot of every page.
+The benchmark program was written with Claude, an AI model of Anthropic. The site build reads that sentence from this document and prints it at the foot of every page.
 
 Anthropic is one of the vendors that the benchmark measures. That is a conflict of interest. `docs/AUDIT.md` says how a reviewer checks the code and the documents for bias.

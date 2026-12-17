@@ -706,12 +706,21 @@ test('pooling: a run that disagrees with the others is left out and listed', () 
   assert.deepEqual(w2.dropped_run_ids, [])
   assert.ok(w2.change.ratio.lo <= 4 && 4 <= w2.change.ratio.hi, JSON.stringify(w2.change.ratio))
   assert.ok(w2.pp_per_suite.lo <= 12 && 12 <= w2.pp_per_suite.hi)
-  // A second run at the new rate makes it a clear change.
-  const s3 = summarize([...good, odd6, mk(7, { rates: { p1: 0.3, p2: 12 } })], PRICING, PLANS)
+  // A second run at the new rate. Only p2 shows the change, and p1 does not. Outside usage
+  // in two runs that both fall on the work of p2 looks the same, so the change stays
+  // possible, with the figure from the two runs. A third run makes it clear.
+  const high = w => mk(w, { rates: { p1: 0.3, p2: 12 } })
+  const s3 = summarize([...good, odd6, high(7)], PRICING, PLANS)
   const w3 = s3.series[0].cells.find(c => c.model === 'p2').windows.weekly
-  assert.equal(w3.rate_changed, true)
+  assert.equal(w3.rate_changed, false)
+  assert.equal(w3.possible_change, true)
   assert.equal(w3.change.since_run_id, odd6.run_id)
   assert.equal(w3.n_runs + w3.spare_run_ids.length, 2)
+  assert.ok(w3.pp_per_suite.lo <= 12 && 12 <= w3.pp_per_suite.hi)
+  const s5 = summarize([...good, odd6, high(7), high(8)], PRICING, PLANS)
+  const w5 = s5.series[0].cells.find(c => c.model === 'p2').windows.weekly
+  assert.equal(w5.rate_changed, true)
+  assert.equal(w5.change.since_run_id, odd6.run_id)
   // A next run back at the old rate makes week 6 an odd run, and nothing changed.
   const s4 = summarize([...good, odd6, mk(7)], PRICING, PLANS)
   const w4 = s4.series[0].cells.find(c => c.model === 'p2').windows.weekly
@@ -1075,6 +1084,34 @@ test('tier checks: too little movement is not yet bounded, and wide ranges are n
   assert.ok(wide.every(r => r.verdict !== 'below_claim' && r.verdict !== 'above_claim'))
 })
 
+test('tier checks: two accounts on one plan get rows that name them, and a plan with only model-group windows gets its own verdict', () => {
+  const runsOf = ({ account, plan, rate, seed, meter = { id: 'weekly', kind: 'weekly', primary: true } }) => {
+    const rnd = rng(seed)
+    return Array.from({ length: 4 }, (_, w) => {
+      const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000 + seed * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      const sim = new Sim({ start, account, plan, rates: { p1: rate }, meters: [{ ...meter, q: 0.1, offset: rnd() * 0.1, startPp: 5 + Math.floor(rnd() * 40) }] })
+      sim.read().read()
+      for (let i = 0; i < 3; i++) sim.suite('p1', 'low', { scale: 0.9 + 0.2 * rnd() })
+      return sim.wait(60_000).read().result()
+    })
+  }
+  const all = [...runsOf({ account: 'base1', plan: 'tv/base', rate: 2, seed: 1 }), ...runsOf({ account: 'bigA', plan: 'tv/big', rate: 0.4, seed: 2 }), ...runsOf({ account: 'bigB', plan: 'tv/big', rate: 0.2, seed: 3 })]
+  const rows = summarize(all, PRICING, PLANS).tier_checks
+  assert.deepEqual(rows.map(t => [t.account_id, t.base_account_id]).sort(), [['bigA', 'base1'], ['bigB', 'base1']])
+  // A claim that names no window, on plans whose runs show only a window of one group of
+  // models.
+  const plans = structuredClone(PLANS)
+  for (const p of plans.plans) for (const c of p.claims ?? []) c.window_kind = 'unspecified'
+  const scoped = { id: 'weekly:grp', kind: 'weekly', scope: 'grp' }
+  const t = summarize([...runsOf({ account: 'a1', plan: 'tv/base', rate: 2, seed: 1, meter: scoped }), ...runsOf({ account: 'a2', plan: 'tv/big', rate: 0.4, seed: 2, meter: scoped })], PRICING, plans).tier_checks
+  assert.ok(t.length >= 1)
+  assert.ok(t.every(r => r.verdict === 'no_unscoped_window' && r.model === null), JSON.stringify(t.map(r => r.verdict)))
+  // The same when only the base plan shows windows of one group of models.
+  const u = summarize([...runsOf({ account: 'a1', plan: 'tv/base', rate: 2, seed: 1, meter: scoped }), ...runsOf({ account: 'a2', plan: 'tv/big', rate: 0.4, seed: 2 })], PRICING, plans).tier_checks
+  assert.ok(u.length >= 1)
+  assert.ok(u.every(r => r.verdict === 'no_unscoped_window' && r.model === null), JSON.stringify(u.map(r => r.verdict)))
+})
+
 test('tier checks: a missing window kind and unlike harnesses', () => {
   const runs = tierRuns({ ratio: 5, weeks: 1 })
   const noWeekly = runs.map(r => (r.account.id === 'acct-base' ? { ...r, events: r.events.map(e => (e.type === 'meter' ? { ...e, windows: e.windows.map(w => ({ ...w, id: 'session', kind: 'session' })) } : e)) } : r))
@@ -1142,6 +1179,337 @@ test('surface checks: nothing is compared across models, efforts, accounts or pl
   const faint = summarize([...cli, ...desktopRuns({ factor: 1, n: 1, q: 5 })], PRICING, PLANS).surface_checks
   assert.equal(faint[0].verdict, 'not_yet_bounded')
   assert.equal(faint[0].ratio, null)
+})
+
+// p1 and p2 take turns as the repeated model, and p3 runs one suite a week until week
+// `p3Until`. Every rate changes by `factor` from week `factorFrom` on. `outside` adds usage
+// from elsewhere during the block of the repeated model in one week.
+function threeModelRuns({ weeks = 8, factorFrom = Infinity, factor = 1, outside = null, p3Scale = 0.15, p3Until = Infinity, q = 1, seed = 1 }) {
+  const rnd = rng(seed)
+  const rates = { p1: 2.3, p2: 4.1, p3: 3 }
+  const out = []
+  for (let w = 0; w < weeks; w++) {
+    const k = w >= factorFrom ? factor : 1
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sharp = w % 2 ? 'p1' : 'p2'
+    const extra = m => (outside && outside.week === w && m === sharp ? outside.factor : 1)
+    const sim = new Sim({ start, rates: Object.fromEntries(Object.entries(rates).map(([m, v]) => [m, v * k * extra(m)])), meters: [{ id: 'weekly', kind: 'weekly', primary: true, q, offset: rnd() * q, startPp: 5 + Math.floor(rnd() * 40) }] })
+    sim.read().read()
+    if (w < p3Until) sim.suite('p3', 'low', { scale: p3Scale })
+    sim.suite(sharp === 'p1' ? 'p2' : 'p1', 'low', { scale: 0.15 })
+    for (let i = 0; i < 4; i++) sim.suite(sharp, 'low', { scale: 0.9 + 0.2 * rnd() })
+    out.push(sim.wait(60_000).read().result())
+  }
+  return out
+}
+
+test('series: usage from outside during one whole run is a possible change, never a clear one', () => {
+  // Both models see the same outside usage in the newest run. Their odds multiply, but one
+  // run cannot make a clear change: the series needs two runs or more on each side.
+  const runsOf = weeks => {
+    const rnd = rng(3)
+    return Array.from({ length: weeks }, (_, w) => {
+      const k = w === 7 ? 2 : 1
+      const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      const sim = new Sim({ start, rates: { p1: 2.3 * k, p2: 4.1 * k }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: rnd(), startPp: 5 + Math.floor(rnd() * 40) }] })
+      sim.read().read()
+      for (const m of ['p1', 'p2']) for (let i = 0; i < 4; i++) sim.suite(m, 'low', { scale: 0.9 + 0.2 * rnd() })
+      return sim.wait(60_000).read().result()
+    })
+  }
+  const rs = runsOf(8)
+  for (const c of summarize(rs, PRICING, PLANS).series[0].cells) {
+    const w = c.windows.weekly
+    assert.equal(w.rate_changed, false, c.model)
+    assert.equal(w.possible_change, true, c.model)
+    assert.equal(w.change.clear, false, c.model)
+  }
+  // The next run is back at the usual rate: week 7 was an odd run.
+  for (const c of summarize(runsOf(9), PRICING, PLANS).series[0].cells) {
+    const w = c.windows.weekly
+    assert.equal(w.rate_changed, false, c.model)
+    assert.equal(w.possible_change, false, c.model)
+    assert.deepEqual(w.dropped_run_ids, [rs[7].run_id], c.model)
+  }
+})
+
+test('series: an odd run long before a change does not hide the change', () => {
+  for (const seed of [1, 2, 3]) {
+    const rs = threeModelRuns({ factorFrom: 6, factor: 2, outside: { week: 1, factor: 4 }, seed })
+    const s = summarize(rs, PRICING, PLANS).series[0]
+    const w3 = s.cells.find(c => c.model === 'p3').windows.weekly
+    assert.equal(w3.cut_at, rs[6].started_at, `seed ${seed}`)
+    assert.ok(w3.slope.lo <= 6 && 6 <= w3.slope.hi, `seed ${seed}: ${JSON.stringify(w3.slope)}`)
+    for (const m of ['p1', 'p2']) assert.equal(s.cells.find(c => c.model === m).windows.weekly.rate_changed, true, `${m} seed ${seed}`)
+  }
+})
+
+test('series: a change larger than three times is placed, and a model with no run since is marked', () => {
+  for (const factor of [8, 1 / 8]) {
+    const rs = threeModelRuns({ factorFrom: 6, factor, p3Scale: 1, p3Until: 6, seed: 2 })
+    const s = summarize(rs, PRICING, PLANS).series[0]
+    const w1 = s.cells.find(c => c.model === 'p1').windows.weekly
+    assert.equal(w1.rate_changed, true, `factor ${factor}`)
+    assert.equal(w1.cut_at, rs[6].started_at, `factor ${factor}`)
+    assert.equal(s.cells.find(c => c.model === 'p3').windows.weekly.predates_change, rs[6].started_at, `factor ${factor}`)
+  }
+})
+
+test('series: a change placed by the series names its first run since, and runs that share a start time are fine', () => {
+  const rs = threeModelRuns({ factorFrom: 3, factor: 1.5, p3Scale: 1, q: 0.1, seed: 4 })
+  for (const c of summarize(rs, PRICING, PLANS).series[0].cells) {
+    const w = c.windows.weekly
+    assert.equal(w.change.since, rs[3].started_at, c.model)
+    assert.equal(w.change.since_run_id, rs[3].run_id, c.model)
+  }
+  // A manual and a scheduled run that started in the same second. The later one by run id
+  // differs from the other.
+  const rnd = rng(9)
+  const rates = { p1: 0.3, p2: 3 }
+  const week = w => new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const runs = [0, 1, 2, 3].map(w => standardRun({ start: week(w), offset: rnd(), rates, seed: 300 + w }))
+  const a = standardRun({ start: week(4), offset: rnd(), rates, seed: 400 })
+  const b = standardRun({ start: week(4), offset: rnd(), rates: { p1: 0.3, p2: 12 }, seed: 401 })
+  a.run_id += '-a'
+  b.run_id += '-b'
+  const w = summarize([...runs, a, b], PRICING, PLANS).series[0].cells.find(c => c.model === 'p2').windows.weekly
+  assert.ok(w.run_ids.length >= 1)
+})
+
+// Weekly runs of three models. `allOdd` maps a week to a factor by which outside usage
+// raises every block of that run, `sharpOdd` the same for the block of the model that
+// works most that week. In week `short` the run failed after two small units of p3.
+function oddSeriesRuns({ weeks = 8, factorFrom = Infinity, factor = 1, allOdd = {}, sharpOdd = {}, short = null, q = 1, seed = 1 }) {
+  const rnd = rng(seed)
+  const rates = { p1: 2.3, p2: 4.1, p3: 3 }
+  const out = []
+  for (let w = 0; w < weeks; w++) {
+    const k = (w >= factorFrom ? factor : 1) * (allOdd[w] ?? 1)
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sharp = w % 2 ? 'p1' : 'p2'
+    const extra = m => (m === sharp ? (sharpOdd[w] ?? 1) : 1)
+    const sim = new Sim({ start, rates: Object.fromEntries(Object.entries(rates).map(([m, v]) => [m, v * k * extra(m)])), meters: [{ id: 'weekly', kind: 'weekly', primary: true, q, offset: rnd() * q, startPp: 5 + Math.floor(rnd() * 40) }] })
+    sim.read().read()
+    if (w === short) {
+      sim.meta.status = 'partial'
+      sim.unit({ model: 'p3', task: 't1', wu: 0.015 }).read().unit({ model: 'p3', task: 't2', wu: 0.045 }).read()
+    } else {
+      sim.suite('p3', 'low', { scale: 0.15 })
+      sim.suite(sharp === 'p1' ? 'p2' : 'p1', 'low', { scale: 0.15 })
+      for (let i = 0; i < 4; i++) sim.suite(sharp, 'low', { scale: 0.9 + 0.2 * rnd() })
+    }
+    out.push(sim.wait(60_000).read().result())
+  }
+  return out
+}
+const weeklyOf = (rs, opts) => summarize(rs, PRICING, PLANS, opts).series[0].cells.map(c => ({ model: c.model, ...c.windows.weekly }))
+
+test('series: one odd run and a short newest run are never a clear change', () => {
+  // The newest run holds two small units of one model. It says almost nothing, so the
+  // change that the odd run suggests rests on one run, and stays possible.
+  for (let seed = 1; seed <= 8; seed++) {
+    for (const w of weeklyOf(oddSeriesRuns({ allOdd: { 6: 3 }, short: 7, seed }))) assert.equal(w.rate_changed, false, `seed ${seed} ${w.model}`)
+  }
+})
+
+test('series: two odd runs in a row and a normal newest run are rarely a clear change', () => {
+  let clear = 0
+  for (let seed = 1; seed <= 10; seed++) if (weeklyOf(oddSeriesRuns({ allOdd: { 5: 3, 6: 3 }, seed })).some(w => w.rate_changed)) clear++
+  assert.ok(clear <= 1, `clear in ${clear} of 10`)
+})
+
+test('series: a change that one model alone shows, where the others show none, keeps the earlier figure', () => {
+  // Every model reads three times too high in run 6, and run 7 is normal again. In run 7
+  // the model with the repeated block shows the old rate, so the series favours no change.
+  // A model that did little work in run 7 cannot tell alone: its figure is from before.
+  const rates = { p1: 2.3, p2: 4.1, p3: 3 }
+  let lone = 0
+  let high = 0
+  for (let seed = 1; seed <= 10; seed++) {
+    const rs = oddSeriesRuns({ allOdd: { 6: 3 }, seed })
+    for (const w of weeklyOf(rs)) {
+      assert.equal(w.rate_changed, false, `seed ${seed} ${w.model}`)
+      if (w.lone_change) {
+        lone++
+        // From run 6, or from run 5 for a model that did little work in run 5.
+        assert.ok([rs[5].started_at, rs[6].started_at].includes(w.lone_change), `seed ${seed} ${w.model}: ${w.lone_change}`)
+        assert.equal(w.possible_change, false)
+        assert.equal(w.runs_agree, false)
+        assert.ok(w.run_ids.every(id => rs.find(r => r.run_id === id).started_at < w.lone_change), `seed ${seed} ${w.model}`)
+        assert.ok(w.slope.lo <= rates[w.model] && rates[w.model] <= w.slope.hi, `seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+      }
+      if (w.possible_change && w.slope && w.slope.lo > rates[w.model]) high++
+    }
+  }
+  // Where the series cannot tell, a possible change with a high figure remains.
+  assert.ok(lone >= 4, `lone in ${lone} cells`)
+  assert.ok(high <= 3, `possible and too high in ${high} of 30 cells`)
+})
+
+test('series: runs that the other models show as odd are left out of a model with little work', () => {
+  // p3 does little work in every run, so alone it cannot tell odd runs from a change.
+  for (let seed = 1; seed <= 10; seed++) {
+    const rs = oddSeriesRuns({ allOdd: { 3: 5, 5: 5 }, seed })
+    for (const w of weeklyOf(rs)) assert.equal(w.rate_changed, false, `seed ${seed} ${w.model}`)
+    const p3 = weeklyOf(rs).find(w => w.model === 'p3')
+    assert.ok(p3.slope.lo <= 3 && 3 <= p3.slope.hi, `seed ${seed}: ${JSON.stringify(p3.slope)}`)
+  }
+})
+
+test('series: odd runs at the old end of the pool are told apart by older runs', () => {
+  for (const seed of [1, 2, 3]) {
+    // One odd run that becomes the oldest pooled run. The two runs before it are context.
+    const ten = oddSeriesRuns({ weeks: 10, allOdd: { 2: 2 }, seed })
+    const s = summarize(ten, PRICING, PLANS).series[0]
+    assert.deepEqual(s.pool_run_ids, ten.slice(2).map(r => r.run_id))
+    for (const w of weeklyOf(ten)) {
+      assert.equal(w.rate_changed, false, `seed ${seed} ${w.model}`)
+      assert.equal(w.possible_change, false, `seed ${seed} ${w.model}`)
+    }
+    assert.ok(weeklyOf(ten).find(w => w.model === 'p2').dropped_run_ids.includes(ten[2].run_id))
+    // An odd pair after one normal run, as the pool slides over it.
+    const nine = oddSeriesRuns({ weeks: 9, allOdd: { 2: 2, 3: 2 }, seed })
+    for (const w of weeklyOf(nine)) assert.equal(w.rate_changed, false, `pair, seed ${seed} ${w.model}`)
+    // The first run of a series was odd. Nothing is older, and one run is not a change.
+    for (const w of weeklyOf(oddSeriesRuns({ allOdd: { 0: 2 }, seed }))) {
+      assert.equal(w.rate_changed, false, `first, seed ${seed} ${w.model}`)
+      assert.equal(w.possible_change, false, `first, seed ${seed} ${w.model}`)
+    }
+  }
+})
+
+test('series: an odd run just before a change does not move the cut, nor the earlier figure', () => {
+  for (const seed of [1, 2, 3]) {
+    const rs = oddSeriesRuns({ weeks: 9, factorFrom: 6, factor: 2, allOdd: { 5: 4 }, seed })
+    for (const w of weeklyOf(rs).filter(x => x.model !== 'p3')) {
+      assert.equal(w.rate_changed, true, `seed ${seed} ${w.model}`)
+      assert.equal(w.cut_at, rs[6].started_at, `seed ${seed} ${w.model}`)
+      assert.ok(w.change.ratio.lo <= 2 && 2 <= w.change.ratio.hi, `seed ${seed} ${w.model}: ${JSON.stringify(w.change.ratio)}`)
+    }
+  }
+})
+
+// The true rates of oddSeriesRuns, and two checks on a published figure.
+const ODD_BASE = { p1: 2.3, p2: 4.1, p3: 3 }
+const isMarked = w => !!(w.rate_changed || w.possible_change || w.pending_change || w.predates_change || w.lone_change)
+// The truth lies outside the range by more than 10 percent.
+const missesBy10 = (w, t) => !!w.slope && (t < w.slope.lo / 1.1 || t > w.slope.hi * 1.1)
+
+test('series: a run that reads lower than an odd run is not odd', () => {
+  // Outside usage only raises a reading. p1 reads three times high on its repeated block in
+  // runs 3 and 7. The runs between them read lower, and they are normal.
+  for (let seed = 1; seed <= 6; seed++) {
+    for (const w of weeklyOf(oddSeriesRuns({ sharpOdd: { 3: 3, 7: 3 }, seed }))) {
+      if (w.model !== 'p3' && !isMarked(w)) assert.ok(!missesBy10(w, ODD_BASE[w.model]), `seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+    }
+  }
+  // A true fall to 0.67 from run 4, with outside usage on the repeated block of p2 in run 6.
+  // The run before the fall reads higher than the runs after it, and it is not odd either.
+  for (let seed = 1; seed <= 6; seed++) {
+    const rs = oddSeriesRuns({ factorFrom: 4, factor: 0.67, sharpOdd: { 6: 1.5 }, seed })
+    const ws = weeklyOf(rs)
+    for (const w of ws) if (w.model !== 'p3' && !isMarked(w)) assert.ok(!missesBy10(w, ODD_BASE[w.model] * 0.67), `fall, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+    assert.ok(ws.some(w => w.rate_changed || w.possible_change || w.pending_change), `fall, seed ${seed}: no change shown`)
+    for (const w of ws) if (w.cut_at) assert.equal(w.cut_at, rs[4].started_at, `fall, seed ${seed} ${w.model}`)
+  }
+})
+
+test('series: a fall that one model shows is never replaced by the figure from before', () => {
+  // One run 1.3 or 1.4 times high near the old end of the pool. The newer runs read lower:
+  // a fall, which outside usage cannot cause, so the figure of the newer runs stands.
+  for (let seed = 1; seed <= 6; seed++) {
+    for (const [weeks, allOdd] of [[10, { 3: 1.4 }], [9, { 2: 1.3 }]]) {
+      for (const w of weeklyOf(oddSeriesRuns({ weeks, allOdd, seed }))) {
+        assert.equal(w.lone_change, null, `weeks ${weeks}, seed ${seed} ${w.model}`)
+        if (w.model !== 'p3') assert.ok(!missesBy10(w, ODD_BASE[w.model]), `weeks ${weeks}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+      }
+    }
+  }
+})
+
+test('series: two odd runs on the repeated block of one model are not a clear change', () => {
+  // The other models work most in the runs between and after them, and show the old rate.
+  for (let seed = 1; seed <= 5; seed++) {
+    for (const o of [{ sharpOdd: { 4: 1.5, 6: 1.5 } }, { sharpOdd: { 5: 2, 7: 2 } }, { sharpOdd: { 1: 2, 3: 2 } }, { allOdd: { 4: 1.5, 6: 1.5 } }]) {
+      for (const w of weeklyOf(oddSeriesRuns({ ...o, seed }))) assert.equal(w.rate_changed, false, `${JSON.stringify(o)}, seed ${seed} ${w.model}`)
+    }
+  }
+})
+
+test('series: in a young series, a newest run that reads high is marked', () => {
+  for (let seed = 1; seed <= 5; seed++) {
+    for (const [weeks, at, f] of [[3, 2, 3], [3, 2, 2], [4, 3, 3]]) {
+      const ws = weeklyOf(oddSeriesRuns({ weeks, allOdd: { [at]: f }, seed }))
+      for (const w of ws) if (w.model !== 'p3' && !isMarked(w)) assert.ok(!missesBy10(w, ODD_BASE[w.model]), `weeks ${weeks}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+      assert.ok(ws.some(isMarked), `weeks ${weeks}, seed ${seed}: no mark`)
+    }
+  }
+})
+
+test('series: a figure from before a possible rise never carries a change of its own', () => {
+  for (let seed = 1; seed <= 5; seed++) {
+    for (const o of [{ allOdd: { 6: 2 } }, { sharpOdd: { 6: 2 } }, { allOdd: { 5: 1.5 } }, { weeks: 9, allOdd: { 6: 3, 7: 3 } }]) {
+      for (const w of weeklyOf(oddSeriesRuns({ ...o, seed }))) {
+        if (!w.lone_change) continue
+        assert.equal(w.possible_change, false, `${JSON.stringify(o)}, seed ${seed} ${w.model}`)
+        assert.ok(!missesBy10(w, ODD_BASE[w.model]), `${JSON.stringify(o)}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+      }
+    }
+  }
+})
+
+test('series: a rise that a model with little work shows alone keeps the bound from before', () => {
+  // p3 does so little work that its runs give only an upper bound. In the newest run p3
+  // alone reads 400 times high: outside usage during its block. p1 and p2 are normal.
+  for (let seed = 1; seed <= 3; seed++) {
+    const rnd = rng(seed)
+    const rs = []
+    for (let w = 0; w < 8; w++) {
+      const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      const sharp = w % 2 ? 'p1' : 'p2'
+      const rates = { ...ODD_BASE, p3: ODD_BASE.p3 * (w === 7 ? 400 : 1) }
+      const sim = new Sim({ start, rates, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: rnd(), startPp: 5 + Math.floor(rnd() * 40) }] })
+      sim.read().read()
+      sim.suite('p3', 'low', { scale: 0.003 })
+      sim.suite(sharp === 'p1' ? 'p2' : 'p1', 'low', { scale: 0.15 })
+      for (let i = 0; i < 4; i++) sim.suite(sharp, 'low', { scale: 0.9 + 0.2 * rnd() })
+      rs.push(sim.wait(60_000).read().result())
+    }
+    const p3 = weeklyOf(rs).find(w => w.model === 'p3')
+    assert.equal(p3.lone_change, rs[7].started_at, `seed ${seed}`)
+    assert.equal(p3.possible_change, false, `seed ${seed}`)
+    assert.equal(p3.status, 'upper_only', `seed ${seed}`)
+    assert.ok(!p3.run_ids.includes(rs[7].run_id), `seed ${seed}`)
+    assert.ok(p3.slope_hard.hi >= ODD_BASE.p3, `seed ${seed}: ${JSON.stringify(p3.slope_hard)}`)
+  }
+})
+
+test('series: a real change in the newest run is not taken for outside usage', () => {
+  // The model that works most in the newest run shows the change. Its own pool can place
+  // the change one run earlier, at a run where it did little work. The votes at the newest
+  // run favour a change, so the change stands, with a figure at the new rate.
+  for (const [weeks, from, factor, seeds] of [[8, 7, 1.5, [1, 3, 8]], [7, 6, 1.5, [2, 3]], [8, 7, 2, [1]]]) {
+    for (const seed of seeds) {
+      const ws = weeklyOf(oddSeriesRuns({ weeks, factorFrom: from, factor, seed }))
+      for (const w of ws) assert.equal(w.lone_change, null, `x${factor} from ${from}, seed ${seed} ${w.model}`)
+      const shown = ws.filter(w => w.possible_change || w.rate_changed)
+      assert.ok(shown.length > 0, `x${factor} from ${from}, seed ${seed}`)
+      for (const w of shown) assert.ok(!missesBy10(w, ODD_BASE[w.model] * factor), `x${factor} from ${from}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+    }
+  }
+})
+
+test('series: a figure from before a change says that the runs do not agree', () => {
+  let pending = 0
+  for (let seed = 1; seed <= 5; seed++) {
+    for (const w of weeklyOf(oddSeriesRuns({ factorFrom: 7, factor: 2, seed }))) {
+      if (w.pending_change || w.predates_change || w.lone_change) {
+        assert.equal(w.runs_agree, false, `seed ${seed} ${w.model}`)
+        if (w.pending_change) pending++
+      }
+    }
+  }
+  assert.ok(pending > 0)
 })
 
 test('poolCellWindow and poolSeries: empty input', () => {

@@ -165,7 +165,7 @@ for (let i = 0; i < reps; i++) {
     if (e.rate_changed) a.changed++
     else if (e.possible_change) a.possible++
     a.runs += e.n_runs
-    const marked = e.pending_change != null || e.predates_change != null
+    const marked = e.pending_change != null || e.predates_change != null || e.lone_change != null
     if (marked) {
       a.old++
       if (e.pp_per_suite && e.pp_per_suite.lo <= before && before <= e.pp_per_suite.hi) a.oldCover++
@@ -179,7 +179,7 @@ for (let i = 0; i < reps; i++) {
       const r = e.pp_per_suite
       const fig = r ? `${(r.lo / truth).toFixed(2)} ${(r.median / truth).toFixed(2)} ${(r.hi / truth).toFixed(2)}` : e.pp_per_suite_max != null ? `at most ${(e.pp_per_suite_max / truth).toFixed(2)}` : 'none'
       const day = t => (t ? `run ${Math.round((Date.parse(t) - Date.parse(results[0].started_at)) / (7 * 86_400_000))}` : '-')
-      const flags = [e.rate_changed && 'rate_changed', e.possible_change && 'possible_change', e.cut_at && `cut ${day(e.cut_at)}`, e.pending_change && `pending ${day(e.pending_change)}`, e.predates_change && `predates ${day(e.predates_change)}`, e.change && `change since ${day(e.change.since)} odds ${e.change.odds == null ? 'n/a' : e.change.odds.toFixed(1)}`].filter(Boolean)
+      const flags = [e.rate_changed && 'rate_changed', e.possible_change && 'possible_change', e.cut_at && `cut ${day(e.cut_at)}`, e.pending_change && `pending ${day(e.pending_change)}`, e.predates_change && `predates ${day(e.predates_change)}`, e.lone_change && `lone ${day(e.lone_change)}`, e.change && `change since ${day(e.change.since)} odds ${e.change.odds == null ? 'n/a' : e.change.odds.toFixed(1)}`].filter(Boolean)
       console.log(`campaign ${i} ${c.model.padEnd(9)} ${e.status.padEnd(12)} ${fig.padEnd(16)} runs ${e.n_runs} spare ${e.spare_run_ids?.length ?? 0} odd ${e.dropped_run_ids?.length ?? 0} unfit ${e.unfit_run_ids?.length ?? 0}  ${flags.join(', ')}`)
     }
   }

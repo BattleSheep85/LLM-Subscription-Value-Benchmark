@@ -24,6 +24,7 @@ import {
   SURFACE_VERDICTS,
   SAMPLE_NOTE,
   SAMPLE_MARKER_FILE,
+  historyOf,
 } from '../scripts/build-site.mjs'
 import { generateSampleData, samplePricing, samplePlans, SAMPLE_ACCOUNTS, truePpPerSuite } from '../scripts/make-sample-data.mjs'
 import { summarize } from '../shared/analyze.mjs'
@@ -585,6 +586,37 @@ test('a change that the series has not confirmed and a late display are noted', 
   checkMarkup(index, 'index.html')
 })
 
+test('a change that one model alone shows is noted, and its later runs are named', async () => {
+  const { summary, dataDir } = await sample()
+  const template = await readFile(path.join(REPO, 'site', 'template.html'), 'utf8')
+  const copy = plain(summary)
+  const x = seriesOf(copy, 'a-basic')
+  const w = mainOf(cellOf(x, 'a-large'))
+  assert.equal(w.lone_change, null)
+  assert.doesNotMatch(rowOf(seriesBlock(renderIndex(copy, template), 'usage', x.id), 'a-large'), /Figure from before 2/)
+  w.lone_change = '2026-11-02T03:00:00Z'
+  const index = renderIndex(copy, template)
+  const row = rowOf(seriesBlock(index, 'usage', x.id), 'a-large')
+  assert.match(row, /Figure from before 2026-11-02 The runs of this model since then show a higher rate, and the models of this plan together favour no change at that time or later\./)
+  const chart = seriesBlock(index, 'history', x.id).split('<figure class="chart-card">')[1]
+  assert.match(chart, /<text class="ref-label"[^>]*>possible change<\/text>/)
+  checkMarkup(index, 'index.html')
+  // In the history of the model, the runs since that point are named as not in the figure.
+  const data = await loadData(dataDir)
+  const raw = summarize(data.results.map(r => r.result), data.pricing, data.plans).series.find(s => s.account_id === 'a-basic' && s.surface === 'cli')
+  const cell = raw.cells.find(c => c.model === 'a-large')
+  const rw = cell.windows[cell.main_window_id]
+  const held = raw.runs.filter(a => a.cells.some(k => k.model === cell.model))
+  const last = held[held.length - 1]
+  rw.lone_change = last.started_at
+  rw.run_ids = rw.run_ids.filter(id => id !== last.run_id)
+  rw.spare_run_ids = rw.spare_run_ids.filter(id => id !== last.run_id)
+  rw.dropped_run_ids = rw.dropped_run_ids.filter(id => id !== last.run_id)
+  const points = historyOf(raw, cell).points
+  assert.equal(points[points.length - 1].role, 'after')
+  assert.ok(points.slice(0, -1).every(p => p.role !== 'after'))
+})
+
 test('every verdict has a plain sentence, and the page prints it', async () => {
   const { summary, index } = await sample()
   // The verdicts that the analysis can give, read from its source.
@@ -595,7 +627,7 @@ test('every verdict has a plain sentence, and the page prints it', async () => {
   const verdicts = part => [...new Set([...part.matchAll(/verdict(?:: | = )(?:[^'\n]*\? )?'([a-z_]+)'(?: : '([a-z_]+)')?/g)].flatMap(m => [m[1], m[2]].filter(Boolean)))].sort()
   const tier = verdicts(src.slice(tierStart, surfaceStart))
   const surface = verdicts(src.slice(surfaceStart))
-  assert.equal(tier.length, 9, tier.join(' '))
+  assert.equal(tier.length, 10, tier.join(' '))
   assert.equal(surface.length, 8, surface.join(' '))
   assert.deepEqual(Object.keys(TIER_VERDICTS).sort(), tier)
   assert.deepEqual(Object.keys(SURFACE_VERDICTS).sort(), surface)
@@ -905,9 +937,12 @@ test('the Markdown renderer handles the subset the documents use and escapes HTM
   assert.doesNotMatch(renderMarkdown('[x](https://example.org/"onclick="y)'), /"onclick=/)
 })
 
-test('the statement of who wrote the harness is quoted from the documents', () => {
-  assert.equal(findDisclosure(null, 'Intro.\nThe harness was written with a model of one vendor. More.'), 'The harness was written with a model of one vendor.')
-  assert.equal(findDisclosure('No such sentence.', 'Text. A model of one vendor wrote the harness for the owner. More.'), 'A model of one vendor wrote the harness for the owner.')
+test('the statement of who wrote the benchmark program is quoted from the documents', () => {
+  assert.equal(findDisclosure(null, 'Intro.\nThe benchmark program was written with a model of one vendor. More.'), 'The benchmark program was written with a model of one vendor.')
+  assert.equal(findDisclosure('No such sentence.', 'Text. A model of one vendor wrote the benchmark program for the owner. More.'), 'A model of one vendor wrote the benchmark program for the owner.')
+  // The word harness means the program of a vendor on the site, so a sentence with it is
+  // not taken.
+  assert.equal(findDisclosure('The harness was written with a model of one vendor.'), DISCLOSURE_FALLBACK)
   assert.equal(findDisclosure(null, 'nothing'), DISCLOSURE_FALLBACK)
 })
 
