@@ -85,6 +85,7 @@ function checkLimits(acct, where, problems) {
   if (!num(i.recent_activity_minutes, 0, 1440)) bad('idle.recent_activity_minutes', 'a number from 0 to 1440')
   if (!int(acct.suites_per_cell, 0, 100)) bad('suites_per_cell', 'a whole number from 0 to 100')
   if (!num(acct.unit_timeout_seconds, 10, 7200)) bad('unit_timeout_seconds', 'a number from 10 to 7200')
+  if (acct.allow_overage_enabled !== undefined && typeof acct.allow_overage_enabled !== 'boolean') bad('allow_overage_enabled', 'true or false')
   const f = acct.filler
   const fillerOk = f === 'rotate' || f === 'none' || (f && typeof f === 'object' && typeof f.model === 'string' && ID_RE.test(f.model) && (f.effort == null || (typeof f.effort === 'string' && ID_RE.test(f.effort))))
   if (!fillerOk) bad('filler', '"rotate", "none" or { "model": ..., "effort": ... }')

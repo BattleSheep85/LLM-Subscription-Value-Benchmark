@@ -55,6 +55,7 @@ Each item names the direction of the possible error where it is known.
 - Tool rights differ. Claude Code can limit the shell to one command, and the adapter allows only `node --test`. The Codex CLI has no per-command list, so its edit tasks run in the `workspace-write` sandbox and may run any command inside the task folder. Read-only tasks are read-only for both.
 - Effort names are not comparable across vendors. "high" on one model is not "high" on another. The site never puts two vendors' effort levels on one scale.
 - Speed tiers and extra agents can change what a harness charges. The Codex adapter asks for the default service tier and turns subagents off. The Claude Code adapter turns off connectors, slash commands and session storage.
+- Paid overage. A run does not start while the harness shows that paid overage is switched on, unless the account sets `allow_overage_enabled`. The Claude Code adapter reads that state from the rate limit event (`overageStatus`, `overageEnabled`). The Antigravity adapter reads the AI credits setting and fails its login check when credits are on. The Codex adapter cannot see the state before use. It reports overage only when a credit balance falls. So a Codex run can spend paid credits on one task before it stops.
 - Harnesses update themselves. Every result records the harness version. A change between weeks may come from the harness and not from the plan.
 
 ### The Antigravity adapter
@@ -108,6 +109,7 @@ The harness uses only the official, unmodified program of each vendor, in a docu
 - Every OpenAI and Google price, plan price and plan multiplier.
 - The step size and the JSON shape of the live Antigravity meter. The adapter parses defensively and refuses output it does not understand.
 - Whether the finer Claude Code usage report truncates or rounds.
+- What the `overageStatus` values of Claude Code mean on an account with usage credits switched on. The field names come from the SDK type definitions. The one live reading was `rejected` with the reason `org_level_disabled`, on an account with overage off. The adapter treats `allowed` and `allowed_warning` as "switched on".
 - Whether each meter is linear over its whole range.
 - How long each meter lags behind usage. The `sample` command measures this on a live account.
 - Whether a push by deploy key counts as repository activity. GitHub disables scheduled workflows in a public repository after 60 days without activity.

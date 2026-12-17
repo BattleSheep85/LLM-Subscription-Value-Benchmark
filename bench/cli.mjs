@@ -134,6 +134,13 @@ async function cmdDoctor(config, values) {
     if (m.note) console.log(`  note              ${m.note}`)
     printWindows(m.windows)
     if (m.overage === true) console.log('  PROBLEM  paid overage is in use: runs will be skipped until it is off or the window resets')
+    if (m.overage_enabled === true) {
+      if (a.allow_overage_enabled === true) console.log('  WARNING  paid overage is switched on, and "allow_overage_enabled" accepts that: a run can bill money past a limit')
+      else {
+        console.log('  PROBLEM  paid overage is switched on: runs will be skipped. Turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account')
+        bad++
+      }
+    }
     if (adapter.localActivity) {
       const la = await adapter.localActivity(account.idle.recent_activity_minutes)
       console.log(`  local sessions    ${la.active ? 'ACTIVE in the last minutes (a run would wait)' : `quiet (last activity ${la.minutes_since_last ?? 'never'} min ago)`}`)

@@ -228,6 +228,15 @@ export async function runAccount(account, deps) {
     flags.add('overage_in_use')
     return finish('skipped_near_limit', 'paid overage is in use on this account')
   }
+  // Paid overage that is switched on can bill money the moment a limit is reached, and a
+  // harness in a non-interactive mode may not ask first. The run starts only if the owner
+  // of the account accepts that in the configuration.
+  if (first.overage_enabled === true) {
+    flags.add('overage_enabled')
+    if (account.allow_overage_enabled !== true) {
+      return finish('skipped_near_limit', 'paid overage is switched on for this account: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account')
+    }
+  }
   let idle = false
   if (deps.skipIdleCheck) {
     // Manual override for tests of the set-up. The result says so.

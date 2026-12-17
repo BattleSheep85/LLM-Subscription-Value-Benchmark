@@ -26,6 +26,7 @@ export function createSimAdapter(opts = {}) {
     units: 0,
     billing: opts.billing ?? 'subscription',
     overageAfterUnits: opts.overageAfterUnits ?? Infinity,
+    overageEnabled: opts.overageEnabled ?? null,
     failUnits: opts.failUnits ?? false,
     foreignPerRead: opts.foreignPerRead ?? 0,
     localActive: opts.localActive ?? false,
@@ -67,6 +68,7 @@ export function createSimAdapter(opts = {}) {
         free: true,
         source: 'sim',
         overage: false,
+        overage_enabled: state.overageEnabled,
         windows: [
           { id: 'session', kind: 'session', used_pp: display(session), step_pp: state.step, resets_at: '2030-01-01T05:00:00Z' },
           { id: 'weekly', kind: 'weekly', used_pp: display(weekly), step_pp: state.step, resets_at: '2030-01-07T00:00:00Z', primary: true },

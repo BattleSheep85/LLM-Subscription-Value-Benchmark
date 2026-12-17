@@ -15,7 +15,8 @@
 //
 //   probe()      -> { ok, version, billing, problems: string[], info: object }
 //   readMeter()  -> { ok, windows: Window[], source, free, probeUnit?: UnitFields, overage?: boolean|null,
-//                     limited?: boolean, note?: string, error?: string, billing?: string }
+//                     overage_enabled?: boolean|null, limited?: boolean, note?: string, error?: string,
+//                     billing?: string }
 //   runUnit({ prompt, profile, cell, cwd, timeoutMs })
 //                -> { ok, usage_by_model, turns, reported_cost_usd, billing, overage, effort_effective,
 //                     cache_ttl, error, duration_ms, limited?: boolean }
@@ -27,6 +28,10 @@
 // A failed readMeter may set `billing` (for example "api_key") when the failure itself shows
 // that the login is not the subscription. The runner then ends the run as "skipped_auth".
 // `turns` is whatever the harness counts as a turn. It is not comparable across harnesses.
+//
+// `overage` is true when paid overage is in use. `overage_enabled` is true when the harness
+// shows that paid overage is switched on and could start. The runner then skips the run
+// unless the account sets "allow_overage_enabled": true. Null means the harness does not say.
 
 import path from 'node:path'
 

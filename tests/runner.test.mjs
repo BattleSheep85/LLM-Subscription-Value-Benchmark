@@ -111,6 +111,28 @@ test('the run stops when paid overage comes into use', async () => {
   assert.equal(adapter.state.units, 3)
 })
 
+test('a run does not start while paid overage is switched on, unless the account accepts it', async () => {
+  let adapter = createSimAdapter({ overageEnabled: true })
+  let r = await go(account(), adapter)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.match(r.status_detail, /paid overage is switched on/)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(adapter.state.units, 0)
+  // The owner accepts the risk: the run goes ahead and the result still carries the flag.
+  adapter = createSimAdapter({ overageEnabled: true })
+  r = await go(account({ allow_overage_enabled: true }), adapter)
+  assert.ok(['ok', 'partial'].includes(r.status), r.status_detail)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.ok(adapter.state.units > 0)
+  // Overage that is off, or not reported, changes nothing.
+  for (const overageEnabled of [false, null]) {
+    adapter = createSimAdapter({ overageEnabled })
+    r = await go(account(), adapter)
+    assert.ok(!r.flags.includes('overage_enabled'))
+    assert.ok(adapter.state.units > 0)
+  }
+})
+
 test('three failed units in a row end the run', async () => {
   const adapter = createSimAdapter({ failUnits: true })
   const r = await go(account(), adapter)

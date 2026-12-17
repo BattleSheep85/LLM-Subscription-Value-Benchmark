@@ -329,7 +329,15 @@ export function createAdapter(account, ctx = {}) {
     }
     const overage = rle.length ? rle.some(i => i.isUsingOverage === true || i.overageInUse === true || i.rateLimitType === 'overage') : null
     const limited = rle.some(i => i.status === 'rejected')
-    return { init, rateLimit: last, billing, overage, limited }
+    // Whether paid overage can start on this account, before any of it is in use. Headless
+    // mode bills such credits without a question, so the runner refuses to start when this
+    // is true. Field names come from the SDK types; a live reading showed "rejected".
+    let overageEnabled = null
+    if (last) {
+      if (last.overageEnabled === true || last.overageStatus === 'allowed' || last.overageStatus === 'allowed_warning') overageEnabled = true
+      else if (last.overageEnabled === false || last.overageStatus === 'rejected') overageEnabled = false
+    }
+    return { init, rateLimit: last, billing, overage, overageEnabled, limited }
   }
 
   async function runModel({ prompt, model, effort, tools, allowed, cwd, timeoutMs, editing }) {
@@ -354,6 +362,7 @@ export function createAdapter(account, ctx = {}) {
       reported_cost_usd: Number.isFinite(result?.total_cost_usd) ? result.total_cost_usd : null,
       billing: seen.billing,
       overage: seen.overage,
+      overage_enabled: seen.overageEnabled,
       limited: seen.limited,
       effort_effective: typeof seen.init?.effort === 'string' ? seen.init.effort : null,
       cache_ttl: cacheTtl(byModel),
@@ -409,9 +418,9 @@ export function createAdapter(account, ctx = {}) {
       note = 'no rate limit event on the probe response'
     }
     if (!windows.length) {
-      return { ok: false, windows: [], source, free: false, probeUnit, overage: p.overage, limited: p.limited, error: p.error ?? 'the harness reported no plan meter (not a subscription login?)' }
+      return { ok: false, windows: [], source, free: false, probeUnit, overage: p.overage, overage_enabled: p.overage_enabled, limited: p.limited, error: p.error ?? 'the harness reported no plan meter (not a subscription login?)' }
     }
-    return { ok: true, windows: windows.map(w => ({ ...w, used_pp: round(w.used_pp, 4) })), source, free: false, probeUnit, overage: p.overage, limited: p.limited, note }
+    return { ok: true, windows: windows.map(w => ({ ...w, used_pp: round(w.used_pp, 4) })), source, free: false, probeUnit, overage: p.overage, overage_enabled: p.overage_enabled, limited: p.limited, note }
   }
 
   async function runUnit({ prompt, profile, cell, cwd, timeoutMs }) {

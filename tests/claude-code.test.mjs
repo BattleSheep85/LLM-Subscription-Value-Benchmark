@@ -440,3 +440,22 @@ test('runUnit: overageInUse is detected as overage', async () => {
   const r = await adapter.runUnit({ prompt: 'x', profile: 'read', cell: { model: 'claude-sonnet-5-5' }, cwd: dir, timeoutMs: 30_000 })
   assert.equal(r.overage, true)
 })
+
+test('readMeter: overage that is switched on is reported before any of it is in use', async () => {
+  let s = await setup({ rateLimit: rateLimit({ overageStatus: 'allowed', overageDisabledReason: undefined }), usageReport: usageReport(10.4) })
+  let m = await s.adapter.readMeter()
+  assert.equal(m.ok, true, m.error)
+  assert.equal(m.overage, false)
+  assert.equal(m.overage_enabled, true)
+  s = await setup({ rateLimit: rateLimit({ overageStatus: undefined, overageEnabled: true }), usageReport: usageReport(10.4) })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, true)
+  // "rejected" is the live reading on an account with overage turned off.
+  s = await setup({ rateLimit: rateLimit(), usageReport: usageReport(10.4) })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, false)
+  // No statement at all stays unknown.
+  s = await setup({ rateLimit: rateLimit({ overageStatus: undefined, overageDisabledReason: undefined }), usageReport: usageReport(10.4) })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, null)
+})
