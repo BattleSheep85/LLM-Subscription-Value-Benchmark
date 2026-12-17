@@ -4,7 +4,6 @@
   "description": "Measures how much of an LLM subscription plan a fixed workload uses, and what that plan allowance is worth at API list prices.",
   "type": "module",
   "private": true,
-  "license": "MIT",
   "engines": {
     "node": ">=22"
   },

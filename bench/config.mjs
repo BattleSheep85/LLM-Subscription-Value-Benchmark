@@ -63,14 +63,14 @@ export function normalizeConfig(raw, baseDir = process.cwd()) {
       problems.push(`${where} must be an object`)
       continue
     }
-    if (typeof a.id !== 'string' || !ID_RE.test(a.id)) problems.push(`${where}.id must be a short label with no personal data, for example "claude-pro-a"`)
+    if (typeof a.id !== 'string' || !ID_RE.test(a.id)) problems.push(`${where}.id must be a short label with no personal data, for example "plan-a"`)
     if (/@/.test(a.id ?? '')) problems.push(`${where}.id must not be an e-mail address`)
     if (seen.has(a.id)) problems.push(`${where}.id "${a.id}" is used twice`)
     seen.add(a.id)
     if (typeof a.adapter !== 'string') problems.push(`${where}.adapter is missing`)
-    if (typeof a.plan !== 'string' || !ID_RE.test(a.plan)) problems.push(`${where}.plan must be a plan id from data/plans.json, for example "anthropic/pro"`)
+    if (typeof a.plan !== 'string' || !ID_RE.test(a.plan)) problems.push(`${where}.plan must be a plan id from data/plans.json, in the form "vendor/plan"`)
     if (!Array.isArray(a.cells) || !a.cells.length) problems.push(`${where}.cells must list at least one { model, effort }`)
-    for (const [j, c] of (a.cells ?? []).entries()) {
+    for (const [j, c] of (Array.isArray(a.cells) ? a.cells : []).entries()) {
       if (!c || typeof c.model !== 'string' || !ID_RE.test(c.model)) problems.push(`${where}.cells[${j}].model is missing or invalid`)
       if (c && c.effort != null && (typeof c.effort !== 'string' || !ID_RE.test(c.effort))) problems.push(`${where}.cells[${j}].effort is invalid`)
     }
@@ -78,7 +78,7 @@ export function normalizeConfig(raw, baseDir = process.cwd()) {
       ...a,
       enabled: a.enabled !== false,
       unattended: a.unattended !== false,
-      cells: (a.cells ?? []).map(c => ({ model: c.model, effort: c.effort ?? null })),
+      cells: (Array.isArray(a.cells) ? a.cells : []).map(c => ({ model: c?.model, effort: c?.effort ?? null })),
       idle: merge(defaults.idle, a.idle),
       budget: merge(defaults.budget, a.budget),
       meter: merge(defaults.meter, a.meter),

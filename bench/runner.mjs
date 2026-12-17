@@ -21,13 +21,13 @@ import { mkdir, rm } from 'node:fs/promises'
 import { analyzeResult, bindingKind, primaryWindow } from '../shared/analyze.mjs'
 import { SCHEMA_VERSION, PROTOCOL_VERSION, validateResult } from '../shared/schema.mjs'
 import { listProcessNames, sleep as realSleep } from './proc.mjs'
+import { HARNESS_PROCESS_NAMES } from './adapters/index.mjs'
 import { clip, scrub } from './adapters/common.mjs'
 import * as defaultWorkload from './workload/tasks.mjs'
 
 // Process names of known assistants and harnesses. The count is recorded with the result
 // as context. It does not gate the run (a desktop app can sit idle in the background);
 // the meter and the local-activity check do.
-const KNOWN_PROCESS_NAMES = ['claude', 'codex', 'agy', 'antigravity', 'gemini', 'cursor', 'cursor-agent', 'windsurf', 'copilot', 'opencode', 'aider', 'chatgpt', 'kiro', 'amp', 'goose', 'qwen']
 
 const iso = d => d.toISOString().replace(/\.\d{3}Z$/, 'Z')
 
@@ -210,9 +210,12 @@ export async function runAccount(account, deps) {
 
   // 2. Idle gate.
   const names = processNames()
-  idleInfo.other_processes = names ? names.filter(n => KNOWN_PROCESS_NAMES.includes(n)).length : 0
+  idleInfo.other_processes = names ? names.filter(n => HARNESS_PROCESS_NAMES.includes(n)).length : 0
   let first = await read('idle check')
-  if (!first.ok) return finish(first.probeUnit?.billing === 'api_key' ? 'skipped_auth' : 'error', first.error ?? 'could not read the plan meter')
+  if (!first.ok) {
+    const apiKey = first.billing === 'api_key' || first.probeUnit?.billing === 'api_key'
+    return finish(apiKey ? 'skipped_auth' : 'error', first.error ?? 'could not read the plan meter')
+  }
   if (first.overage === true) {
     flags.add('overage_in_use')
     return finish('skipped_near_limit', 'paid overage is in use on this account')

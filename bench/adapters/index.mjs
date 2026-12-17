@@ -15,3 +15,7 @@ export async function loadAdapter(account, ctx) {
   const mod = await load()
   return mod.createAdapter(account, ctx)
 }
+
+// Process names of coding harnesses. The idle check counts how many of them are running on
+// the machine and records the count. The count is information only: the meter decides.
+export const HARNESS_PROCESS_NAMES = ['claude', 'codex', 'agy', 'antigravity', 'gemini', 'cursor', 'cursor-agent', 'windsurf', 'copilot', 'opencode', 'aider', 'chatgpt', 'kiro', 'amp', 'goose', 'qwen']

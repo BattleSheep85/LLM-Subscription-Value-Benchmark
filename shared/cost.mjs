@@ -107,16 +107,22 @@ export function findPrice(pricing, vendor, modelId, date) {
 function pricesFor(entry, usage) {
   let prices = entry.prices
   let tierAssumed = false
+  let tierApplied = false
   if (Array.isArray(entry.tiers) && entry.tiers.length) {
     if (usage.max_prompt_tokens == null) {
       tierAssumed = true // the harness did not report request sizes: base tier assumed, and flagged
     } else {
       for (const t of entry.tiers) {
-        if (usage.max_prompt_tokens > t.when.max_prompt_tokens_over) prices = { ...prices, ...t.prices }
+        if (usage.max_prompt_tokens > t.when.max_prompt_tokens_over) {
+          prices = { ...prices, ...t.prices }
+          // The unit reports only its largest request, so the higher tier prices the whole
+          // unit. That can overstate the cost, and it is flagged for that reason.
+          tierApplied = true
+        }
       }
     }
   }
-  return { prices, tierAssumed }
+  return { prices, tierAssumed, tierApplied }
 }
 
 /**
@@ -160,8 +166,9 @@ export function costOfUsage(usageByModel, pricing, vendor, date, opts = {}) {
       byModel[modelId] = { usd: null, price_model: null }
       continue
     }
-    const { prices, tierAssumed } = pricesFor(entry, u)
+    const { prices, tierAssumed, tierApplied } = pricesFor(entry, u)
     if (tierAssumed) flags.add('price_tier_assumed')
+    if (tierApplied) flags.add('long_prompt_tier_whole_unit')
     let c = 0
     for (const k of USAGE_KEYS) {
       const n = u[k] || 0

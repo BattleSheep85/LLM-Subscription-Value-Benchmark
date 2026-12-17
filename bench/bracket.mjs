@@ -119,6 +119,8 @@ export async function runBracket(account, deps) {
 
   const pr = await adapter.probe()
   if (!pr.ok) return finish('skipped_auth', pr.problems[0] ?? 'the harness is not ready')
+  // Same rule as a command-line run: stop when the login is shown to bill something else.
+  if (pr.billing && pr.billing !== 'subscription' && pr.billing !== 'unknown') return finish('skipped_auth', `billing mode is ${pr.billing}, not the subscription`)
 
   const t = workload.getTask(task)
   const dir = path.join(deps.workDir ?? path.join(os.homedir(), '.llm-sub-bench'), 'desktop', account.id, task)
@@ -189,7 +191,9 @@ export async function runBracket(account, deps) {
       duration_ms: Math.max(0, (lastActivity ?? now().getTime()) - t0),
       usage_by_model: usage,
       turns: session && session.found ? session.requests : null,
-      billing: 'subscription',
+      // Fail closed: the meter reading goes through the command-line harness, and nothing
+      // here shows how the desktop app itself was billed.
+      billing: 'unknown',
     }, check.task_ok),
   )
   await sleep(account.meter.settle_seconds * 1000)

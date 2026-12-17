@@ -218,7 +218,8 @@ export function validateResult(r) {
       if (e.type === 'meter') checkMeterEvent(c, e, path)
       else if (e.type === 'unit') checkUnitEvent(c, e, path)
       else c.err(`${path}.type`, 'must be "meter" or "unit"')
-      if (typeof e.at === 'string' && prevAt && e.at < prevAt) c.err(`${path}.at`, 'goes back in time')
+      // Compare as times: in text, "00.5Z" sorts before "00Z".
+      if (typeof e.at === 'string' && prevAt && Date.parse(e.at) < Date.parse(prevAt)) c.err(`${path}.at`, 'goes back in time')
       if (typeof e.at === 'string') prevAt = e.at
     })
     if (r.status === 'ok') {
@@ -228,7 +229,7 @@ export function validateResult(r) {
       if (units < 1) c.err('$.events', 'an "ok" run needs at least one unit')
     }
   }
-  if (typeof r.started_at === 'string' && typeof r.finished_at === 'string' && r.finished_at < r.started_at) {
+  if (typeof r.started_at === 'string' && typeof r.finished_at === 'string' && Date.parse(r.finished_at) < Date.parse(r.started_at)) {
     c.err('$.finished_at', 'is before started_at')
   }
   for (const hit of findPrivateData(r)) c.errors.push(`private data check, ${hit}`)
@@ -261,7 +262,13 @@ export function validatePricing(p) {
       if (requireBase) for (const k of ['input', 'output']) if (pr[k] == null) c.err(pp, `missing "${k}"`)
     }
     checkPrices(m.prices, `${path}.prices`, true)
-    if (m.api_default_cache_write != null) c.oneOf(m.api_default_cache_write, `${path}.api_default_cache_write`, ['cache_write_5m', 'cache_write_1h'])
+    if (m.api_default_cache_write != null) {
+      c.oneOf(m.api_default_cache_write, `${path}.api_default_cache_write`, ['cache_write_5m', 'cache_write_1h'])
+      // Otherwise cost.mjs would price those writes at the plain input price without a flag.
+      if (m.prices && typeof m.prices === 'object' && m.prices[m.api_default_cache_write] == null) {
+        c.err(`${path}.api_default_cache_write`, `names "${m.api_default_cache_write}", which has no price in this row`)
+      }
+    }
     if (m.tiers != null) {
       if (!Array.isArray(m.tiers)) c.err(`${path}.tiers`, 'must be an array')
       else

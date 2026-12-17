@@ -170,6 +170,50 @@ function sameReset(a, b) {
 }
 
 /**
+ * Step-to-step span of one segment: the own cost between the first and the last observed
+ * step of the display, and the meter movement between those two steps.
+ *
+ * Why this exists: a run often stops because the display just stepped (the budget rule).
+ * The last reading then sits right after a step, while the first reading sits at a random
+ * place between two steps. First-to-last displayed movement overstates the true movement
+ * by about half a step in that case. Between two steps the true movement is exact (a whole
+ * number of steps), and both ends are found the same way, so the stopping rule cannot tilt
+ * the figure.
+ *
+ * Each step happened somewhere between the reading before it and the reading after it.
+ * The middle of that gap is the estimate. The gap ends give hard bounds, and they are the
+ * same bounds slopeInterval finds from the same readings.
+ *
+ * @param {Point[]} points  readings of one window instance, in order; d must not fall
+ * @returns {null | {steps:number, cost:number, costLo:number, costHi:number, variance:number, nSteps:number}}
+ *   null when fewer than two steps were seen. variance is the variance of `cost`, taking
+ *   each step as equally likely anywhere in its gap.
+ */
+export function edgeSpan(points) {
+  const pts = points.filter(p => Number.isFinite(p.x) && Number.isFinite(p.d))
+  const ticks = []
+  for (let i = 1; i < pts.length; i++) {
+    if (!(pts[i].d - pts[i - 1].d > EPS)) continue
+    // A display that rose across a gap with no own cost (a late meter) belongs to the
+    // nearest earlier gap that has cost in it.
+    let k = i - 1
+    while (k > 0 && pts[i].x - pts[k].x <= EPS) k--
+    if (pts[i].x - pts[k].x <= EPS) continue // it rose before any own cost: not ours to place
+    ticks.push({ lo: pts[k].x, hi: pts[i].x, level: pts[i].d })
+  }
+  if (ticks.length < 2) return null
+  const a = ticks[0]
+  const b = ticks[ticks.length - 1]
+  const steps = b.level - a.level
+  if (!(steps > EPS)) return null
+  const costLo = Math.max(0, b.lo - a.hi)
+  const costHi = b.hi - a.lo
+  const cost = Math.max(0, (b.lo + b.hi) / 2 - (a.lo + a.hi) / 2)
+  const variance = ((a.hi - a.lo) ** 2 + (b.hi - b.lo) ** 2) / 12
+  return { steps, cost, costLo, costHi, variance, nSteps: ticks.length }
+}
+
+/**
  * Full estimate for one meter window across a run.
  * @param {{x:number, d:number, resetsAt?: number|string|null}[]} readings
  * @param {number} q

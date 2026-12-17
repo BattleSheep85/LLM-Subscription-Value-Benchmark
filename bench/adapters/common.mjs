@@ -15,7 +15,7 @@
 //
 //   probe()      -> { ok, version, billing, problems: string[], info: object }
 //   readMeter()  -> { ok, windows: Window[], source, free, probeUnit?: UnitFields, overage?: boolean|null,
-//                     limited?: boolean, note?: string, error?: string }
+//                     limited?: boolean, note?: string, error?: string, billing?: string }
 //   runUnit({ prompt, profile, cell, cwd, timeoutMs })
 //                -> { ok, usage_by_model, turns, reported_cost_usd, billing, overage, effort_effective,
 //                     cache_ttl, error, duration_ms, limited?: boolean }
@@ -23,6 +23,10 @@
 // `probeUnit` is set when reading the meter itself used plan allowance (some harnesses show
 // the meter only on a model response). The runner records it as a unit of role
 // "meter_probe", so its tokens count as own usage like any other.
+//
+// A failed readMeter may set `billing` (for example "api_key") when the failure itself shows
+// that the login is not the subscription. The runner then ends the run as "skipped_auth".
+// `turns` is whatever the harness counts as a turn. It is not comparable across harnesses.
 
 import path from 'node:path'
 
@@ -40,7 +44,7 @@ export function nowIso() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
 }
 
-/** Lower-case id fragment from free text ("Claude Sonnet 5.5" -> "claude-sonnet-5.5"). */
+/** Lower-case id fragment from free text ("Some Model 1.5" -> "some-model-1.5"). */
 export function slug(s, max = 40) {
   return String(s)
     .toLowerCase()
@@ -64,7 +68,7 @@ export function round(x, digits) {
 }
 
 /**
- * The command for a harness: a string ("claude") or an array (["node", "fake.mjs"]).
+ * The command for a harness: a string ("some-cli") or an array (["node", "fake.mjs"]).
  * Returns the program and the arguments that come before the adapter's own.
  */
 export function commandParts(configured, fallback) {

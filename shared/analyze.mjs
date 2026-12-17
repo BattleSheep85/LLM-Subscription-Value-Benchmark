@@ -4,7 +4,7 @@
 // data/pricing.json and data/plans.json, and each of those rows carries its source.
 
 import { costOfUsage, addUsageByModel, totalTokens } from './cost.mjs'
-import { slopeInterval, intersectIntervals, costPerPoint, segmentByWindow, ratioInterval } from './stats.mjs'
+import { slopeInterval, intersectIntervals, costPerPoint, segmentByWindow, ratioInterval, edgeSpan } from './stats.mjs'
 
 // How many windows of each kind fit in an average month. A short "session" window is not
 // converted: where a plan also has a longer window, the longer one caps what can be used.
@@ -45,12 +45,24 @@ function estimate(points, step) {
   const combined = intersectIntervals(intervals)
   let deltaPp = 0
   let costSpanned = 0
+  let edge = null
   for (const seg of segments) {
     if (seg.length < 2) continue
     deltaPp += seg[seg.length - 1].d - seg[0].d
     costSpanned += seg[seg.length - 1].x - seg[0].x
+    const e = edgeSpan(seg)
+    if (e) {
+      if (!edge) edge = { steps_pp: 0, cost_usd: 0, cost_lo_usd: 0, cost_hi_usd: 0, variance_usd2: 0, segments: 0 }
+      edge.steps_pp += e.steps
+      edge.cost_usd += e.cost
+      edge.cost_lo_usd += e.costLo
+      edge.cost_hi_usd += e.costHi
+      edge.variance_usd2 += e.variance
+      edge.segments += 1
+    }
   }
-  return { combined, segments: segments.length, deltaPp, costSpanned }
+  if (edge) edge.usd_per_pp = edge.steps_pp > 0 ? edge.cost_usd / edge.steps_pp : null
+  return { combined, segments: segments.length, deltaPp, costSpanned, edge }
 }
 
 /**
@@ -92,9 +104,10 @@ export function analyzeResult(result, pricing) {
       timeline.push({ type: 'unit', unitIndex: units.length - 1 })
     } else if (e.type === 'meter') {
       for (const w of e.windows) {
-        if (!windows.has(w.id)) windows.set(w.id, { id: w.id, kind: w.kind, scope: w.scope ?? null, primary: w.primary ?? null, step: w.step_pp, unit: w.unit ?? 'percent', points: [] })
+        if (!windows.has(w.id)) windows.set(w.id, { id: w.id, kind: w.kind, scope: w.scope ?? null, primary: w.primary ?? null, step: w.step_pp, unit: w.unit ?? 'percent', points: [], displays: new Map() })
         const rec = windows.get(w.id)
         rec.step = Math.max(rec.step, w.step_pp)
+        rec.displays.set(`${e.source}|${w.step_pp}`, w.step_pp)
         rec.points.push({ x, xAsReported, d: w.used_pp, resetsAt: w.resets_at ?? null, seq: e.seq })
       }
       timeline.push({ type: 'meter', event: e, x })
@@ -112,6 +125,17 @@ export function analyzeResult(result, pricing) {
     } else {
       units[t.unitIndex].meterBefore = lastMeter
       pending.push(units[t.unitIndex])
+    }
+  }
+
+  // Readings of one window from different sources or steps can round in different ways, so
+  // they do not share one display offset. Each reading still lies within one step of the
+  // truth by its own rule, and the two largest steps together cover any pair of rules.
+  for (const w of windows.values()) {
+    if (w.displays.size > 1) {
+      const steps = [...w.displays.values()].sort((a, b) => b - a)
+      w.step = steps[0] + steps[1]
+      flags.add(`mixed_displays:${w.id}`)
     }
   }
 
@@ -137,6 +161,9 @@ export function analyzeResult(result, pricing) {
       delta_pp: est.deltaPp,
       cost_spanned_usd: est.costSpanned,
       segments: est.segments,
+      // Own cost and meter movement between the first and the last observed step of the
+      // display. Null until the display has stepped twice. Pooling uses only this.
+      edge: est.edge,
       ...j,
       usd_per_pp_as_reported: intervalToJson(estAsReported.combined).usd_per_pp,
       // Value of a full window at API list price: 100 points times dollars per point.
@@ -209,7 +236,10 @@ export function analyzeResult(result, pricing) {
         for (const wa of u.meterAfter.windows) {
           const wb = u.meterBefore.windows.find(w => w.id === wa.id)
           if (!wb) continue
-          if (wa.resets_at && wb.resets_at && wa.resets_at !== wb.resets_at && wa.used_pp < wb.used_pp) continue
+          // Skip a pair that spans a window reset, by the same rule that splits segments
+          // (reset time changed, or the display went down).
+          const pair = [{ x: 0, d: wb.used_pp, resetsAt: wb.resets_at ?? null }, { x: 0, d: wa.used_pp, resetsAt: wa.resets_at ?? null }]
+          if (segmentByWindow(pair).length > 1) continue
           if (!observed[wa.id]) observed[wa.id] = { sum: 0, n: 0 }
           observed[wa.id].sum += wa.used_pp - wb.used_pp
           observed[wa.id].n += 1
@@ -311,31 +341,129 @@ function usable(a) {
 }
 
 /**
- * Pool the trailing runs of one series for one window id: total own cost over total meter
- * movement. This assumes the allowance did not change across the pooled runs, and the
- * site says so next to every pooled figure.
+ * Pool the trailing runs of one series for one window id.
+ *
+ * The point estimate is the total own cost between display steps over the total movement
+ * between those steps (see edgeSpan in stats.mjs). A run in which the display stepped
+ * fewer than two times adds nothing to it. Every usable run still adds its hard floor.
+ *
+ * This assumes the allowance did not change across the pooled runs. `runs_agree` is false
+ * when the hard bounds of two runs do not overlap, which means the allowance changed or
+ * one run saw usage from outside the benchmark. The site prints that next to the figure.
  */
 export function poolRuns(analyses, windowId) {
-  let sumCost = 0
-  let sumDelta = 0
-  let segments = 0
-  let step = 0
+  let cost = 0
+  let steps = 0
+  let variance = 0
+  let floor = 0
+  let ceiling = Infinity
   const runIds = []
+  const stepRunIds = []
   for (const a of analyses) {
     const w = a.windows[windowId]
     if (!w || !w.consistent || !a.cost.complete) continue
-    sumCost += w.cost_spanned_usd
-    sumDelta += w.delta_pp
-    segments += w.segments
-    step = Math.max(step, w.step_pp)
     runIds.push(a.run_id)
+    if (w.usd_per_pp.lo != null) floor = Math.max(floor, w.usd_per_pp.lo)
+    if (w.usd_per_pp.hi != null) ceiling = Math.min(ceiling, w.usd_per_pp.hi)
+    if (w.edge && w.edge.steps_pp > 0) {
+      cost += w.edge.cost_usd
+      steps += w.edge.steps_pp
+      variance += w.edge.variance_usd2
+      stepRunIds.push(a.run_id)
+    }
   }
   if (!runIds.length) return null
-  const usdPerPp = sumDelta > 0 ? sumCost / sumDelta : null
-  // Each segment's displayed movement is off by the difference of two rounding errors,
-  // each uniform over one step: variance step^2 / 6 per segment.
-  const relError = sumDelta > 0 ? (step * Math.sqrt(segments / 6)) / sumDelta : null
-  return { n_runs: runIds.length, run_ids: runIds, sum_cost_usd: sumCost, sum_delta_pp: sumDelta, usd_per_pp: usdPerPp, rel_error_1sigma: relError, floor_usd_per_pp: sumDelta + step * segments > 0 ? sumCost / (sumDelta + step * segments) : null }
+  const usdPerPp = steps > 0 && cost > 0 ? cost / steps : null
+  return {
+    n_runs: runIds.length,
+    run_ids: runIds,
+    n_runs_with_steps: stepRunIds.length,
+    sum_cost_usd: cost,
+    sum_steps_pp: steps,
+    usd_per_pp: usdPerPp,
+    rel_error_1sigma: usdPerPp != null ? Math.sqrt(variance) / cost : null,
+    floor_usd_per_pp: floor > 0 ? floor : null,
+    ceiling_usd_per_pp: Number.isFinite(ceiling) ? ceiling : null,
+    runs_agree: floor <= ceiling,
+  }
+}
+
+const mean = xs => (xs.length ? xs.reduce((s, v) => s + v, 0) / xs.length : null)
+
+/**
+ * Work-based figures per model and effort: how much of the plan one suite uses, and how many
+ * suites fit in a window, a month and a plan dollar.
+ *
+ * points per suite = (API list cost of one suite) / (dollars per point of the account)
+ *
+ * This assumes the meter charges each model in proportion to its API list price. Where one
+ * run bounds a cell by itself, `direct_pp_per_suite` carries that independent figure, and the
+ * two can be compared.
+ */
+export function capacityByCell(latest, poolable, pooled, plan) {
+  const kind = bindingKind(latest)
+  const w = kind ? primaryWindow(latest, kind) : null
+  if (!w) return []
+  const per = PERIODS_PER_MONTH[kind] ?? null
+  const price = plan && plan.price_usd_month > 0 ? plan.price_usd_month : null
+  const p = pooled[w.id] && pooled[w.id].usd_per_pp != null ? pooled[w.id] : null
+  const figures = (usdPerPp, suiteUsd) => {
+    if (usdPerPp == null || !(usdPerPp > 0) || !Number.isFinite(usdPerPp) || !(suiteUsd > 0)) return null
+    const perWindow = (100 * usdPerPp) / suiteUsd
+    return {
+      pp_per_suite: suiteUsd / usdPerPp,
+      suites_per_window: perWindow,
+      suites_per_month: per ? perWindow * per : null,
+      suites_per_plan_usd: per && price ? (perWindow * per) / price : null,
+    }
+  }
+  const out = []
+  for (const c of latest.cells) {
+    // Mean suite cost over the pooled runs that hold a whole suite for this cell.
+    const costs = []
+    const tokens = []
+    for (const a of poolable) {
+      const m = a.cells.find(x => x.model === c.model && (x.effort ?? null) === (c.effort ?? null))
+      if (m && m.suite_usd != null && m.suites_complete >= 1) {
+        costs.push(m.suite_usd)
+        tokens.push(m.suite_tokens)
+      }
+    }
+    const suiteUsd = mean(costs)
+    const row = {
+      model: c.model,
+      effort: c.effort ?? null,
+      window_id: w.id,
+      window_kind: kind,
+      periods_per_month: per,
+      n_runs: costs.length,
+      suite_usd: suiteUsd,
+      suite_tokens: mean(tokens),
+      latest: null,
+      pooled: null,
+      direct_pp_per_suite: c.windows[w.id]?.pp_per_suite_direct ?? null,
+      assumes: 'meter_proportional_to_api_list_price',
+    }
+    if (suiteUsd != null) {
+      // A low dollars-per-point bound is a high points-per-suite bound, and the reverse.
+      const lo = figures(w.usd_per_pp.lo, suiteUsd)
+      const mid = figures(w.usd_per_pp.mid, suiteUsd)
+      const hi = figures(w.usd_per_pp.hi, suiteUsd)
+      const pick = k => ({ lo: lo ? lo[k] : null, mid: mid ? mid[k] : null, hi: hi ? hi[k] : null })
+      if (w.consistent) {
+        row.latest = {
+          pp_per_suite: { lo: hi ? hi.pp_per_suite : null, mid: mid ? mid.pp_per_suite : null, hi: lo ? lo.pp_per_suite : null },
+          suites_per_window: pick('suites_per_window'),
+          suites_per_month: pick('suites_per_month'),
+          suites_per_plan_usd: pick('suites_per_plan_usd'),
+        }
+      }
+      const f = p ? figures(p.usd_per_pp, suiteUsd) : null
+      if (f) row.pooled = { ...f, rel_error_1sigma: p.rel_error_1sigma, n_runs: p.n_runs }
+    }
+    out.push(row)
+  }
+  return out
 }
 
 /**
@@ -391,7 +519,8 @@ export function summarize(results, pricing, plans, opts = {}) {
         }
       }
     }
-    series.push({ ...s, plan_id: planId, plan_known: !!plan, latest_run_id: latest ? latest.run_id : null, pooled, value, runs: s.runs })
+    const capacity = latest ? capacityByCell(latest, poolable, pooled, plan) : []
+    series.push({ ...s, plan_id: planId, plan_known: !!plan, latest_run_id: latest ? latest.run_id : null, pooled, value, capacity, runs: s.runs })
   }
 
   // Tier checks: a plan's claim against a base plan, per window kind.
@@ -448,7 +577,13 @@ export function summarize(results, pricing, plans, opts = {}) {
           const pb = b.pooled[wb.id]
           if (pa && pb && pa.usd_per_pp != null && pb.usd_per_pp != null) {
             const rel = Math.sqrt((pa.rel_error_1sigma ?? 0) ** 2 + (pb.rel_error_1sigma ?? 0) ** 2)
-            row.pooled = { ratio: pa.usd_per_pp / pb.usd_per_pp, rel_error_1sigma: rel, n_runs: [pa.n_runs, pb.n_runs] }
+            const ratio = pa.usd_per_pp / pb.usd_per_pp
+            // Two-sigma band. One run with outside usage can flip a single-run verdict, so
+            // the pooled verdict is the one to read once several runs exist.
+            let verdict = 'consistent_with_claim'
+            if (ratio * (1 + 2 * rel) < claim.multiple) verdict = 'below_claim'
+            else if (ratio * (1 - 2 * rel) > claim.multiple) verdict = 'above_claim'
+            row.pooled = { ratio, rel_error_1sigma: rel, n_runs: [pa.n_runs_with_steps ?? pa.n_runs, pb.n_runs_with_steps ?? pb.n_runs], runs_agree: pa.runs_agree !== false && pb.runs_agree !== false, verdict }
           }
           tierChecks.push(row)
         }

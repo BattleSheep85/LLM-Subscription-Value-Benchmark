@@ -6,6 +6,8 @@ This document describes what the benchmark measures and how one run works. It al
 
 It measures one quantity: how many percentage points of a plan's usage meter a fixed piece of work consumes. This document writes a percentage point as "pp".
 
+The headline per model and effort is "pp per suite": the share of the plan window that one pass through the standard tasks uses.
+
 Every other figure on the site is arithmetic on that quantity and on public prices:
 
 - API-equivalent cost per point. The same tokens have a cost at the vendor's API list price. Divide that cost by the meter movement.
@@ -48,7 +50,7 @@ The site shows skipped runs too. They prove that the automation is alive, and th
 
 ## From meter readings to a number
 
-A plan meter shows usage in steps, often whole percent. The benchmark knows its own token use exactly. A plain before-and-after difference can be wrong by a full step at each end. That is too coarse for a run that moves the meter by two or three steps.
+A plan meter shows usage in steps, often whole percent. The benchmark knows its own token use exactly. A plain before-and-after difference can be wrong by a full step at each end. That is too coarse for a run that moves the meter by two or three steps. So the harness reads the meter after every unit of work, and the estimator uses all of those readings.
 
 The estimator uses every reading and makes one assumption. During a run, the true meter value is a straight line in the benchmark's own cumulative cost: `p = a + s * x`. The display shows that value rounded to a step `q` in some fixed way (floor, round or ceiling). Then each reading `i` with display `d_i` obeys
 
@@ -62,15 +64,20 @@ The slopes that fit all readings are the intersection of these pairwise bounds. 
 
 Three properties follow.
 
-- The estimate has no ceiling until the display moves by more than one step. Until then the site shows "at least $X per point".
+- The estimate has no ceiling until the display steps two times. Until then the site shows "at least $X per point".
+- After two steps, the width of the interval depends on the size of one unit of work, not on the size of a meter step. The benchmark knows the cost between the two steps to within one unit at each end.
 - If no straight line fits, the analysis flags the run as `inconsistent`. Other usage moved the meter, or the meter was late, or the meter does not weight tokens in proportion to their API price.
 - Usage from outside the benchmark can only push the meter up. It can make a plan look smaller. It cannot lift the floor above the truth.
 
 ### Pooled figure
 
-One weekly run on a whole-percent meter gives a wide interval. So the site also shows a pooled figure over the last eight runs of an account on the same plan. The pooled figure is total own cost divided by total displayed meter movement.
+The site also shows a pooled figure over the last eight runs of an account on the same plan. It counts only from step to step. For each run it takes the own cost between the first and the last observed step of the display, and the meter movement between those two steps. The pooled figure is the sum of those costs divided by the sum of those movements.
 
-The displayed movement of each window segment is off by the difference of two rounding errors. For `n` segments the pooled figure has an error of about `q * sqrt(n / 6) / total movement`. The pooled figure assumes a constant plan allowance across those weeks. The chart over time shows when that assumption breaks.
+The first-to-last difference is not used, because it is biased. A run stops when the display reaches the budget, so the last reading comes right after a step. The first reading comes at a random place between two steps. The displayed movement is then about half a step larger than the true movement. At a budget of 2 points, that makes a plan look about 25% smaller than it is. Between two steps the true movement is exact, and both ends are found the same way, so the stopping rule cannot tilt the figure. A test in `tests/analyze.test.mjs` simulates 300 such runs and checks that the pooled figure stays within 5% of the truth.
+
+Each step happened somewhere between two readings. The estimator takes the middle of that gap, and the error it reports comes from the two gaps of each run. A run with fewer than two steps adds nothing to the pooled figure. It still adds its floor.
+
+The pooled figure assumes a constant plan allowance across those weeks. The analysis checks that assumption: if the exact intervals of two pooled runs do not overlap, the site says that the runs disagree. Then the allowance changed, or one run saw outside usage.
 
 ## Cost at API prices
 
@@ -88,7 +95,9 @@ Some harnesses request a longer-lived prompt cache on a subscription login than 
 
 The value multiple compares a plan with the same vendor's API prices. A vendor with a high API price gets a high multiple for the same tokens. The multiple does not rank vendors.
 
-For comparisons across vendors the site shows a work-based figure. It is the number of standard suites that one month of the plan can run at a given model and effort, in total and per plan dollar. That figure does not depend on API prices. It does depend on the model, so the site shows the task completion counts beside it.
+For comparisons across vendors the site shows work-based figures per model and effort: pp per suite, and the number of standard suites that fit in one window, in one month and in one plan dollar. These figures depend on the model, so the site shows the task completion counts beside them.
+
+The analysis computes pp per suite in two ways. The direct way uses only the meter steps seen while that one model ran, and it needs two steps inside that block of units. The derived way multiplies the API cost of the suite by the account's points per dollar from the whole run. The derived figure assumes that the meter charges each model in proportion to its API list price. Where both exist the site shows both, and a gap between them means that the assumption fails for that model.
 
 Monthly value assumes that the owner uses the whole weekly allowance every week on this kind of work. Few people do that. A short session window also limits how fast the owner can use the weekly allowance.
 
@@ -104,17 +113,20 @@ The two plans are separate accounts, and their runs happen at different times. T
 
 ## Budget and precision
 
-On a whole-percent meter, the estimate has a ceiling only after the display moves by two steps or more. A range of plus or minus 10% needs about ten steps.
+On a whole-percent meter, a run must see the display step two times. From a random start that takes between 1 and 2 points of the window, 1.5 on average. No method that reads a whole-percent display can do it for less.
 
-The default budget is 2 points of a weekly window and 25 points of a session window per run. With that budget, one run on a whole-percent weekly meter gives a floor and a wide range. A session window gives a tight range. The pooled weekly figure reaches an error under 10% after about eight runs that each use the full budget.
+The default budget is 2 points of a weekly window and 25 points of a session window per run, so a weekly run stops right after the second step. The precision then depends on the unit size. If one unit costs 5% of a meter step, the range is about plus or minus 5%.
 
-Some harnesses report the meter to one decimal. There the same budget gives about ten times the precision.
+On a large plan, one meter step is a lot of work. A run that reaches the unit limit or the time limit before the second step gives a floor and no pooled figure. The owner can raise those limits for that account, or accept the floor.
+
+Some harnesses report the meter to one decimal. There the same run sees about ten times as many steps.
 
 A larger budget buys precision with plan allowance. The account owner makes that choice per account in the configuration.
 
 ## Known limits
 
-- Meter lag. A slow meter makes readings inside a run too low. The final readings come after a wait. The pooled figure uses only the first and last reading of each run, so lag affects it less. The `sample` command shows how a given meter behaves.
+- Meter lag. A slow meter makes readings inside a run too low. The harness waits before each reading. A constant lag moves both steps of a run by the same amount, so it does not change the step-to-step figure. A lag that varies does. The `sample` command shows how a given meter behaves.
+- Equal steps. The step-to-step figure assumes that the display steps at equal distances of true usage. A meter that rounds in a different way at different levels breaks that assumption.
 - Outside usage. The idle gate cannot see usage smaller than one meter step. Such usage widens or breaks the single-run interval, and it pushes the pooled figure toward a smaller plan.
 - Token weighting. The straight-line model assumes a meter that counts tokens in proportion to API prices, across token classes and across models. The site shows per-cell figures, so a meter that weights one model differently is visible.
 - Promotions, resets and peak rules. Vendors change allowances and grant resets, and some count usage differently at busy times. Runs carry timestamps, and the weekly schedule does not change.

@@ -321,10 +321,13 @@ export function createAdapter(account, ctx = {}) {
     const last = rle[rle.length - 1] ?? null
     let billing = 'unknown'
     if (init) {
+      // Subscription billing needs a positive sign: the harness says no API key is in use,
+      // and either a plan meter came back or the login is a claude.ai one. A missing field
+      // stays "unknown".
       if (init.apiKeySource && init.apiKeySource !== 'none') billing = 'api_key'
-      else if (last?.unifiedWindows || authMethod === 'claude.ai' || authMethod === 'oauth_token') billing = 'subscription'
+      else if (init.apiKeySource === 'none' && (last?.unifiedWindows || authMethod === 'claude.ai' || authMethod === 'oauth_token')) billing = 'subscription'
     }
-    const overage = rle.length ? rle.some(i => i.isUsingOverage === true || i.rateLimitType === 'overage') : null
+    const overage = rle.length ? rle.some(i => i.isUsingOverage === true || i.overageInUse === true || i.rateLimitType === 'overage') : null
     const limited = rle.some(i => i.status === 'rejected')
     return { init, rateLimit: last, billing, overage, limited }
   }
