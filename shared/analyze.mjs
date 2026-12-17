@@ -752,10 +752,11 @@ function largestGroup(list, box) {
  *    lower can make another run odd. A run older than the pool (`context`, or a run from
  *    before a change that the series placed) that agrees with the kept runs counts as an
  *    older kept run here. Where nothing older reads lower, the rate changed, and every run
- *    from that one back belongs to the time before the change. That needs two runs or more
- *    at the earlier rate, counting agreeing runs older than the pool, and one run alone is
- *    taken as odd. A run before the change is odd when it reads above the earlier rate and
- *    not below the later one. A kept run that fits both rates (an upper bound only, or a wide range)
+ *    from that one back belongs to the time before the change. Where the earlier rate is
+ *    higher, that needs two runs or more at it, counting agreeing runs older than the
+ *    pool, and one run alone is taken as odd. Where it is lower, one run will do. A run
+ *    before the change is odd when it reads above the earlier rate and not below the later
+ *    one. A kept run that fits both rates (an upper bound only, or a wide range)
  *    contradicts nothing. Runs that other cells found odd (`oddRuns`) are left out too.
  *    Only odd runs that read high are passed on to the other cells (`odd_high`).
  * 3. The kept runs are split at every point into "newest m" and "the ones before", and the
@@ -770,10 +771,9 @@ function largestGroup(list, box) {
  * shows with any one run left out. One run that differs can be usage from outside the
  * benchmark during that run, so a change that rests on one run is a `possible_change`.
  * The older runs are left out in both cases. Whether three runs or more carry the newer
- * side, with any two of them left out (`firm`), and whether two runs or more carry the
- * older side, with any one of them left out (`held`), is kept for `poolSeries`: a change
- * that one cell shows alone is clear only when it is firm, and is taken for outside usage
- * only when it is held and not firm.
+ * side, with any two of them left out (`firm`), is kept for `poolSeries`: a change that
+ * one cell shows alone is clear only then, and a rise that it shows alone is taken for
+ * outside usage only when it is not firm.
  *
  * Of the runs that remain, only as many of the newest as the precision target needs are
  * used (`POOL_TARGET`). The others agree and are listed as `spare_run_ids`.
@@ -794,9 +794,9 @@ function largestGroup(list, box) {
  *   returns `{ at, confirmed, fall }`. `at` holds, per point, null for no evidence, or the
  *   log marginal likelihoods `{ logSame, logDiff }` of one rate for all runs and of
  *   another rate from that point on. A point needs two runs or more before it, context
- *   included, or one run where the rate rises there. `confirmed` says whether the change
- *   at the best point is carried by more than one run on each side. `fall` says whether
- *   the rate there is lower after the point than before it.
+ *   included. `confirmed` says whether the change at the best point is carried by more than
+ *   one run on each side. `fall` says whether the rate there is lower after the point than
+ *   before it.
  */
 export function poolCellWindow(runs, cell, windowId, opts = {}) {
   const holdersOf = list => list.map(a => ({ a, c: a.cells.find(x => sameCell(x, cell)) })).filter(h => h.c && h.c.raw.series[windowId])
@@ -917,11 +917,6 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     // series places (by the votes of all cells) is clear with two runs.
     const firm = (newer, older) =>
       newer.length >= 3 && newer.every((_, i) => newer.every((_, j) => j <= i || differ(newer.filter((_, k) => k !== i && k !== j), older, CHANGE_ODDS.possible)))
-    // Carried by two runs or more on the older side: with any one of them left out, the
-    // others still show a change. A meter that reads low in one run looks like an older,
-    // lower rate.
-    const held = (newer, older) =>
-      older.length >= 2 && older.every((_, i) => differ(newer, older.filter((_, j) => j !== i), CHANGE_ODDS.possible))
     // Order by position in the series (start time, then run id), so two runs that started
     // at the same second still have an order.
     const pos = new Map(same.map((h, i) => [h, i]))
@@ -937,12 +932,14 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     const lastBefore = earlier.length ? Math.max(...earlier.map(d => pos.get(d.h))) : null
     let tail = lastBefore != null ? [...pool].reverse().filter(h => pos.get(h) <= lastBefore && !unfit.includes(h.a.run_id)).map(h => ({ h, segments: segmentsOf(h) })).filter(k => k.segments.length) : []
     // The earlier rate: the largest group of these runs that share a rate, together with
-    // the runs older than the pool that agree with it. It needs two runs or more that the
-    // kept runs rule out. One such run alone is taken as an odd run: where it reads higher,
-    // it can be outside usage, and where it reads lower, a meter that counted too little.
+    // the runs older than the pool that agree with it. Where it reads higher than the kept
+    // runs, it needs two runs or more that the kept runs rule out: one such run alone can
+    // be outside usage, and it is taken as an odd run. Where it reads lower, one run will
+    // do, because outside usage cannot lower a reading.
     let group = tail.length ? largestGroup(tail, box) : []
     const backing = group.length ? older.filter(k => outside(k) && !apart(box(k), meet(group))) : []
-    if (group.filter(outside).length + backing.length < 2) tail = []
+    const higher = group.length > 0 && meet(group).ok && meet(group).lo >= chain.hi
+    if (group.filter(outside).length + backing.length < (higher ? 2 : 1)) tail = []
     if (tail.length) kept = kept.filter(k => pos.get(k.h) > lastBefore)
     const describe = (newer, older, olderGroup, first, odds, clear) => {
       const r = newer.status === 'estimate' && older.status === 'estimate' ? ratioQuantiles(newer.q, older.q) : null
@@ -964,7 +961,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
       const shared = meet(group)
       group = [...group, ...backing]
       change = describe(estimate(kept), estimate(group), [...tail, ...backing], kept[kept.length - 1].h.a, null, confirmed(kept, group))
-      if (!opts.probeSplits) { hide(change, 'firm', firm(kept, group)); hide(change, 'held', held(kept, group)) }
+      if (!opts.probeSplits) hide(change, 'firm', firm(kept, group))
       // A run before the change that reads higher than the earlier rate, and not lower than
       // the later one, is an odd run. Every other run before the change is not.
       for (const k of tail) {
@@ -982,17 +979,14 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
       // part, odd runs included, and so do the context runs older than the pool. The test
       // allows any run to be odd (splitScan), so one odd run, before or after a change,
       // cannot rule the true point out. A point needs two runs or more before it: one run
-      // alone at the old end that reads high can be outside usage, and with nothing older
-      // there is no telling. Where the rate rises at the point, one run before it will do:
-      // a rise after the first run of a series is then weighed like any other point.
+      // alone at the old end can be odd, and with nothing older there is no telling.
       const all = [...pool].reverse().filter(h => !unfit.includes(h.a.run_id)).map(h => ({ h, segments: segmentsOf(h) })).filter(k => k.segments.length)
       const scanRuns = [...all, ...older]
       const scanOf = group => splitScan(group.map(k => k.segments), { spread: RUN_SPREAD, odd: ODD_RUN_SHARE, oddLow: ODD_LOW_SHARE })
       const scan = scanOf(scanRuns)
       const at = opts.probeSplits.map(t => {
         const m = all.filter(k => k.h.a.started_at >= t).length
-        if (!scan || m === 0 || scanRuns.length - m < 1) return null
-        if (scanRuns.length - m < 2 && !(scan.up[m - 1] >= 0.5)) return null
+        if (!scan || m === 0 || scanRuns.length - m < 2) return null
         return { logSame: scan.logSame, logDiff: scan.logDiff[m - 1], m }
       })
       // The best point. Between equals the later one, as in poolSeries.
@@ -1032,7 +1026,6 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
       // reported.
       change = describe(estimate(kept.slice(0, best.m)), estimate(kept.slice(best.m)), kept.slice(best.m), kept[best.m - 1].h.a, oddsOf(best.t), confirmed(kept.slice(0, best.m), kept.slice(best.m)))
       hide(change, 'firm', firm(kept.slice(0, best.m), kept.slice(best.m)))
-      hide(change, 'held', held(kept.slice(0, best.m), kept.slice(best.m)))
       kept = kept.slice(0, best.m)
     }
     // The oldest run that counts, before the pool is cut to the precision target. A change
@@ -1270,17 +1263,14 @@ export function poolSeries(poolable, plan, opts = {}) {
   }
   for (const id of [...new Set(info.flatMap(ci => ci.ids))]) {
     const at = cutAt[id]
-    // The best summed votes of all cells at time t or at a later point, or null where no
-    // cell voted at t itself. A cell can place a change at a run in which it did little
-    // work, one run before the run that carries its evidence, so every later point counts
-    // too. With no vote at t, the series cannot weigh the change, so it stands.
+    // The best summed votes of all cells at a point from time t on, or null where no cell
+    // voted there. A cell can place a change at a run in which it did little work, one run
+    // before the run that carries its evidence, so every later point counts too.
     const votesFrom = t => {
-      const own = score[id]?.[times.indexOf(t)]
-      if (!own || !(own.n > 0)) return null
-      let best = own.sum
+      let best = null
       for (let i = 0; i < times.length; i++) {
-        const v = times[i] > t ? score[id]?.[i] : null
-        if (v && v.n > 0 && v.sum > best) best = v.sum
+        const v = times[i] >= t ? score[id]?.[i] : null
+        if (v && v.n > 0 && (best == null || v.sum > best)) best = v.sum
       }
       return best
     }
@@ -1363,10 +1353,10 @@ export function poolSeries(poolable, plan, opts = {}) {
         // before that point is shown, marked. That can be a bound: a bound from before holds
         // when outside usage raised the runs since. Where the figure from before shows such
         // a rise of its own, the same rule applies to it. A fall cannot come from outside
-        // usage, so it stands. So does a rise that three runs carry with any two left out
-        // (`firm`), and one where the figure from before rests on one run (not `held`): one
-        // run that reads low looks like a lower earlier rate.
-        const favoursNone = q => q && q.change && !q.change.clear && !q.change.firm && q.change.held && (votesFrom(q.change.since) ?? 0) < 0
+        // usage, so it stands. So does a rise that three runs carry with any two of them left
+        // out (`firm`): a vendor can change the rate of one model, and outside usage in three
+        // runs on the work of that model is unlikely.
+        const favoursNone = q => q && q.change && !q.change.clear && !q.change.firm && (votesFrom(q.change.since) ?? 0) < 0
         let since = null
         for (let q = p, n = 0; favoursNone(q) && n < 8; n++) {
           const before = poolCellWindow(e.ci.sameAxis, e.ci.cell, id, { context: e.ci.ctx, oddRuns: oddAll(id), before: q.change.since })

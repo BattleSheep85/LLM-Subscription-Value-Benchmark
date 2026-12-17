@@ -1279,14 +1279,13 @@ test('series: a change placed by the series names its first run since, and runs 
 // Weekly runs of three models. `allOdd` maps a week to a factor by which outside usage
 // raises every block of that run, `sharpOdd` the same for the block of the model that
 // works most that week. In week `short` the run failed after two small units of p3.
-// modelFactor { model: [from, factor] } changes the rate of one model only. lowOdd { run:
-// factor } makes the meter read low in every block of that run.
-function oddSeriesRuns({ weeks = 8, factorFrom = Infinity, factor = 1, modelFactor = {}, allOdd = {}, lowOdd = {}, sharpOdd = {}, short = null, q = 1, seed = 1 }) {
+// modelFactor { model: [from, factor] } changes the rate of one model only.
+function oddSeriesRuns({ weeks = 8, factorFrom = Infinity, factor = 1, modelFactor = {}, allOdd = {}, sharpOdd = {}, short = null, q = 1, seed = 1 }) {
   const rnd = rng(seed)
   const rates = { p1: 2.3, p2: 4.1, p3: 3 }
   const out = []
   for (let w = 0; w < weeks; w++) {
-    const k = (w >= factorFrom ? factor : 1) * (allOdd[w] ?? 1) * (lowOdd[w] ?? 1)
+    const k = (w >= factorFrom ? factor : 1) * (allOdd[w] ?? 1)
     const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
     const sharp = w % 2 ? 'p1' : 'p2'
     const extra = m => (m === sharp ? (sharpOdd[w] ?? 1) : 1) * (modelFactor[m] && w >= modelFactor[m][0] ? modelFactor[m][1] : 1)
@@ -1514,45 +1513,55 @@ test('series: a figure from before a change says that the runs do not agree', ()
   assert.ok(pending > 0)
 })
 
-test('series: a rise of one model after its only run with much work keeps the new figure', () => {
-  // p1 works most in the odd runs. Its rate doubles from run 3, so run 1 is its only run
-  // with much work before. One run that reads low looks the same, so the figure from
-  // before, which rests on that run, never replaces the figure since.
-  for (const weeks of [5, 7, 9]) {
+test('series: a rise of one model that three of its runs carry is not taken for outside usage', () => {
+  // p1 works most in the odd runs. Its rate doubles from run 3. From 8 runs on, runs 3, 5
+  // and 7 carry the rise, so the figure of p1 is at the new rate, not from before it.
+  for (const weeks of [8, 9]) {
     for (let seed = 1; seed <= 3; seed++) {
       const p1 = weeklyOf(oddSeriesRuns({ weeks, modelFactor: { p1: [3, 2] }, seed })).find(w => w.model === 'p1')
       assert.equal(p1.lone_change, null, `weeks ${weeks}, seed ${seed}`)
+      assert.ok(p1.possible_change || p1.rate_changed, `weeks ${weeks}, seed ${seed}: no change shown`)
       assert.ok(!missesBy10(p1, ODD_BASE.p1 * 2), `weeks ${weeks}, seed ${seed}: ${JSON.stringify(p1.slope)}`)
     }
   }
 })
 
-test('series: a rise right after the first run is shown', () => {
-  // Every model changes from run 1. The series can place a rise after one run.
-  for (const [weeks, factor] of [[4, 1.5], [4, 2], [6, 2], [4, 3]]) {
+test('series: a change right after the first run is shown once three runs carry it', () => {
+  // Every model changes from run 1, before any model has two runs with much work. With 8
+  // runs, three runs of each model with much work carry the new rate.
+  for (const factor of [1.5, 2]) {
     for (let seed = 1; seed <= 3; seed++) {
-      const ws = weeklyOf(oddSeriesRuns({ weeks, factorFrom: 1, factor, seed }))
-      assert.ok(ws.some(w => w.possible_change || w.rate_changed || w.pending_change), `x${factor}, weeks ${weeks}, seed ${seed}: no change shown`)
+      const ws = weeklyOf(oddSeriesRuns({ weeks: 8, factorFrom: 1, factor, seed }))
+      assert.ok(ws.some(w => w.possible_change || w.rate_changed), `x${factor}, seed ${seed}: no change shown`)
       for (const w of ws) {
-        assert.equal(w.lone_change, null, `x${factor}, weeks ${weeks}, seed ${seed} ${w.model}`)
-        if (w.model !== 'p3' && !isMarked(w)) assert.ok(!missesBy10(w, ODD_BASE[w.model] * factor), `x${factor}, weeks ${weeks}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
+        assert.equal(w.lone_change, null, `x${factor}, seed ${seed} ${w.model}`)
+        if (w.model !== 'p3') assert.ok(!missesBy10(w, ODD_BASE[w.model] * factor), `x${factor}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
       }
     }
   }
 })
 
-test('series: one run that reads low is not taken for an older rate', () => {
-  // The meter reads low in every block of one run. No allowance changed. That run may be
-  // left out, and no other run is. A figure from before a rise holds the truth.
-  for (const [weeks, lowOdd, seeds] of [[8, { 3: 0.5 }, [1, 2, 3, 4, 5, 6]], [8, { 0: 0.8 }, [1, 2]]]) {
-    const at = +Object.keys(lowOdd)[0]
-    for (const seed of seeds) {
-      const rs = oddSeriesRuns({ weeks, lowOdd, seed })
-      for (const w of weeklyOf(rs)) {
-        for (const id of w.dropped_run_ids) assert.equal(id, rs[at].run_id, `low run ${at}, seed ${seed} ${w.model}`)
-        if (w.lone_change) assert.ok(!missesBy10(w, ODD_BASE[w.model]), `low run ${at}, seed ${seed} ${w.model}: ${JSON.stringify(w.slope)}`)
-      }
-    }
+test('series: outside usage in the second run of a model with much work is not taken for its rate', () => {
+  // p1 works most in runs 1 and 3. Run 3 saw outside usage on the work of p1. Run 1 is not
+  // odd: outside usage only raises a reading. The figure of p1 is from before run 3, marked.
+  for (let seed = 1; seed <= 4; seed++) {
+    const rs = oddSeriesRuns({ weeks: 5, sharpOdd: { 3: 1.6 }, seed })
+    const p1 = weeklyOf(rs).find(w => w.model === 'p1')
+    assert.ok(!p1.dropped_run_ids.includes(rs[1].run_id), `seed ${seed}: ${JSON.stringify(p1.dropped_run_ids)}`)
+    assert.ok(isMarked(p1), `seed ${seed}: no mark`)
+    if (p1.lone_change) assert.ok(!missesBy10(p1, ODD_BASE.p1), `seed ${seed}: ${JSON.stringify(p1.slope)}`)
+  }
+})
+
+test('series: outside usage in one run of a young series places no change', () => {
+  // Four runs. Run 2 saw outside usage on the work of p2. The first point has one run
+  // before it, and there the other models cannot show that their rate held.
+  for (let seed = 1; seed <= 4; seed++) {
+    const ws = weeklyOf(oddSeriesRuns({ weeks: 4, sharpOdd: { 2: 1.3 }, seed }))
+    for (const w of ws) assert.equal(w.cut_at, null, `seed ${seed} ${w.model}`)
+    const p2 = ws.find(w => w.model === 'p2')
+    assert.ok(!missesBy10(p2, ODD_BASE.p2) || isMarked(p2), `seed ${seed}: ${JSON.stringify(p2.slope)}`)
+    if (p2.lone_change) assert.ok(!missesBy10(p2, ODD_BASE.p2), `seed ${seed}: ${JSON.stringify(p2.slope)}`)
   }
 })
 
