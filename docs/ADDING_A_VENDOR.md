@@ -68,7 +68,7 @@ A token report matters as much as the meter. Without one, the cost of the work a
 
 5. Run `node bench/cli.mjs doctor --account <id>`. It shows the version, the billing mode, any problem with the block, and one meter reading.
 
-6. Run once with `--dry-run` and look at the per-task errors before publishing anything.
+6. Run once with `--no-save` and look at the per-task errors before publishing anything. That run does the tasks, so it uses plan allowance. It writes no result file.
 
 ### Token fields without double counting
 

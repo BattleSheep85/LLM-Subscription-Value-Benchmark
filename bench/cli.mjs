@@ -20,7 +20,7 @@ import { runBracket } from './bracket.mjs'
 import { writeResult, publish } from './publish.mjs'
 import { validateResult, validatePricing, validatePlans } from '../shared/schema.mjs'
 import { analyzeResult } from '../shared/analyze.mjs'
-import { workloadFingerprint } from './workload/tasks.mjs'
+import { workloadFingerprint, SUITE } from './workload/tasks.mjs'
 import { sleep } from './proc.mjs'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -190,6 +190,27 @@ function summarizeRun(result, pricing) {
   if (a.flags.length) console.log(`  flags: ${a.flags.join(', ')}`)
 }
 
+// What a run would do, with no harness started and nothing spent.
+function printPlan(accounts, config, values) {
+  for (const a of accounts) {
+    const suiteUnits = a.cells.length * SUITE.length * a.suites_per_cell
+    const filler = a.filler === 'none' ? 'none' : a.filler === 'rotate' ? 'one cell, a different one each week' : `${a.filler.model}${a.filler.effort ? ` at ${a.filler.effort}` : ''}`
+    const caps = Object.entries(a.budget.max_pp).map(([k, v]) => `${k} ${v}`).join(', ')
+    console.log(`\n${a.id}  (adapter ${a.adapter}, plan ${a.plan})`)
+    console.log(`  cells             ${a.cells.map(c => `${c.model}${c.effort ? `/${c.effort}` : ''}`).join(', ')}`)
+    console.log(`  tasks per suite   ${SUITE.join(', ')}`)
+    console.log(`  suite tasks       ${suiteUnits} (${a.cells.length} cell${a.cells.length === 1 ? '' : 's'} x ${SUITE.length} tasks x ${a.suites_per_cell})`)
+    console.log(`  repeated tasks    ${filler}; until the meter steps twice, the precision target or a budget`)
+    console.log(`  budget (points)   ${caps}`)
+    console.log(`  hard stops        any window at ${a.budget.stop_at_used_pp}% used, ${a.budget.max_units} tasks, ${a.budget.max_minutes} minutes`)
+    console.log(`  idle check        ${a.idle.attempts} x ${a.idle.wait_seconds} s before the first task`)
+    const rel = path.relative(REPO, config.results_dir)
+    const where = rel.startsWith('..') || path.isAbsolute(rel) ? config.results_dir : rel
+    console.log(`  result file       ${path.join(where, config.submitter)}${path.sep}...${config.git.publish && !values['no-publish'] ? ', then commit and push' : ' (not pushed)'}`)
+  }
+  console.log('\nDry run: no program was started and no allowance was used. `doctor` checks the logins.')
+}
+
 async function cmdRun(config, values) {
   const pricing = await readJson(path.join(REPO, 'data', 'pricing.json'))
   const version = await benchVersion()
@@ -200,6 +221,10 @@ async function cmdRun(config, values) {
     const held = accounts.filter(a => a.unattended === false)
     for (const a of held) log(`account ${a.id}: not run by the scheduler ("unattended" is false). Start it by hand: node bench/cli.mjs run --account ${a.id}`)
     accounts = accounts.filter(a => a.unattended !== false)
+  }
+  if (values['dry-run']) {
+    printPlan(accounts, config, values)
+    return 0
   }
   const files = []
   let failed = 0
@@ -225,12 +250,12 @@ async function cmdRun(config, values) {
         continue
       }
       summarizeRun(result, pricing)
-      if (values['dry-run']) continue
+      if (values['no-save']) continue
       files.push(await writeResult(config.results_dir, result))
       log(`wrote ${path.relative(REPO, files[files.length - 1])}`)
     }
   })
-  if (files.length && config.git.publish && !values['no-publish'] && !values['dry-run']) {
+  if (files.length && config.git.publish && !values['no-publish']) {
     const r = await publish(REPO, files, { remote: config.git.remote, branch: config.git.branch, message: `results: ${files.length} run${files.length > 1 ? 's' : ''} from ${config.submitter}` })
     log(r.ok ? r.detail : `NOT PUBLISHED: ${r.detail}`)
     if (!r.ok) failed++
@@ -241,6 +266,7 @@ async function cmdRun(config, values) {
 async function cmdBracket(config, values) {
   const [account] = pickAccounts(config, values)
   if (!values.account?.length) throw new Error('bracket needs --account <id>')
+  if (values['dry-run']) throw new Error('bracket has no dry run. Use --no-save to measure without writing a result file')
   const pricing = await readJson(path.join(REPO, 'data', 'pricing.json'))
   const adapter = await adapterFor(account, config)
   const result = await withLock(async () =>
@@ -259,7 +285,7 @@ async function cmdBracket(config, values) {
     }),
   )
   summarizeRun(result, pricing)
-  if (values['dry-run']) return 0
+  if (values['no-save']) return 0
   const file = await writeResult(config.results_dir, result)
   log(`wrote ${path.relative(REPO, file)}`)
   if (config.git.publish && !values['no-publish']) {
@@ -313,14 +339,17 @@ Commands
   doctor   [--account <id>]              check logins, billing mode and meter access
   meter    [--account <id>]              print the current plan meter
   run      --all | --account <id>        run the benchmark and publish result files
-           [--scheduled] [--dry-run] [--no-publish] [--skip-idle-check]
+           [--scheduled] [--no-publish] [--no-save] [--skip-idle-check]
+           --dry-run                     print what a run would do; start nothing, use no allowance
   sample   --account <id> [--every 60] [--count 10]
-  bracket  --account <id> [--task bugfix] [--wait-minutes 30] [--interactive]
+  bracket  --account <id> [--task bugfix] [--wait-minutes 30] [--interactive] [--no-save]
            [--surface <adapter id>] [--model <label>] [--effort <label>]
   validate [files...]                    check data/pricing.json, data/plans.json and results
 
 Options
   --config <file>   configuration file (default: bench.config.json in the repository)
+  --no-publish      write the result file, do not commit or push it
+  --no-save         do the work and print the summary, write no result file (uses allowance)
 `
 
 async function main() {
@@ -332,6 +361,7 @@ async function main() {
       all: { type: 'boolean' },
       scheduled: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
+      'no-save': { type: 'boolean' },
       'no-publish': { type: 'boolean' },
       'skip-idle-check': { type: 'boolean' },
       every: { type: 'string' },

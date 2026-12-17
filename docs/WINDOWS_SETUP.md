@@ -91,7 +91,7 @@ node bench/cli.mjs run --all --dry-run
 node bench/cli.mjs run --all
 ```
 
-`doctor` checks each login, the billing mode and the meter. Fix everything it reports. The dry run does the tasks, so it uses plan allowance, but it writes and publishes no result file. The last command is a real run. It takes a while and writes files under `data/results/`.
+`doctor` checks each login, the billing mode and the meter. Fix everything it reports. The dry run prints what each account would run. It starts no program and uses no allowance. The last command is a real run. It takes a while and writes files under `data/results/`.
 
 ## 8. Install the scheduled task
 

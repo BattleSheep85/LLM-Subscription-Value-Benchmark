@@ -26,7 +26,7 @@ Read this before you trust a number.
 
 ## How a run works
 
-1. Check that the harness is logged in to the subscription and not to an API key.
+1. Check that the harness is logged in to the subscription and not to an API key. Where the harness shows it, also check that paid overage is switched off.
 2. Read the meter twice, a few minutes apart. If it moved, something else is using the account, and the harness skips the run.
 3. Run three small coding tasks (explain, fix a bug, add a feature) once for each configured model and effort. Read the meter after each task.
 4. Repeat tasks on one model until the meter steps twice or the run reaches its budget. The default budget is 2 points of a weekly window.
@@ -54,7 +54,7 @@ node bench/cli.mjs doctor
 node bench/cli.mjs run --account claude-plan-a --dry-run
 ```
 
-A dry run shows what would run and uses no allowance.
+A dry run prints what a run would do. It starts no program and uses no allowance.
 
 ```bash
 node bench/cli.mjs run --all
@@ -93,6 +93,22 @@ node bench/cli.mjs validate
 ```
 
 The first command runs the unit tests. The second checks every result file, the price table and the plan table. The same two checks run on every push.
+
+To see the site on your own computer, build it and open `_site/index.html`:
+
+```bash
+node scripts/build-site.mjs --out _site
+```
+
+With no result files yet, `scripts/make-sample-data.mjs` writes simulated results to a folder outside `data/`. The site build then marks every page as sample data.
+
+## What GitHub does
+
+GitHub runs no benchmark. The benchmark needs the logged-in programs on your own machine. Three workflows do the rest.
+
+- `ci.yml` runs the tests and the data checks on every push and pull request. On a pull request it also checks that every result file in it is in the folder of the pull request author.
+- `pages.yml` rebuilds the site when results, site code or documents change on `main`.
+- `watchdog.yml` looks at the results once a day. If an account has no result for 9 days, it opens an issue that names the account. It closes the issue when results arrive again.
 
 ## Documents
 
