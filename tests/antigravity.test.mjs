@@ -32,7 +32,7 @@ import { fakeClock } from './fakes/sim-adapter.mjs'
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes', 'fake-agy.mjs')
 const CELL = { model: 'gemini-4-carbon', effort: 'high' }
 
-async function setup({ scenario = '', version = '1.5.32', extraEnv = {}, account = {}, meter = {} } = {}) {
+async function setup({ scenario = '', version = '1.5.30', extraEnv = {}, account = {}, meter = {} } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agy-test-'))
   const home = path.join(root, 'home')
   const scratch = path.join(root, 'scratch')
@@ -87,7 +87,7 @@ function validateEvents(parts) {
     status: 'partial',
     submitter: 'tester',
     account: { id: 'agy-a', plan: 'google/test', vendor: 'google' },
-    harness: { adapter: 'antigravity', surface: 'cli', version: '1.5.32', os: process.platform, bench_version: '0.0.0' },
+    harness: { adapter: 'antigravity', surface: 'cli', version: '1.5.30', os: process.platform, bench_version: '0.0.0' },
     started_at: at,
     finished_at: at,
     events,
@@ -100,12 +100,12 @@ function validateEvents(parts) {
 // Pure helpers
 
 test('version parsing and the minimum version', () => {
-  assert.equal(parseVersion('agy 1.5.32\n'), '1.5.32')
+  assert.equal(parseVersion('agy 1.5.30\n'), '1.5.30')
   assert.equal(parseVersion('Antigravity CLI version 1.10.2 (abc)'), '1.10.2')
   assert.equal(parseVersion('no version'), null)
   assert.equal(compareVersions('1.5.27', MIN_VERSION), -1)
   assert.equal(compareVersions('1.5.28', MIN_VERSION), 0)
-  assert.equal(compareVersions('1.10.0', '1.5.32'), 1)
+  assert.equal(compareVersions('1.10.0', '1.5.30'), 1)
 })
 
 test('bucket ids map to neutral ids; own-model weekly is primary; others are scoped or kept', () => {
@@ -202,40 +202,49 @@ test('combineReads: median and spread; a reset that moves and a missing window a
   assert.match(c.notes.join(' '), /missing in some reads: weekly/)
 })
 
-test('token mapping: the docs example fits "both inside"; the SDK convention fits "thinking outside"', () => {
+test('token mapping: the documented examples read cache reads apart from input and outside the total', () => {
+  // docs/cli/headless, read 2026-12-17. Single turn: total = input + output.
   const docs = normalizeUsage({ input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
   assert.equal(docs.check, 'fits')
-  assert.deepEqual(docs.reading, { thinking: 'inside', cache: 'inside' })
+  assert.deepEqual(docs.reading, { thinking: 'inside', cache: 'outside', total: 'without_cache' })
   assert.deepEqual(
     { input: docs.usage.input, cache_read: docs.usage.cache_read, output: docs.usage.output, reasoning: docs.usage.reasoning },
-    { input: 2302, cache_read: 8113, output: 657, reasoning: 616 },
+    { input: 10415, cache_read: 8113, output: 657, reasoning: 616 },
   )
-  // Same work reported with thinking apart from output: total = input + output + thinking.
+  // Two turns. The second step reads 30214 tokens from the cache and has 278 new input
+  // tokens, so cache reads cannot be inside input. The result sums the steps.
+  const step1 = normalizeUsage({ input_tokens: 30384, output_tokens: 4, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 30388 })
+  const step2 = normalizeUsage({ input_tokens: 278, output_tokens: 4, thinking_tokens: 0, cache_read_tokens: 30214, total_tokens: 282 })
+  const both = normalizeUsage({ input_tokens: 30662, output_tokens: 8, thinking_tokens: 0, cache_read_tokens: 30214, total_tokens: 30670 })
+  for (const r of [step1, step2, both]) assert.equal(r.check, 'fits')
+  assert.equal(both.usage.input, step1.usage.input + step2.usage.input)
+  assert.equal(both.usage.input, 30662, 'before the fix this read 448: cache reads taken out of input')
+  assert.equal(both.usage.cache_read, 30214)
+  // Thinking reported apart from output, with the documented cache reading: two readings
+  // fit with different numbers, so the result is flagged and keeps cache reads apart.
   const sdk = normalizeUsage({ input_tokens: 10415, output_tokens: 41, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
-  assert.equal(sdk.check, 'fits')
-  assert.deepEqual(sdk.reading, { thinking: 'outside', cache: 'inside' })
+  assert.equal(sdk.check, 'ambiguous')
+  assert.deepEqual(sdk.reading, { thinking: 'outside', cache: 'outside', total: 'without_cache' })
   assert.deepEqual(sdk.usage, docs.usage)
-  // Same work reported with cache reads apart from input.
-  const apart = normalizeUsage({ input_tokens: 2302, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
-  assert.equal(apart.check, 'fits')
-  assert.deepEqual(apart.reading, { thinking: 'inside', cache: 'outside' })
-  assert.deepEqual(apart.usage, docs.usage)
-  for (const r of [docs, sdk, apart]) assert.deepEqual(validateUsage(r.usage), [])
+  // A total that holds the cache reads: one reading fits.
+  const withCache = normalizeUsage({ input_tokens: 2302, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
+  assert.equal(withCache.check, 'fits')
+  assert.deepEqual(withCache.reading, { thinking: 'inside', cache: 'outside', total: 'with_cache' })
+  for (const r of [docs, step1, step2, both, sdk, withCache]) assert.deepEqual(validateUsage(r.usage), [])
 })
 
-test('token mapping: no fit, no total and two different fits are flagged and never double count', () => {
+test('token mapping: no fit and no total are flagged and use the documented reading', () => {
   const bad = normalizeUsage({ input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 99999 })
   assert.equal(bad.check, 'mismatch')
-  assert.equal(bad.usage.input + bad.usage.cache_read + bad.usage.output, 11072)
+  assert.deepEqual(bad.reading, { thinking: 'inside', cache: 'outside', total: 'without_cache' })
+  assert.equal(bad.usage.input, 10415)
   const none = normalizeUsage({ input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113 })
   assert.equal(none.check, 'unchecked')
   assert.equal(none.usage.output, 657)
-  const amb = normalizeUsage({ input_tokens: 1000, output_tokens: 300, thinking_tokens: 200, cache_read_tokens: 200, total_tokens: 1500 })
-  assert.equal(amb.check, 'ambiguous')
-  assert.equal(amb.usage.input + amb.usage.cache_read + amb.usage.output, 1500)
-  // A part larger than its container cannot be inside it.
+  assert.equal(none.usage.input, 10415)
+  // Thinking larger than output cannot be inside it.
   const big = normalizeUsage({ input_tokens: 100, output_tokens: 10, thinking_tokens: 50, cache_read_tokens: 500 })
-  assert.deepEqual(big.reading, { thinking: 'outside', cache: 'outside' })
+  assert.deepEqual(big.reading, { thinking: 'outside', cache: 'outside', total: 'without_cache' })
   assert.equal(big.usage.output, 60)
   assert.equal(big.usage.input, 100)
   // Zero parts: every reading gives the same numbers.
@@ -243,7 +252,7 @@ test('token mapping: no fit, no total and two different fits are flagged and nev
   assert.equal(plain.check, 'fits')
   // No thinking field: reasoning stays unknown.
   assert.equal(normalizeUsage({ input_tokens: 5, output_tokens: 5, total_tokens: 10 }).usage.reasoning, null)
-  for (const r of [bad, none, amb, big, plain]) assert.deepEqual(validateUsage(r.usage), [])
+  for (const r of [bad, none, big, plain]) assert.deepEqual(validateUsage(r.usage), [])
 })
 
 test('settings snapshots: only the credit setting, the provider and an allow count are read', () => {
@@ -277,7 +286,7 @@ test('probe: signed-in plan login with credits off is the subscription; nothing 
   try {
     const p = await t.adapter.probe()
     assert.equal(p.ok, true, p.problems.join('; '))
-    assert.equal(p.version, '1.5.32')
+    assert.equal(p.version, '1.5.30')
     assert.equal(p.billing, 'subscription')
     assert.equal(p.info.ai_credits_setting, 'off')
     assert.equal(p.info.model_provider, 'default')
@@ -703,7 +712,7 @@ test('runUnit: prompt on stdin, pinned flags, read-only rights, usage mapped, va
     assert.equal(r.overage, false)
     assert.equal(r.turns, 4)
     assert.equal(r.token_check, 'fits')
-    assert.deepEqual(r.usage_by_model, { 'gemini-4-carbon': { input: 2302, cache_read: 8113, cache_write_5m: 0, cache_write_1h: 0, output: 657, reasoning: 616, requests: null, max_prompt_tokens: null } })
+    assert.deepEqual(r.usage_by_model, { 'gemini-4-carbon': { input: 10415, cache_read: 8113, cache_write_5m: 0, cache_write_1h: 0, output: 657, reasoning: 616, requests: null, max_prompt_tokens: null } })
     const call = (await t.calls()).find(c => c.stdin != null)
     assert.equal(call.stdin, prompt)
     assert.ok(!call.argv.some(a => a.includes('Explain')), 'the prompt is not an argument')
@@ -711,13 +720,17 @@ test('runUnit: prompt on stdin, pinned flags, read-only rights, usage mapped, va
     const flagVal = f => call.argv[call.argv.indexOf(f) + 1]
     assert.equal(flagVal('--model'), 'gemini-4-carbon')
     assert.equal(flagVal('--effort'), 'high')
-    assert.equal(flagVal('--mode'), 'default')
+    // Read tasks run in the default mode, set in the settings file: --mode has no
+    // documented value for it.
+    assert.ok(!call.argv.includes('--mode'))
+    assert.equal(call.settings.agentMode, '')
     assert.equal(flagVal('--output-format'), 'json')
     assert.ok(call.argv.includes('--disable-slash-commands'))
     assert.ok(!call.argv.includes('--print-timeout'))
     assert.ok(!call.argv.includes('--agent'))
-    assert.deepEqual(call.settings.permissions, { allow: [], deny: ['command(*)'] })
-    assert.equal(call.settings.UseG1Credits, false)
+    assert.deepEqual(call.settings.permissions, { allow: [], deny: [] })
+    assert.equal(call.settings.useG1Credits, false)
+    assert.deepEqual(Object.keys(call.settings).sort(), ['agentMode', 'permissions', 'useG1Credits'])
     assert.equal(path.resolve(call.cwd), path.resolve(t.work))
     assert.deepEqual(validateEvents([{ kind: 'unit', r }]), [])
   } finally {
@@ -737,6 +750,7 @@ test('runUnit: edit tasks get accept-edits and only the test command; print_time
     assert.ok(!call.argv.includes('--effort'))
     assert.equal(call.argv[call.argv.indexOf('--print-timeout') + 1], '14m')
     assert.deepEqual(call.settings.permissions, { allow: ['command(node --test)'], deny: [] })
+    assert.equal(call.settings.agentMode, undefined)
   } finally {
     await t.cleanup()
   }
@@ -757,8 +771,12 @@ test('runUnit: both token conventions give the same normalized usage; odd arithm
   }
   const u = s => results[s].r.usage_by_model['gemini-4-carbon']
   assert.deepEqual(u('tokens_outside'), u('tokens_cache_outside'))
-  assert.equal(results.tokens_outside.r.token_check, 'fits')
-  assert.deepEqual(results.tokens_outside.flags, [])
+  assert.deepEqual(u('tokens_cache_outside'), { input: 10415, cache_read: 8113, cache_write_5m: 0, cache_write_1h: 0, output: 657, reasoning: 616, requests: null, max_prompt_tokens: null })
+  assert.equal(results.tokens_cache_outside.r.token_check, 'fits')
+  assert.deepEqual(results.tokens_cache_outside.flags, [])
+  // Thinking apart from output fits two readings with different input counts.
+  assert.equal(results.tokens_outside.r.token_check, 'ambiguous')
+  assert.deepEqual(results.tokens_outside.flags, ['token_arithmetic_ambiguous'])
   assert.equal(results.tokens_mismatch.r.token_check, 'mismatch')
   assert.deepEqual(results.tokens_mismatch.flags, ['token_arithmetic_mismatch'])
   assert.deepEqual(results.tokens_ambiguous.flags, ['token_arithmetic_ambiguous'])
@@ -933,7 +951,7 @@ test('a full run with the fake harness produces a valid, private-data-free resul
     })
     assert.deepEqual(validateResult(result), [])
     assert.equal(result.status, 'ok', result.status_detail)
-    assert.equal(result.harness.version, '1.5.32')
+    assert.equal(result.harness.version, '1.5.30')
     assert.equal(result.harness.adapter, 'antigravity')
     assert.equal(result.account.vendor, 'google')
     const units = result.events.filter(e => e.type === 'unit')

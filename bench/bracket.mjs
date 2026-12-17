@@ -124,7 +124,8 @@ export async function runBracket(account, deps) {
     if (m.ok) {
       const e = { type: 'meter', at, windows: m.windows, source: m.source }
       if (m.free) e.free = true
-      if (note ?? m.note) e.note = clip(scrub(note ?? m.note))
+      const text = [note, m.note].filter(Boolean).join('; ')
+      if (text) e.note = clip(scrub(text))
       push(e)
     }
     // Paid overage that comes into use is recorded whenever a reading shows it.

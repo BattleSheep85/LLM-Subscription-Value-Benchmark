@@ -370,7 +370,9 @@ function summarizeRun(result, pricing) {
   const lines = []
   const num = v => (typeof v === 'number' && Number.isFinite(v) ? String(Number(v.toPrecision(3))) : '?')
   if (a.n_units) {
-    const usd = typeof a.cost?.usd === 'number' ? `$${a.cost.usd.toFixed(4)} at API list price` : 'no price at API list price'
+    // A sum of 0 from an incomplete cost means that no model of the run had a price.
+    const priced = typeof a.cost?.usd === 'number' && (a.cost.complete || a.cost.usd > 0)
+    const usd = priced ? `$${a.cost.usd.toFixed(4)} at API list price` : 'no price at API list price'
     lines.push(`  own usage: ${a.cost?.tokens ?? 'unknown'} tokens, ${usd}${a.cost?.complete ? '' : ' (incomplete: a model has no price entry, or a task has no token report)'}`)
   }
   for (const w of Object.values(a.windows ?? {})) {

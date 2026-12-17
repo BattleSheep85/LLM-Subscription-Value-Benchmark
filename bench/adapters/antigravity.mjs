@@ -2,9 +2,10 @@
 //
 // Gemini CLI stopped serving Google AI Pro and Ultra accounts on 2026-06-18. Those plans use
 // this command line. The program is closed source. Every fact below comes from its public
-// changelog (google-antigravity/antigravity-cli, checked at 1.5.32) unless it is marked as
-// unverified. Unverified facts are detected and reported, never assumed. Nothing here ran
-// against the live service or on Windows. Tests use the fake in tests/fakes.
+// documents (antigravity.google/docs, read 2026-12-17) or its changelog (the latest entry on
+// that date was 1.5.30) unless it is marked as unverified. Unverified facts are detected and
+// reported, never assumed. Nothing here ran against the live service or on Windows. Tests use
+// the fake in tests/fakes.
 //
 // Vendor-specific choices made here (each one belongs in docs/AUDIT.md as well):
 //
@@ -13,7 +14,7 @@
 //                     JSON leaves out a missing remaining value (instead of printing 0) from
 //                     1.5.28, and before 1.5.24 print mode could resume unrelated interrupted
 //                     conversations in the background and spend quota on them. A version
-//                     newer than 1.5.32 (the newest the research checked) is used and noted.
+//                     newer than 1.5.30 (the newest the research checked) is used and noted.
 //   Meter source      `agy usage --json`. The changelog says it reads quota "without starting
 //                     a conversation" and without spending quota, so every reading is free.
 //                     A Google collaborator advised against frequent polling of this
@@ -54,14 +55,18 @@
 //                     a remaining count (remaining_amount) has no known limit, so it cannot be
 //                     converted to points. Its id is named in the reading's note instead. A
 //                     reset_time at or before 1970-01-02 (seen at 100 % remaining) is dropped.
-//   Overage           Paid AI-credit overage exists. Its settings were named `UseG1Credits`,
-//                     `use_ai_credits` and, in /config, "Use AI Credits". The probe reads the
+//   Overage           Paid AI-credit overage exists. The documented setting is `useG1Credits`,
+//                     a boolean with the default false (docs/cli/reference, read 2026-12-17).
+//                     Older names seen were `UseG1Credits`, `use_ai_credits` and, in /config,
+//                     "Use AI Credits". The probe reads any of these names. The probe reads the
 //                     active settings with `agy -p /config --output-format json` (answered
 //                     with no agent turn and no quota, changelog 1.1.12). Billing is
 //                     "subscription" only when that output shows the credit setting off. If
 //                     the setting cannot be found, billing is "unknown" and the run carries
-//                     the flag ai_credit_setting_unverified. Both setting names are also set
-//                     to false in the per-run settings file, which has no proven effect.
+//                     the flag ai_credit_setting_unverified. The documented name is also set
+//                     to false in the per-run settings file, which `--settings` applies to
+//                     the session only. Only the documented name is written, because the CLI
+//                     checks a `--settings` file against its schema.
 //                     A number under a key that names credits in the usage output is followed
 //                     during the run: a drop is reported as overage (field name unverified).
 //                     Every reading also reports `overage_enabled` from the same /config
@@ -82,22 +87,29 @@
 //                     variable is kept. Otherwise "unknown". A Workspace or Enterprise sign-in
 //                     also has account quota and cannot be told apart from a consumer plan by
 //                     any documented output. The plan id in the configuration names the plan.
-//   Prompt            On stdin, with `--print` as the last argument. The changelog documents a
-//                     prompt piped on stdin in print mode (1.1.1, 1.1.2). Whether `--print`
-//                     takes the prompt as its value is not documented, so it goes last.
-//   Rights            Read-only tasks run with `--mode default`: edits and commands need
-//                     approval, and print mode blocks anything unapproved. The per-run
-//                     settings file adds the deny rule `command(*)`. Edit tasks run with
-//                     `--mode accept-edits` (file edits in the workspace go ahead) and one
-//                     allow rule, `command(node --test)`. Every other command needs approval
-//                     and is blocked. Auto mode (the default since 1.5.7) is never used: it
-//                     sends some commands to a second agent for review. Rules saved in the
-//                     user's own settings may still apply. The probe counts them and flags
-//                     the run.
+//   Prompt            On stdin, with `--print` as the last argument. The headless page says
+//                     "Pass a prompt with `-p` (or its aliases `--print` and `--prompt`)",
+//                     and its flag table gives `--input-format` the default `text`, which
+//                     "reads prompts on stdin" (docs/cli/headless, read 2026-12-17). The
+//                     changelog also documents a prompt piped on stdin in print mode (1.1.1,
+//                     1.1.2). A prompt as the value of `--print` would put task text in the
+//                     process list, so the prompt goes on stdin.
+//   Rights            The documented values of `--mode` are `accept-edits`, `auto` and `plan`.
+//                     The default mode is the setting `agentMode` with the value "" (docs/cli/
+//                     reference). Read-only tasks pass no `--mode` and set `agentMode` to ""
+//                     in the per-run settings file. In that mode edits and commands need
+//                     approval, and the headless page says that a tool action that needs
+//                     approval it cannot get "is soft-denied: the run continues". Edit tasks
+//                     run with `--mode accept-edits` (file edits in the workspace go ahead)
+//                     and one allow rule, `command(node --test)`. Every other command needs
+//                     approval and is soft-denied. Auto mode (the default of `agy -p` since
+//                     1.5.7 where it is available) is never used: it runs some commands with
+//                     no approval. Rules saved in the user's own settings may still apply.
+//                     The probe counts them and flags the run.
 //   Tool set          Units run with the default tool set of the CLI. No flag and no setting
-//                     of this adapter removes a tool. Rights are limited with the permission
-//                     rules above only. Whether a deny rule also takes the command tool out
-//                     of what the model sees is not verified.
+//                     of this adapter removes a tool, and no deny rule is set, so read and
+//                     edit tasks see the same tools. Rights are limited by the mode and the
+//                     allow rule above only.
 //   Isolation         `--disable-slash-commands`, a fresh work folder and a fresh conversation
 //                     per unit, no `--agent` (a custom agent was billed at a 4x quota rate for
 //                     a time), no Orchestrator unless a cell names it. The CLI has no
@@ -108,24 +120,30 @@
 //                     documented way to move, so one OS user holds one Google account and
 //                     config_dir is refused.
 //   Time limit        The process is ended at the unit time limit. `--print-timeout` is passed
-//                     only when the account sets print_timeout, because its value format is
-//                     not verified.
+//                     only when the account sets print_timeout. The documents show values
+//                     such as 15m and 10m and the default 0s.
 //   Token mapping     The JSON result has one `usage` object: input_tokens, output_tokens,
-//                     thinking_tokens, cache_read_tokens, total_tokens (field names from the
-//                     docs, seen only in search excerpts. cache_read_tokens is in the
-//                     changelog). It is not stated whether thinking is inside output or
-//                     whether cache reads are inside input. Each result is checked against
-//                     total_tokens: of the four readings, the ones whose sum equals the total
-//                     are kept. One fit is used as is. Several fits that give the same
+//                     thinking_tokens, cache_read_tokens, total_tokens (docs/cli/headless,
+//                     read 2026-12-17). The page states no meaning for each count, but its
+//                     examples settle it. In the two-turn example the first step has
+//                     input_tokens 30384 and no cache read, and the second step has
+//                     input_tokens 278 and cache_read_tokens 30214: so cache reads are not
+//                     inside input_tokens. In every example total_tokens equals input_tokens
+//                     plus output_tokens, so cache reads are not inside the total either.
+//                     Thinking is inside output: in a one-sentence answer output_tokens is
+//                     582 and thinking_tokens 551. That documented reading is used whenever
+//                     the total fits it. Otherwise each other reading is checked against
+//                     total_tokens. One fit is used as is. Several fits that give the same
 //                     numbers are fine. Several fits that differ use the first one in a fixed
-//                     order (both inside, thinking outside, cache reads outside, both
-//                     outside). No fit, or no total, uses the smallest reading the numbers
-//                     allow (thinking inside output and cache reads inside input where they
-//                     fit), so nothing is counted twice. A run flag says which case
+//                     order. No fit, or no total, uses the documented reading where the
+//                     numbers allow it, so nothing is counted twice. A run flag says which case
 //                     applied (the result file has no per-unit field for it). No per-model split is
 //                     reported, so all tokens go to the cell's model (or to a `model` field,
 //                     if the result has one). Google bills no cache writes, so those are 0.
-//   Model check       The result is not known to name the model (not verified). When it has
+//   Model check       The documented JSON result has no model field. The `init` event of
+//                     stream-json has `model` only when it is overridden. The headless page
+//                     says that an unknown `--model` ends the run with an ERROR status and
+//                     does not fall back to another model. When a result has
 //                     a `model` field with a plain id, all tokens go to that id, and the unit
 //                     fails when it is not the model of the cell (substitutedModel in
 //                     common.mjs, the same code as in every adapter). The CLI gives no alias
@@ -174,7 +192,8 @@ export const CONFIG_KEYS = {
 export const SOURCE = 'agy_usage_json'
 
 export const MIN_VERSION = '1.5.28'
-export const NEWEST_CHECKED_VERSION = '1.5.32'
+// The changelog page marked v1.5.30 as the latest version on 2026-12-17.
+export const NEWEST_CHECKED_VERSION = '1.5.30'
 
 const ENV_REMOVE = [
   'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_APPLICATION_CREDENTIALS',
@@ -187,7 +206,8 @@ const OTHER_ROUTE_ENV = ['AGY_ADC_AUTH', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_APPLI
 
 const TEST_COMMAND_RULE = 'command(node --test)'
 // Setting names for AI-credit overage seen in the changelog. Effect under --settings unverified.
-const CREDIT_SETTING_NAMES = ['UseG1Credits', 'use_ai_credits']
+// The documented name of the AI credit setting (docs/cli/reference, read 2026-12-17).
+const CREDIT_SETTING = 'useG1Credits'
 const CREDIT_KEYS = new Set(['useg1credits', 'useaicredits', 'enableaicreditoverages', 'aicreditoverages', 'aicreditoverage'])
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,95}$/
@@ -441,11 +461,16 @@ export function countAllowRules(json) {
 // ---------------------------------------------------------------------------------------
 // Headless result
 
+// How the counts of a result can relate. `total` says whether total_tokens holds the cache
+// reads when they are outside input. The first is the reading the documents show.
+const DOCUMENTED = { thinking: 'inside', cache: 'outside', total: 'without_cache' }
 const READINGS = [
-  { thinking: 'inside', cache: 'inside' },
-  { thinking: 'outside', cache: 'inside' },
-  { thinking: 'inside', cache: 'outside' },
-  { thinking: 'outside', cache: 'outside' },
+  DOCUMENTED,
+  { thinking: 'outside', cache: 'outside', total: 'without_cache' },
+  { thinking: 'inside', cache: 'inside', total: 'with_cache' },
+  { thinking: 'outside', cache: 'inside', total: 'with_cache' },
+  { thinking: 'inside', cache: 'outside', total: 'with_cache' },
+  { thinking: 'outside', cache: 'outside', total: 'with_cache' },
 ]
 
 /**
@@ -470,8 +495,10 @@ export function normalizeUsage(u) {
     n.reasoning = T == null ? null : t
     return n
   }
-  const sum = r => I + (r.cache === 'inside' ? 0 : C) + O + (r.thinking === 'inside' ? 0 : t)
+  const sum = r => I + (r.cache === 'outside' && r.total === 'with_cache' ? C : 0) + O + (r.thinking === 'inside' ? 0 : t)
   if (total == null) return { usage: build(allowed[0]), check: 'unchecked', reading: allowed[0] }
+  // The documents settle the reading wherever it fits, even when another reading fits too.
+  if (allowed[0] === DOCUMENTED && sum(DOCUMENTED) === total) return { usage: build(DOCUMENTED), check: 'fits', reading: DOCUMENTED }
   const fits = allowed.filter(r => sum(r) === total)
   if (!fits.length) return { usage: build(allowed[0]), check: 'mismatch', reading: allowed[0] }
   const shapes = new Set(fits.map(r => JSON.stringify(build(r))))
@@ -537,9 +564,11 @@ export function createAdapter(account, ctx = {}) {
   async function settingsFile(profile) {
     if (settingsFiles[profile]) return settingsFiles[profile]
     const content = {
-      permissions: profile === 'edit' ? { allow: [TEST_COMMAND_RULE], deny: [] } : { allow: [], deny: ['command(*)'] },
+      permissions: profile === 'edit' ? { allow: [TEST_COMMAND_RULE], deny: [] } : { allow: [], deny: [] },
+      [CREDIT_SETTING]: false,
     }
-    for (const k of CREDIT_SETTING_NAMES) content[k] = false
+    // Read tasks run in the default mode, which the documents name as agentMode "".
+    if (profile !== 'edit') content.agentMode = ''
     await mkdir(settingsDir, { recursive: true })
     const file = path.join(settingsDir, `agy-settings-${profile}.json`)
     await writeFile(file, `${JSON.stringify(content, null, 2)}\n`)
@@ -723,7 +752,8 @@ export function createAdapter(account, ctx = {}) {
     const settings = await settingsFile(editing ? 'edit' : 'read')
     const args = ['--output-format', 'json', '--model', cell.model]
     if (cell.effort) args.push('--effort', cell.effort)
-    args.push('--mode', editing ? 'accept-edits' : 'default', '--settings', settings, '--disable-slash-commands')
+    if (editing) args.push('--mode', 'accept-edits')
+    args.push('--settings', settings, '--disable-slash-commands')
     if (printTimeout) args.push('--print-timeout', printTimeout)
     args.push('--print')
     const r = await run(args, { cwd, input: prompt, timeoutMs })

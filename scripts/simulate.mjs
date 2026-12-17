@@ -106,6 +106,10 @@ const cells = [
   { model: 'sim-large', effort: 'high' },
 ]
 
+// A folder of its own for each process, so that two simulations can run at once.
+const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-sub-bench-simulate-'))
+process.on('exit', () => fs.rmSync(workRoot, { recursive: true, force: true }))
+
 async function campaign() {
   const { config } = normalizeConfig({ submitter: 'simulation', accounts: [{ id: 'sim-a', adapter: 'sim', plan: 'simvendor/base', cells }] })
   const account = config.accounts[0]
@@ -123,7 +127,7 @@ async function campaign() {
         submitter: 'simulation',
         benchVersion: '0',
         kind: 'scheduled',
-        workRoot: path.join(os.tmpdir(), 'llm-sub-bench-simulate'),
+        workRoot,
         sleep: clock.sleep,
         now: clock.now,
         workload: simWorkload,

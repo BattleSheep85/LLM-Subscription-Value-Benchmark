@@ -88,7 +88,7 @@ Both run `node bench/cli.mjs run --all --scheduled`. With `--scheduled` the benc
 
 GitHub runs no benchmark. A result file that cannot reach the results folder goes to the folder `llm-sub-bench-unsaved`, and the message names the file.
 
-The site has eight parts: the top of the page with the build date and the counts of runs, the plan usage headline, the plan multipliers that vendors claim, the desktop app against the command line, the value at API list prices, the history, the list of runs, and a reading guide with a flag glossary. It sorts by vendor name, then by plan price, then by account label. That order is no ranking. The pages load nothing from another host.
+The site has three pages: the results, the methodology and the audit guide. The results page starts with the build date and the counts of runs. Its sections are the method in brief, the plan usage headline, the plan multipliers that vendors claim, the desktop app against the command line, the value at API list prices, the history, the list of runs, a reading guide and the flag glossary. It sorts by vendor name, then by plan price, then by account label. That order is no ranking. The pages load nothing from another host.
 
 A run flag marks a condition that a reader must know, such as a model with no price row. `shared/flags.mjs` holds the list with one text per flag, and the flag glossary of the site prints it.
 

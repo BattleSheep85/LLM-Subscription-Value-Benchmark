@@ -8,7 +8,7 @@
 // result from the docs (conversation_id, status, response, duration_seconds, num_turns,
 // usage with input/output/thinking/cache_read/total tokens). Behaviour is chosen with
 // environment variables:
-//   FAKE_AGY_VERSION   version to report (default 1.5.32)
+//   FAKE_AGY_VERSION   version to report (default 1.5.30)
 //   FAKE_AGY_SCENARIO  comma-separated switches, see `has(...)` below
 //   FAKE_AGY_STATE     folder for a state file (units run, meter reads)
 //   FAKE_AGY_LOG       file that receives one JSON line per call
@@ -18,7 +18,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 const argv = process.argv.slice(2)
-const version = process.env.FAKE_AGY_VERSION || '1.5.32'
+const version = process.env.FAKE_AGY_VERSION || '1.5.30'
 const scenario = new Set((process.env.FAKE_AGY_SCENARIO || '').split(',').filter(Boolean))
 const has = s => scenario.has(s)
 const stateDir = process.env.FAKE_AGY_STATE || null
@@ -109,7 +109,8 @@ function configJson() {
 function resultUsage() {
   // Docs example: total = input + output (thinking inside output, cache reads inside input).
   if (has('tokens_outside')) return { input_tokens: 10415, output_tokens: 41, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 }
-  if (has('tokens_cache_outside')) return { input_tokens: 2302, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 }
+  // The same work with a total that holds the cache reads.
+  if (has('tokens_cache_outside')) return { input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 19185 }
   if (has('tokens_mismatch')) return { input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 99999 }
   if (has('tokens_ambiguous')) return { input_tokens: 1000, output_tokens: 300, thinking_tokens: 200, cache_read_tokens: 200, total_tokens: 1500 }
   if (has('tokens_no_total')) return { input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113 }
@@ -182,6 +183,22 @@ async function main() {
       }
     }
     log({ stdin, settings })
+    // The documented values of --mode (docs/cli/reference, read 2026-12-17). The fake
+    // refuses any other value, as the real program may.
+    const mi = argv.indexOf('--mode')
+    if (mi >= 0 && !['accept-edits', 'auto', 'plan'].includes(argv[mi + 1])) {
+      process.stderr.write(`AGY_ERROR: {"status":"INVALID_ARGUMENT","message":"unknown mode ${argv[mi + 1]}"}\n`)
+      return 2
+    }
+    // A --settings file is checked against the settings schema. The fake knows the keys
+    // the adapter may write.
+    if (settings && typeof settings === 'object') {
+      const unknown = Object.keys(settings).filter(k => !['agentMode', 'permissions', 'useG1Credits'].includes(k))
+      if (unknown.length) {
+        process.stderr.write(`AGY_ERROR: {"status":"INVALID_ARGUMENT","message":"unknown settings key ${unknown[0]}"}\n`)
+        return 2
+      }
+    }
     const state = loadState()
     state.units++
     saveState(state)

@@ -113,7 +113,8 @@ function unitEvent(at, role, cell, task, r, taskOk, extra = {}) {
  * @param {object} account   one normalized account from the configuration
  * @param {object} deps
  * @param {object} deps.adapter
- * @param {object} deps.pricing        parsed data/pricing.json (used for the precision target)
+ * @param {object} deps.pricing        parsed data/pricing.json, passed to the analysis. The precision
+ *                                     target and the stale-meter check use no price.
  * @param {string} deps.submitter
  * @param {string} deps.benchVersion
  * @param {'scheduled'|'manual'} [deps.kind]

@@ -175,7 +175,7 @@ The work axis is the same for every vendor. One work unit is one million weighte
 | cache write (both lifetimes) | 1.25 |
 | output (with reasoning) | 5 |
 
-The weights are a fixed convention. No price table sets them, and no vendor published how its meter counts tokens. They matter between two readings inside a suite. Over a whole number of suites they cancel, because the figure is the rate times the work units of one suite.
+The weights are a fixed convention, and two of them have the shape of one vendor's price table. On 2026-12-17 every row of `data/pricing.json` belonged to Anthropic, and each row priced output at 5 times input and a five-minute cache write at 1.25 times input. Google writes that its plans draw quota down "according to API pricing" ([Google, 2026-05-19](https://antigravity.google/blog/changes-to-antigravity-plans/)). So a Google meter weighs tokens by Google's own price ratios, which the price table does not hold yet. No vendor published the exact weights of its meter. The weights matter between two readings inside a suite. Over a whole number of suites they cancel, because the figure is the rate times the work units of one suite.
 
 `weight_sensitivity` shows how far a pooled figure moves under two other weightings (`ALT_WEIGHTS`). One counts every class as 1. The other counts output as 10. The value is the larger of the two relative changes of the median, on the same runs.
 
@@ -212,8 +212,8 @@ A run is usable (`usable`) when three conditions hold. Its status is `ok` or `pa
 1. A run whose own readings fit no rate is left out (`unfit_run_ids`).
 2. The pool takes runs from the newest to the oldest. It widens the hard bounds of each run by `RUN_SPREAD`. A run whose bounds do not overlap the kept runs is left out.
 3. A run that was left out is an odd run (`dropped_run_ids`) when an older kept run contradicts it. The rate that it shows came and went, so it saw usage from outside the benchmark. With no such older run, the rate changed. Every run from that one back then belongs to the time before the change, and the pool leaves those runs out. A kept run that fits both rates contradicts nothing.
-4. The pool splits the kept runs at every point into the newest m runs and the runs before them. `sameRateFactor` gives the odds of one common rate against a second rate within a factor 3. At odds of 3 to 1 for a change (`CHANGE_ODDS.possible`), the pool keeps only the newest m runs and reports a change.
-5. A change is clear only when more than one run on each side carries it. When the bounds of the two groups do not overlap, two runs on each side must lie apart from the other group. When they overlap, the odds must reach 20 to 1 (`CHANGE_ODDS.clear`), with two runs or more on each side. A clear change sets `rate_changed`. Any other change sets `possible_change`.
+4. The pool splits the kept runs at every point into the newest m runs and the runs before them. `sameRateTest` in `shared/stats.mjs` says how well one common rate explains the runs, and how well a second rate within a factor 3 for the newest m runs explains them. The split that the second rate explains best is the candidate. At odds of 3 to 1 for a change there (`CHANGE_ODDS.possible`), the pool keeps only the newest m runs and reports a change.
+5. A change is clear only when three conditions hold. The odds reach 20 to 1 (`CHANGE_ODDS.clear`), or the bounds of the two groups do not overlap. Each side has two runs or more. With any one run left out, on either side, the other runs still give odds of 3 to 1 or more for a change. A clear change sets `rate_changed`. Any other change sets `possible_change`.
 6. Of the runs that remain, the pool uses only as many of the newest as the precision target needs (`POOL_TARGET`, 0.1). The others are `spare_run_ids`.
 7. `poolPosterior` computes the pooled estimate. Each run can sit off the common rate by the factor of `RUN_SPREAD`.
 
@@ -222,12 +222,12 @@ When the newest run alone differs from all runs before it, the data cannot tell 
 A change of allowance moves every model of a plan. One cell alone often cannot say when the rate changed, because a run in which it did little work fits both rates. So `poolSeries` places a change for the whole series, on each window:
 
 1. The candidate points are the start times of the pooled runs, except the oldest run.
-2. For each point, each cell gives its odds for another rate from that point on. `sameRateFactor` computes them from the runs of the cell after the point and before it. The odds of the cells multiply.
-3. `JOINT_ODDS` caps what one cell counts for. The cap is 10 to 1 while only one run on a side carries the difference, and 100 to 1 otherwise. A cell counts against a change by 100 to 1 at most. So one cell with one differing run cannot reach 20 to 1 alone.
-4. A cell whose runs on one side of a point fit no common rate rules that point out.
-5. The point with the highest product wins. Between equal points the later one wins. When the product reaches 20 to 1 (`CHANGE_ODDS.clear`), the series has a change at that point.
-6. Each cell then pools only its runs from that point on (`cut_at`), unless its own change is later. Its field `change` holds the odds of the series and the earlier figure of the cell, and the cell reports `rate_changed`. A cell with no run after the point keeps its old figure with the mark `predates_change`.
-7. A change that one cell shows and the series has not confirmed marks the other cells. A cell with an estimate keeps its figure and gets `pending_change`. A cell with no estimate leaves out its runs from before that point, because a bound from before a change can be too low.
+2. Each cell votes at each point. Its vote has two parts. The first is its odds for a change at its own best point over no change at all. `JOINT_ODDS` caps this part: 10 to 1 when the change at the cell's best point is not clear by rule 5 above, 100 to 1 when it is. The second part has no cap. Every other point loses by as much as it explains the runs of the cell worse than the cell's best point does. A vote is never below 1 to 100. So a cell that is sure of a change still says where it was, and one cell with one differing run cannot reach 20 to 1 alone.
+3. A cell whose runs on one side of a point fit no common rate rules that point out.
+4. The votes of the cells multiply. The point with the highest product wins, and between equal points the later one wins. A product of 3 to 1 or more is a possible change of the series at that point, and 20 to 1 or more is a clear one.
+5. After a clear change, each cell pools only its runs from that point on (`cut_at`) and reports `rate_changed`. Its field `change` holds the odds of the series and the earlier figure of the cell. A cell with no run after the point keeps its old figure with the mark `predates_change`.
+6. After a possible change, a cell whose runs since the point give an estimate with a half width of 50 percent of the median or less (`SINCE_CHANGE_WIDTH`) pools only those runs and reports `possible_change`. That figure holds whether the change is real or not. Every other cell shows the figure from its runs before the point, with the mark `pending_change`. The runs before and after the point are never pooled together.
+7. A cell keeps a change of its own that is later than the point of the series only when its own point explains its runs better by 3 to 1 or more.
 
 The field `change` holds `since`, `since_run_id`, `odds`, `clear`, `ratio` and the earlier figure. `ratio` is the new rate over the old rate.
 
@@ -323,33 +323,56 @@ Each result here comes from a simulated meter with a known true rate. The simula
 
 `scripts/simulate.mjs` runs such a check. Each campaign is a row of weekly runs through the real runner and the real analysis. The meter shows whole percent, a session window moves eight times faster, and two cells run with the default budgets.
 
-The build session recorded four results. The scripts behind the first three are not in the repository, so a reader cannot run them again. The pooling rules changed again after the fourth, and the table below repeats it with the present rules.
+The build session recorded three earlier results. The scripts behind them are not in the repository, so a reader cannot run them again.
 
 - The estimator alone, 300 trials per case. The mean of the median over the truth was 0.996 to 1.0005 when one task unit moved the true value by half a display step or more. The 95 percent range held the truth in 92 to 97 percent of the trials. With little information (8 runs of 3 task units of 0.2 steps) the mean was 0.915 and the coverage 0.95. So a figure with a wide range sits several percent low, inside its range.
 - The budget rule. Before the count started again at the repeated block, the weekly figure of the cheap cell was 12 to 23 percent high. After the change it was within 1.2 percent of the truth.
-- A change of allowance by a factor 1.5, with the earlier pooling rules. Four weeks later the pooled figure was still 19 percent off, and its range held the truth in 27 percent of the cases.
-- Pooling rules of a later stage, 10 campaigns per case. With no change, both cells were within 2 percent, and no campaign reported a change. Two runs after a change by 1.5, the cheap cell was within 1 percent, and the expensive cell was 14 percent off with a wide range. Four runs after it, both were within 1 percent.
+- A change of allowance by a factor 1.5, with the earliest pooling rules. Four weeks later the pooled figure was still 19 percent off, and its range held the truth in 27 percent of the cases.
 
-The numbers below come from `scripts/simulate.mjs` and the analysis code as they were on 2026-12-17, with the default seed. Each case has 40 campaigns. In the two cases with a change, six runs came before the change and four came after it.
+The table below comes from `scripts/simulate.mjs` and the analysis code of this repository on 2026-12-17, with the default seed 7 and 20 campaigns per case. Each command starts with `node scripts/simulate.mjs --reps 20`. The cheap cell has the true rate 0.3 points per work unit and the expensive cell 1.5. In the cases with a change, the rates change before run 6 (counted from 0), so `--weeks 8` leaves two runs after the change and `--weeks 10` four.
 
-| Command options | Cell | Mean of median over truth | Truth in range | Pool cut at a change | Possible change |
-|---|---|---|---|---|---|
-| `--reps 40 --weeks 8` | cheap | 1.004 | 1.00 | 0.00 | 0.00 |
-| | expensive | 1.006 | 1.00 | 0.00 | 0.00 |
-| `--reps 40 --weeks 10 --change-at 6 --factor 1.5` | cheap | 1.004 | 1.00 | 0.93 | 0.07 |
-| | expensive | 1.039 | 0.97 | 0.95 | 0.00 |
-| `--reps 40 --weeks 10 --change-at 6 --factor 2` | cheap | 1.008 | 1.00 | 1.00 | 0.00 |
-| | expensive | 1.013 | 1.00 | 1.00 | 0.00 |
+The columns, per cell, from the pooled figure after the last run:
 
-Each value except the first column of numbers is a share of the 40 campaigns. Every campaign had an estimate for both cells. The column "Pool cut at a change" counts a campaign when the cell reports `rate_changed`, or when a change of the series cut its pool.
+- Estimate: share of campaigns with an estimate that carries no mark.
+- Median over truth: mean, over those estimates, of the median over the true points per suite at the end.
+- In range: share of those estimates whose 95 percent range holds that truth.
+- Half width: mean half width of the range over its median.
+- Marked: share of campaigns whose figure carries `pending_change` or `predates_change`. These figures are not in the three columns before. In brackets, the share of them whose range holds the truth from before the change.
+- Clear and Possible: share of campaigns whose figure reports a clear or a possible change.
 
-In the second case the pool of the expensive cell was cut at a change in 38 of 40 campaigns. Its figure was 4 percent high on average, and its range held the truth in 39 of 40 campaigns.
+| Options | Cell | Estimate | Median over truth | In range | Half width | Marked | Clear | Possible |
+|---|---|---|---|---|---|---|---|---|
+| `--weeks 8` | cheap | 1.00 | 1.003 | 1.00 | 0.092 | 0.00 | 0.00 | 0.00 |
+| | expensive | 1.00 | 1.009 | 1.00 | 0.134 | 0.00 | 0.00 | 0.00 |
+| `--weeks 7 --change-at 6 --factor 1.5` | cheap | 0.50 | 0.668 | 0.00 | 0.096 | 0.50 (1.00) | 0.00 | 0.00 |
+| | expensive | 1.00 | 0.918 | 0.50 | 0.212 | 0.00 | 0.00 | 0.50 |
+| `--weeks 8 --change-at 6 --factor 1.5` | cheap | 1.00 | 0.997 | 1.00 | 0.138 | 0.00 | 0.60 | 0.40 |
+| | expensive | 0.70 | 1.071 | 1.00 | 0.301 | 0.30 (0.83) | 0.60 | 0.10 |
+| `--weeks 10 --change-at 6 --factor 1.5` | cheap | 1.00 | 1.001 | 1.00 | 0.110 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 1.049 | 1.00 | 0.224 | 0.00 | 1.00 | 0.00 |
+| `--weeks 8 --change-at 6 --factor 2` | cheap | 0.85 | 1.009 | 1.00 | 0.162 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 0.970 | 1.00 | 0.324 | 0.00 | 1.00 | 0.00 |
+| `--weeks 10 --change-at 6 --factor 2` | cheap | 1.00 | 1.007 | 1.00 | 0.137 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 1.006 | 1.00 | 0.229 | 0.00 | 1.00 | 0.00 |
+| `--weeks 10 --change-at 6 --factor 1.25` | cheap | 1.00 | 0.977 | 0.75 | 0.093 | 0.00 | 0.15 | 0.55 |
+| | expensive | 1.00 | 0.967 | 0.85 | 0.189 | 0.00 | 0.15 | 0.35 |
+| `--weeks 10 --change-at 6 --factor 0.67` | cheap | 1.00 | 1.001 | 1.00 | 0.097 | 0.00 | 1.00 | 0.00 |
+| | expensive | 1.00 | 1.007 | 1.00 | 0.141 | 0.00 | 1.00 | 0.00 |
+| `--weeks 8 --step 0.1` | cheap | 1.00 | 0.996 | 1.00 | 0.095 | 0.00 | 0.00 | 0.00 |
+| | expensive | 1.00 | 1.008 | 1.00 | 0.102 | 0.00 | 0.00 | 0.00 |
+| `--weeks 8 --rates 1,5` | cheap | 0.90 | 1.090 | 1.00 | 0.559 | 0.00 | 0.00 | 0.00 |
+| | expensive | 1.00 | 1.002 | 1.00 | 0.167 | 0.00 | 0.00 | 0.00 |
 
-Two runs after a change by 1.5 the figures were worse. With `--reps 10 --weeks 8 --change-at 6 --factor 1.5`, the range of the expensive cell held the truth in 6 of 10 campaigns, and its pool was cut at a change in 6 of 10. The mean figure was 1 percent low. The cheap cell was within 1 percent, and its range held the truth in all 10 campaigns.
+What the table says:
 
-In the third case 11 of the 400 runs ended as `partial`, because the doubled rate reached a budget before the suites were complete.
+- With no change, no campaign reported a change, and every range held the truth. A display in steps of 0.1 points narrows the ranges of the expensive cell from 13 to 10 percent.
+- One run after a change by 1.5, half the campaigns showed no sign of it. In those, both figures still showed the old rate with no mark. In the other half the expensive cell had its repeated block in that run: it showed a possible change with a figure at the new rate, and the cheap cell showed its figure from before with the mark.
+- From the second run after a change by 1.5 or 2 on, every estimate was either near the new truth, with the truth in its range, or marked as a figure from before the change. Five of the six marked figures held the old truth.
+- A change by 1.25 stays hard to see. Four runs after it, the change was clear in 3 of 20 campaigns and possible in 7 to 11. The ranges held the truth in 75 to 85 percent of the campaigns, because some pools still held runs from both sides. A change of 25 percent is close to the spread of `RUN_SPREAD` that the pool allows between runs.
+- In the two cases with a factor 2, 3 of 160 and 7 of 200 runs ended as `partial`, because the doubled rate reached a budget before the suites were complete. With `--weeks 8` the cheap cell then had only an upper bound in 3 of 20 campaigns.
+- With the rates 1 and 5, one suite of the expensive cell uses most of the weekly budget of 2 points. Of the 160 runs, 68 ended as `partial`. The cheap cell had an estimate in 18 of 20 campaigns, with a half width of 56 percent on average. The owner fixes this with a larger budget or fewer cells.
 
-One more case shows what a small budget does. With `--reps 5 --weeks 8 --rates 0.3,6` one suite of the expensive cell needs more than the weekly budget of 2 points. Of the 40 runs, 20 ended as `partial`. The cheap cell had an estimate in 1 campaign of 5, with a half width above 100 percent. The owner fixes this with a larger budget or fewer cells.
+To see one line per campaign and model, add `--detail`. `--dump DIR` saves the result files of each campaign, and `--from DIR` analyses saved campaigns again without new runs.
 
 ## Limits
 
@@ -357,8 +380,8 @@ One more case shows what a small budget does. With `--reps 5 --weeks 8 --rates 0
 - The token weights and the three tolerances are assumptions.
 - A whole-percent meter needs several runs. The worked example in `docs/AUDIT.md` moves a display by two steps and gives a half width of 45 percent.
 - A figure with a wide range sits low. The site shows a range with no point value when the half width is above 50 percent of the median.
-- A change of allowance by a factor 1.5 takes two to four weekly runs to show on a whole-percent meter. Until then the pool mixes runs at the old and the new rate. Two runs after such a change, the range of the expensive cell held the truth in 6 of 10 simulated campaigns.
-- A change that only the newest run shows can be outside usage in that run.
+- One run after a change of allowance by a factor 1.5, half the simulated campaigns showed no sign of it, and every figure still showed the old rate with no mark. From the second run on, each figure was near the new rate or marked as from before the change. A change by a factor 1.25 stayed hard to see four runs after it.
+- A change that only the newest run shows can be outside usage in that run. The page calls it a possible change.
 - Outside usage can only push a display up. The bound "less than X" survives it. The lower end of a range and a verdict against a claim do not. The idle gate lowers the chance, and it cannot see usage that starts after the gate.
 - A meter that trails the work by more than the waits allow gives readings that fit no rate, or a rate that is too low. `node bench/cli.mjs sample` shows how a meter moves with no work.
 - A display with a coarse step that the harness did not declare is measured too narrowly until the guard has its evidence.

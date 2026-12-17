@@ -21,7 +21,7 @@ export const DEFAULTS = {
     // A window of a kind the adapter does not recognise counts as "other", so "other" has
     // a small cap too.
     max_pp: { session: 25, daily: 10, weekly: 2, monthly: 2, other: 2 },
-    // Stop early once the main window's cost per point is known this tightly.
+    // Stop early once the main window's points per suite are known this tightly.
     target_rel_half_width: 0.1,
     // Never start, and stop at once, when any window shows this much used.
     stop_at_used_pp: 85,
