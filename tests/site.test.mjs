@@ -531,9 +531,18 @@ test('the notes of a figure name what a reader must know', async () => {
   const NOTE = 'A run that differs can also be usage from outside the benchmark during that run. The next run with a narrow range for this model settles it.'
   assert.ok(usage.includes(`Until then it reports a possible change. ${NOTE.replace('this model', 'that model')}`))
   // Every possible change on the page carries that statement, and a clear change does not.
-  const notes = section(index, 'usage').split('<li>').filter(li => /Possible change since/.test(li)).map(li => text(li.split('</li>')[0]))
-  const possible = summary.series.flatMap(x => x.cells.flatMap(c => Object.values(c.windows))).filter(w => w.possible_change)
-  assert.ok(possible.length > 0, 'the sample holds a possible change')
+  // The sample may hold no possible change, so one is added to a copy: the clear change of
+  // b-small, marked as possible.
+  const copy = plain(summary)
+  const marked = mainOf(cellOf(seriesOf(copy, 'b-standard'), 'b-small'))
+  marked.change.clear = false
+  marked.rate_changed = false
+  marked.possible_change = true
+  const template = await readFile(path.join(REPO, 'site', 'template.html'), 'utf8')
+  const withPossible = renderIndex(copy, template)
+  const notes = section(withPossible, 'usage').split('<li>').filter(li => /Possible change since/.test(li)).map(li => text(li.split('</li>')[0]))
+  const possible = copy.series.flatMap(x => x.cells.flatMap(c => Object.values(c.windows))).filter(w => w.possible_change)
+  assert.ok(possible.length > 0)
   assert.equal(notes.length, possible.length)
   for (const n of notes) assert.ok(n.endsWith(NOTE), n)
   assert.ok(!small.includes(NOTE), 'a clear change')
@@ -556,12 +565,12 @@ test('a change that the series has not confirmed and a late display are noted', 
   assert.equal(w.pending_change, null)
   assert.equal(w.lag_allowed, false)
   const before = rowOf(seriesBlock(renderIndex(copy, template), 'usage', x.id), 'a-large')
-  assert.doesNotMatch(before, /in another model|Display trails the work/)
+  assert.doesNotMatch(before, /Figure from before a possible change|Display trails the work/)
   w.pending_change = '2026-11-02T03:00:00Z'
   w.lag_allowed = true
   const index = renderIndex(copy, template)
   const row = rowOf(seriesBlock(index, 'usage', x.id), 'a-large')
-  assert.match(row, /Possible change since 2026-11-02 in another model Another model of this plan shows a change of rate on this window, and the runs of the series together do not confirm it\. This figure still uses runs from before that date\. A run that differs can also be usage from outside the benchmark during that run\./)
+  assert.match(row, /Figure from before a possible change of 2026-11-02 The models of this plan together show a possible change of rate on this window from that date\. The runs since then give this model no useful range, so this figure is from the runs before it\. A run that differs can also be usage from outside the benchmark during that run\./)
   assert.match(row, /Display trails the work In a run of this series the display rose with no task between two readings, so the range allows for a late display\./)
   // The chart of the model names it a possible change, not a rate change.
   const chart = seriesBlock(index, 'history', x.id).split('<figure class="chart-card">')[1]
@@ -572,7 +581,7 @@ test('a change that the series has not confirmed and a late display are noted', 
   assert.ok(large.predates_change)
   const stdRow = rowOf(seriesBlock(renderIndex(summary, template), 'usage', std.id), 'b-large')
   assert.match(stdRow, /Figure predates a rate change/)
-  if (large.pending_change === large.predates_change) assert.doesNotMatch(stdRow, /in another model/)
+  assert.doesNotMatch(stdRow, /Figure from before a possible change/)
   checkMarkup(index, 'index.html')
 })
 

@@ -848,6 +848,36 @@ test('pooling: one run with usage from outside does not move the figures of the 
   assert.deepEqual(q1.dropped_run_ids, [later[7].run_id])
   assert.ok(q1.slope.lo <= 2.3 && 2.3 <= q1.slope.hi, JSON.stringify(q1.slope))
   assert.equal(s2.cells.find(c => c.model === 'p2').windows.weekly.pending_change, null)
+  // A figure is marked as from before a clear change or as from before a possible one,
+  // never both.
+  for (const c of [...s.cells, ...s2.cells]) assert.ok(c.windows.weekly.pending_change == null || c.windows.weekly.predates_change == null)
+})
+
+test('pooling: a display that never moved for one model shows no change', () => {
+  // p1 does too little work to move the display in any run, p2 moves it every run. Runs
+  // that give only an upper bound fit one rate, so nothing may report a change.
+  const rnd = rng(31)
+  const runs = []
+  for (let w = 0; w < 7; w++) {
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, rates: { p1: 0.002, p2: 4 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: rnd(), startPp: 5 + Math.floor(rnd() * 40) }] })
+    sim.read().read()
+    sim.suite('p1', 'low')
+    for (let i = 0; i < 3; i++) sim.suite('p2', 'low', { scale: 0.9 + 0.2 * rnd() })
+    runs.push(sim.wait(60_000).read().result())
+  }
+  const s = summarize(runs, PRICING, PLANS).series[0]
+  const p1 = s.cells.find(c => c.model === 'p1').windows.weekly
+  const p2 = s.cells.find(c => c.model === 'p2').windows.weekly
+  assert.equal(p1.status, 'upper_only')
+  for (const w of [p1, p2]) {
+    assert.equal(w.rate_changed, false)
+    assert.equal(w.possible_change, false)
+    assert.equal(w.cut_at, null)
+    assert.equal(w.pending_change, null)
+    assert.equal(w.predates_change, null)
+  }
+  assert.equal(p1.n_runs + p1.spare_run_ids.length, 7, 'every run counts toward the bound')
 })
 
 test('pooling: a fine meter needs few runs, and the older ones are spare', () => {

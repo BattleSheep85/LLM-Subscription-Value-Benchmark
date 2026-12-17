@@ -9,7 +9,7 @@
 // and exist only where the pricing table has a row for the model.
 
 import { costOfUsage, addUsageByModel, totalTokens, USAGE_KEYS } from './cost.mjs'
-import { slopeBounds, slopePosterior, poolPosterior, ratioQuantiles, sameRateFactor, segmentByWindow, isRollingReset, sameReset } from './stats.mjs'
+import { slopeBounds, slopePosterior, poolPosterior, ratioQuantiles, sameRateTest, segmentByWindow, isRollingReset, sameReset } from './stats.mjs'
 
 // How many windows of each kind fit in an average month. A short "session" window is not
 // converted: where a plan also has a longer window, the longer one caps what can be used.
@@ -695,6 +695,11 @@ export const CHANGE_ODDS = { possible: 3, clear: 20 }
 // reach CHANGE_ODDS.clear for the series.
 export const JOINT_ODDS = { single: 10, confirmed: 100 }
 
+// After a possible change, the runs since it stand as the figure of a cell only when
+// their range is this narrow or narrower (half width over the median). A wider range
+// says too little, and the figure from the runs before that point is shown, marked.
+export const SINCE_CHANGE_WIDTH = 0.5
+
 /**
  * Pool one cell on one window over several runs of one series.
  *
@@ -709,15 +714,17 @@ export const JOINT_ODDS = { single: 10, confirmed: 100 }
  *    every run from that one back belongs to the time before the change. A kept run that
  *    fits both rates (an upper bound only, or a wide range) contradicts nothing.
  * 3. The kept runs are split at every point into "newest m" and "the ones before", and the
- *    two groups are tested for one common rate (`sameRateFactor`). This finds a change
- *    that is too small for any one run to show. Without it, runs that disagree a little
- *    would pool into a range that is narrow and wrong.
+ *    two groups are tested for one common rate (`sameRateTest`). This finds a change that
+ *    is too small for any one run to show. Without it, runs that disagree a little would
+ *    pool into a range that is narrow and wrong. Of the splits, the one that explains the
+ *    readings best is taken.
  *
  * After a change only the runs since it are pooled, and the change is reported with its
- * size (`change`). `rate_changed` is set only on clear evidence (`CHANGE_ODDS.clear`). On
- * weaker evidence the older runs are still left out, and `possible_change` is set. When
- * the newest run alone differs from all runs before it, the data cannot tell a change of
- * allowance from outside usage during that run: the next run settles it.
+ * size (`change`). `rate_changed` is set only when the change is clear: odds of
+ * `CHANGE_ODDS.clear` or more, two runs or more on each side, and a change that still
+ * shows with any one run left out. One run that differs can be usage from outside the
+ * benchmark during that run, so a change that rests on one run is a `possible_change`.
+ * The older runs are left out in both cases.
  *
  * Of the runs that remain, only as many of the newest as the precision target needs are
  * used (`POOL_TARGET`). The others agree and are listed as `spare_run_ids`.
@@ -725,13 +732,17 @@ export const JOINT_ODDS = { single: 10, confirmed: 100 }
  * @param {object[]} runs      analyses, oldest first, that hold the cell
  * @param {{model:string, effort:string|null}} cell
  * @param {string} windowId
- * @param {{weights?: object, runIds?: string[], notBefore?: string, cutOdds?: number, probeSplits?: string[]}} [opts]
+ * @param {{weights?: object, runIds?: string[], notBefore?: string, before?: string, cutOdds?: number, cutClear?: boolean, probeSplits?: string[]}} [opts]
  *   `runIds` fixes the pool to the named runs (used to redo a figure under other token
- *   weights on the same runs). `notBefore` leaves out runs that started before that time,
- *   and `cutOdds` are the odds for the change that was placed there. With `probeSplits`
- *   (points in time) the function returns no pooled figure. It returns, per point, the
- *   Bayes factor of one rate on both sides over another rate from that point on: null for
- *   no evidence, Infinity where the runs on one side fit no common rate.
+ *   weights on the same runs). `notBefore` leaves out runs that started before that time:
+ *   `cutOdds` are the odds for the change that was placed there, and `cutClear` says
+ *   whether that change is clear. `before` leaves out runs that started at or after that
+ *   time. With `probeSplits` (points in time) the function returns no pooled figure. It
+ *   returns `{ at, confirmed }`. `at` holds, per point, null for no evidence,
+ *   `{ out: true }` where the runs on one side fit no common rate, or the log marginal
+ *   likelihoods `{ logSame, logDiff }` of one rate for all runs and of another rate from
+ *   that point on. `confirmed` says whether the change at the best point is carried by
+ *   more than one run on each side.
  */
 export function poolCellWindow(runs, cell, windowId, opts = {}) {
   const holders = runs.map(a => ({ a, c: a.cells.find(x => sameCell(x, cell)) })).filter(h => h.c && h.c.raw.series[windowId])
@@ -740,8 +751,8 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
   const sameAxis = holders.filter(h => h.c.axis === axis)
   // A change of rate that another cell of the series showed on this window: runs from
   // before it are not pooled here either. Leaving runs out cannot bias a figure.
-  const same = opts.notBefore ? sameAxis.filter(h => h.a.started_at >= opts.notBefore) : sameAxis
-  const cut = same.length < sameAxis.length
+  const same = sameAxis.filter(h => (!opts.notBefore || h.a.started_at >= opts.notBefore) && (!opts.before || h.a.started_at < opts.before))
+  const cut = opts.notBefore != null && sameAxis.some(h => h.a.started_at < opts.notBefore)
   if (!same.length) return null
   // A meter that trailed the work in one run is treated as one that can trail in every run.
   const lag = sameAxis.some(h => h.c.raw.series[windowId].late)
@@ -804,15 +815,27 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
       }
       return { lo: gLo, hi: gHi, ok: gLo < gHi }
     }
-    // Is a difference between two groups of runs carried by more than one run on each
-    // side? One run that differs can be usage from outside the benchmark during that run.
-    const confirmed = (newer, older, odds) => {
+    const test = (newer, older) => sameRateTest(newer.map(k => k.segments), older.map(k => k.segments), { spread: RUN_SPREAD })
+    const oddsOf = t => (t.bf > 0 ? 1 / t.bf : Infinity)
+    // Do two groups of runs differ, with odds of at least `need` for a change?
+    const differ = (newer, older, need) => {
       const bn = meet(newer)
       const bo = meet(older)
       if (!bn.ok || !bo.ok) return false
-      if (apart(bn, bo)) return newer.filter(k => apart(box(k), bo)).length >= 2 && older.filter(k => apart(box(k), bn)).length >= 2
-      return odds != null && odds >= CHANGE_ODDS.clear && newer.length >= 2 && older.length >= 2
+      if (apart(bn, bo)) return true
+      const t = test(newer, older)
+      return t != null && t.fits && t.bf * need < 1
     }
+    // Is a difference between two groups of runs carried by more than one run on each
+    // side? One run that differs can be usage from outside the benchmark during that run.
+    // So the change must be clear, and with any one run left out, on either side, the
+    // other runs must still show a change.
+    const confirmed = (newer, older) =>
+      newer.length >= 2 &&
+      older.length >= 2 &&
+      differ(newer, older, CHANGE_ODDS.clear) &&
+      newer.every((_, i) => differ(newer.filter((_, j) => j !== i), older, CHANGE_ODDS.possible)) &&
+      older.every((_, i) => differ(newer, older.filter((_, j) => j !== i), CHANGE_ODDS.possible))
     const left = [...same].filter(h => dropped.includes(h.a.run_id)).map(h => ({ h, segments: segmentsOf(h) }))
     const earlier = left.filter(d => !kept.some(k => k.h.a.started_at < d.h.a.started_at && apart(box(k), box(d))))
     const lastBefore = earlier.length ? earlier.map(d => d.h.a.started_at).sort().pop() : null
@@ -847,34 +870,42 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
           group.push(k)
         }
       }
-      change = describe(estimate(kept), estimate(group), tail, kept[kept.length - 1].h.a, null, confirmed(kept, group, null))
+      change = describe(estimate(kept), estimate(group), tail, kept[kept.length - 1].h.a, null, confirmed(kept, group))
       for (const k of tail) if (dropped.includes(k.h.a.run_id)) dropped.splice(dropped.indexOf(k.h.a.run_id), 1)
     }
     if (opts.probeSplits) {
-      // For the series-level test: this cell's evidence for one rate on both sides of each
-      // given time, from its runs that fit and are not odd.
+      // For the series-level test: how well "another rate from this point on" explains
+      // this cell's runs, for each given time, from its runs that fit and are not odd.
       const all = [...kept, ...tail]
-      return opts.probeSplits.map(t => {
+      const at = opts.probeSplits.map(t => {
         const newer = all.filter(k => k.h.a.started_at >= t)
         const older = all.filter(k => k.h.a.started_at < t)
         if (!newer.length || !older.length) return null
         // Runs on one side that fit no common rate: the change was not at this point.
         if (!meet(newer).ok || !meet(older).ok) return { out: true }
-        const bf = sameRateFactor(newer.map(k => k.segments), older.map(k => k.segments), { spread: RUN_SPREAD })
-        return bf == null ? null : { bf, confirmed: confirmed(newer, older, bf > 0 ? 1 / bf : null) }
+        const r = test(newer, older)
+        if (r == null) return null
+        return r.fits ? { logSame: r.logSame, logDiff: r.logDiff, newer, older } : { out: true }
       })
+      let top = null
+      for (const p of at) if (p && !p.out && (!top || p.logDiff >= top.logDiff)) top = p
+      return {
+        at: at.map(p => (p && !p.out ? { logSame: p.logSame, logDiff: p.logDiff } : p)),
+        confirmed: top != null && confirmed(top.newer, top.older),
+      }
     }
     // Did the rate change inside the kept runs? Compare the newest m with the rest. Two
-    // groups of runs can show a change that is too small for any one run to show.
+    // groups of runs can show a change that is too small for any one run to show. Of all
+    // splits, take the one that explains the readings best.
     let best = null
     for (let m = 1; m < kept.length; m++) {
-      const bf = sameRateFactor(kept.slice(0, m).map(k => k.segments), kept.slice(m).map(k => k.segments), { spread: RUN_SPREAD })
-      if (bf != null && (!best || bf < best.bf)) best = { m, bf }
+      const t = test(kept.slice(0, m), kept.slice(m))
+      if (t != null && t.fits && (!best || t.logDiff > best.t.logDiff)) best = { m, t }
     }
-    if (best && best.bf * CHANGE_ODDS.possible < 1) {
+    if (best && best.t.bf * CHANGE_ODDS.possible < 1) {
       // A change inside the kept runs is later than one at their far end, so it is the one
       // reported.
-      change = describe(estimate(kept.slice(0, best.m)), estimate(kept.slice(best.m)), kept.slice(best.m), kept[best.m - 1].h.a, 1 / best.bf, confirmed(kept.slice(0, best.m), kept.slice(best.m), 1 / best.bf))
+      change = describe(estimate(kept.slice(0, best.m)), estimate(kept.slice(best.m)), kept.slice(best.m), kept[best.m - 1].h.a, oddsOf(best.t), confirmed(kept.slice(0, best.m), kept.slice(best.m)))
       kept = kept.slice(0, best.m)
     }
     // No more history than the precision target needs.
@@ -934,11 +965,14 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     rate_changed: change != null && change.clear,
     possible_change: change != null && !change.clear,
     change,
-    // Set when another cell of the series showed a change of rate on this window and the
-    // runs from before it were left out here too.
+    // Set when the cells of the series together placed a change of rate on this window and
+    // the runs from before it were left out here.
     cut_at: cut ? opts.notBefore : null,
+    // Set when the cells of the series together show a clear change and this cell has no
+    // run since it: the figure is from before the change.
     predates_change: null,
-    // Set when another cell of the series shows a change that the series has not confirmed.
+    // Set when the cells of the series together show a possible change and this cell has
+    // no estimate from the runs since it: the figure is from the runs before that point.
     pending_change: null,
     runs_agree: dropped.length === 0 && change == null,
   }
@@ -993,35 +1027,48 @@ export function poolSeries(poolable, plan) {
   // a change of rate on a window, no cell pools runs from before it on that window.
   const cutAt = {}
   const cutOdds = {}
+  const cutClear = {}
   // One cell alone often cannot say when the rate changed, because a run in which it did
-  // little work fits both rates. Together the cells place the change: for each point in
-  // time between two runs, each cell gives its odds for "another rate from here on", and
-  // the odds of the cells multiply.
+  // little work fits both rates. Together the cells place the change. For each point in
+  // time between two runs, each cell says how well "another rate from here on" explains
+  // its runs, and the cells' odds multiply.
   //
-  // What one cell counts for is capped (JOINT_ODDS). While its evidence rests on one run,
-  // the cap is below CHANGE_ODDS.clear: usage from outside during one block of one run
-  // looks like a change in that cell, and it must not move the figures of the other cells.
-  // A cell whose runs on one side of the point fit no common rate rules the point out.
+  // A cell's vote has two parts. The first is its odds for a change at its own best point
+  // over no change at all. That part is capped (JOINT_ODDS). While the cell's evidence
+  // rests on one run on either side, the cap is below CHANGE_ODDS.clear: usage from
+  // outside during one block of one run looks like a change in that cell, and it must not
+  // count as a clear change for the other cells. The second part is uncapped: every other
+  // point loses by as much as it explains the cell's runs worse than the best point does.
+  // So a cell that is certain of a change still says where it was. A cell whose runs on
+  // one side of a point fit no common rate rules that point out.
   const times = [...new Set(poolable.map(a => a.started_at))].sort().slice(1)
   const score = {} // window id -> one { sum, out } per point in time
-  const own = {} // window id -> latest change that a single cell shows, at any strength
+  const lossOf = new Map() // cell -> window id -> per point, how much worse than the cell's best point
+  const floor = -Math.log(JOINT_ODDS.confirmed)
   for (const cell of cells) {
     const holders = poolable.filter(a => a.cells.some(x => sameCell(x, cell)))
     const ids = [...new Set(holders.flatMap(a => Object.keys(a.cells.find(x => sameCell(x, cell)).raw.series)))]
     for (const id of ids) {
-      const p = poolCellWindow(holders, cell, id)
-      if (p && p.change && (!own[id] || p.change.since > own[id])) own[id] = p.change.since
       const probes = poolCellWindow(holders, cell, id, { probeSplits: times })
-      if (!Array.isArray(probes)) continue
+      if (!probes) continue
       const acc = (score[id] ??= times.map(() => ({ sum: 0, out: false })))
-      probes.forEach((r, i) => {
+      let top = -Infinity
+      let logSame = -Infinity
+      for (const r of probes.at) {
+        if (r == null || r.out) continue
+        if (r.logDiff > top) top = r.logDiff
+        logSame = r.logSame
+      }
+      const cap = Math.log(probes.confirmed ? JOINT_ODDS.confirmed : JOINT_ODDS.single)
+      // Odds for a change at the cell's best point: +Infinity where one rate fits nothing.
+      const base = top === -Infinity ? 0 : Math.max(floor, Math.min(cap, top - logSame))
+      probes.at.forEach((r, i) => {
         if (r == null) return
         if (r.out) acc[i].out = true
-        else {
-          const cap = Math.log(r.confirmed ? JOINT_ODDS.confirmed : JOINT_ODDS.single)
-          acc[i].sum += r.bf > 0 ? Math.max(-Math.log(JOINT_ODDS.confirmed), Math.min(-Math.log(r.bf), cap)) : cap
-        }
+        else acc[i].sum += top === -Infinity ? floor : Math.max(floor, base - (top - r.logDiff))
       })
+      if (!lossOf.has(cell)) lossOf.set(cell, {})
+      lossOf.get(cell)[id] = probes.at.map(r => (r == null ? 0 : r.out ? Infinity : top - r.logDiff))
     }
   }
   for (const [id, acc] of Object.entries(score)) {
@@ -1032,9 +1079,11 @@ export function poolSeries(poolable, plan) {
     let best = 0
     for (let i = 1; i < acc.length; i++) if (better(acc[i], acc[best])) best = i
     const top = acc[best]
-    if (top.out || !(top.sum >= Math.log(CHANGE_ODDS.clear) * (1 - 1e-12))) continue
+    const reaches = odds => top.sum >= Math.log(odds) * (1 - 1e-12)
+    if (top.out || !reaches(CHANGE_ODDS.possible)) continue
     cutAt[id] = times[best]
     cutOdds[id] = Math.exp(top.sum)
+    cutClear[id] = reaches(CHANGE_ODDS.clear)
   }
   const out = []
   for (const cell of cells) {
@@ -1049,24 +1098,39 @@ export function poolSeries(poolable, plan) {
     const windows = {}
     for (const id of ids) {
       let p = poolCellWindow(sameAxis, cell, id)
-      // The change the cells placed together applies unless this cell's own is later.
-      if (p && cutAt[id] && (!p.change || p.change.since <= cutAt[id])) {
-        // (A weaker sign of a change in this cell, earlier than the clear one, is dropped
-        // with the runs it was about.)
-        const after = poolCellWindow(sameAxis, cell, id, { notBefore: cutAt[id], cutOdds: cutOdds[id] })
-        // A cell with no run since the change keeps its old figure, marked as such.
-        if (after) p = after
-        else p.predates_change = cutAt[id]
+      // The change the cells placed together applies to this cell. The exception is a
+      // change of its own that is later and that explains its runs clearly better than
+      // the common point does: then the cell's rate changed again, or alone. (A sign of
+      // a change in this cell alone, earlier than the common one, is dropped with the
+      // runs it was about.)
+      const at = cutAt[id]
+      const loss = at ? (lossOf.get(cell)?.[id]?.[times.indexOf(at)] ?? 0) : 0
+      const ownLater = p && p.change && at && p.change.since > at && loss >= Math.log(CHANGE_ODDS.possible)
+      if (p && at && !ownLater) {
+        const after = poolCellWindow(sameAxis, cell, id, { notBefore: at, cutOdds: cutOdds[id], cutClear: cutClear[id] })
+        if (cutClear[id]) {
+          // A clear change: only the runs since it count. A cell with no run since it
+          // keeps its old figure, marked as such.
+          if (after) p = after
+          else p.predates_change = at
+        } else if (after && after.status === 'estimate' && after.rel_half_width <= SINCE_CHANGE_WIDTH) {
+          // A possible change, and the runs since it give a figure: that figure holds
+          // whether the change is real or not.
+          p = after
+        } else {
+          // A possible change, and no figure from the runs since it. The figure from the
+          // runs before that point is shown and marked. Runs from both sides are never
+          // pooled together. With only a bound from before, the bound from the runs
+          // since is shown: a bound from before a change may no longer hold.
+          const before = poolCellWindow(sameAxis, cell, id, { before: at })
+          if (before && before.status === 'estimate') {
+            p = before
+            p.pending_change = at
+          } else if (after) p = after
+          else p.pending_change = at
+        }
       }
       if (!p) continue
-      // A change that one cell shows and the series has not confirmed. A cell with an
-      // estimate keeps its figure and is marked. A cell with only a bound drops the runs
-      // from before that point, because a bound from before a change may no longer hold.
-      const pending = own[id] && (!p.change || p.change.since < own[id]) && (!p.cut_at || p.cut_at < own[id]) ? own[id] : null
-      if (pending && p.status !== 'estimate') {
-        const after = poolCellWindow(sameAxis, cell, id, { notBefore: pending, cutClear: false })
-        if (after) p = after
-      } else if (pending) p.pending_change = pending
       const meta = [...sameAxis].reverse().map(a => a.windows[id]).find(Boolean)
       windows[id] = hide({ kind: meta.kind, scope: meta.scope, unit: meta.unit, ...p, latest: lastCell.windows[id] ?? null, value: valueOf(p, size, meta, plan) }, 'q', p.q)
     }
@@ -1174,7 +1238,8 @@ function taskSetPoints(est, row, tasks) {
 export function summarize(results, pricing, plans, opts = {}) {
   const poolSize = opts.poolSize ?? 8
   const planById = new Map(plans.plans.map(p => [p.id, p]))
-  const analyses = results.map(r => analyzeResult(r, pricing)).sort((a, b) => (a.started_at < b.started_at ? -1 : 1))
+  // Two runs with one start time are ordered by run id, so the summary never depends on file order.
+  const analyses = results.map(r => analyzeResult(r, pricing)).sort((a, b) => (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0))
 
   const seriesMap = new Map()
   for (const a of analyses) {

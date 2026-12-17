@@ -269,7 +269,7 @@ export async function runAccount(account, deps) {
     const hs = (deps.history ?? [])
       .map(r => analyzeResult(r, pricing))
       .filter(a => usable(a) && a.account.plan === account.plan)
-      .sort((a, b) => (a.started_at < b.started_at ? -1 : 1))
+      .sort((a, b) => (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0))
       .slice(-8)
     if (hs.length) past = poolSeries(hs, null)
   } catch {

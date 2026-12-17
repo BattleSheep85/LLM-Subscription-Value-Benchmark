@@ -15,7 +15,7 @@ test('the simulation script runs a short campaign and prints one row per model',
   const rows = lines.slice(3).map(l => l.trim().split(/\s+/))
   assert.deepEqual(rows.map(r => r[0]).sort(), ['sim-large', 'sim-small'])
   for (const r of rows) {
-    assert.equal(r.length, 9)
+    assert.equal(r.length, 11)
     assert.ok(Number(r[1]) > 0, 'the true figure is printed')
   }
 })
@@ -26,6 +26,23 @@ test('the simulation script gives the same output for the same seed', async () =
   const b = await run(process.execPath, args, { timeout: 120_000 })
   assert.equal(a.stdout, b.stdout)
   assert.match(a.stdout, /rates times 2 from run 1 on/)
+})
+
+test('the simulation script analyses saved campaigns again with --from', async () => {
+  const os = await import('node:os')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sim-dump-'))
+  try {
+    const args = ['--reps', '1', '--weeks', '2', '--seed', '3']
+    const a = await run(process.execPath, [script, ...args, '--dump', dir], { timeout: 120_000 })
+    assert.ok(fs.existsSync(path.join(dir, 'campaign-0.json')))
+    const b = await run(process.execPath, [script, ...args, '--from', dir], { timeout: 120_000 })
+    // The same runs give the same figures. Only the run statuses line can differ in order.
+    assert.deepEqual(a.stdout.split('\n').slice(2), b.stdout.split('\n').slice(2))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('the simulation script refuses a bad option', async () => {

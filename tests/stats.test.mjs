@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { slopeBounds, offsetLength, slopePosterior, poolPosterior, sameRateFactor, ratioQuantiles, segmentByWindow, sameReset, isRollingReset } from '../shared/stats.mjs'
+import { slopeBounds, offsetLength, slopePosterior, poolPosterior, sameRateFactor, sameRateTest, ratioQuantiles, segmentByWindow, sameReset, isRollingReset } from '../shared/stats.mjs'
 
 const near = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps
 
@@ -269,6 +269,41 @@ test('sameRateFactor: one rate, a change, and ranges that do not meet', () => {
   const f = sameRateFactor(group(5, 3), quiet, { spread: 0.1 })
   assert.ok(f > 0.5 && f < 2, `a group with no information leaves the factor near 1: ${f}`)
   assert.equal(sameRateFactor([], group(5, 1)), null)
+})
+
+test('sameRateTest: runs that give only an upper bound fit one rate', () => {
+  // The display never moved in any of these runs. Before a fix, the grid started at the
+  // lowest lower bound of a run that moved, and with no such run it had no room below the
+  // upper bounds: every split then looked like a change.
+  const quiet = w => [{ q: 1, points: [{ x: 0, d: 3 }, { x: w, d: 3 }] }]
+  const runs = [0.27, 0.3, 0.25, 0.31, 0.28, 0.26, 0.29].map(quiet)
+  for (let m = 1; m < runs.length; m++) {
+    const t = sameRateTest(runs.slice(0, m), runs.slice(m), { spread: 0.1 })
+    assert.ok(t.fits)
+    assert.ok(t.bf > 0.5 && t.bf < 3, `split ${m}: ${t.bf}`)
+  }
+})
+
+test('sameRateTest: the split that explains the readings best is the true change point', () => {
+  const rnd = rng(21)
+  let hits = 0
+  let compared = 0
+  for (let trial = 0; trial < 20; trial++) {
+    // Newest first, as poolCellWindow orders them: three runs at 6.5, then four at 5.
+    const runs = [6.5, 6.5, 6.5, 5, 5, 5, 5].map(s => runOf(s, 1, 8, rnd))
+    const tests = []
+    for (let m = 1; m < runs.length; m++) tests.push({ m, t: sameRateTest(runs.slice(0, m), runs.slice(m), { spread: 0.1 }) })
+    // One rate for all runs is the same hypothesis for every split. (It has no support
+    // at all when two runs exclude each other.)
+    if (tests.every(x => Number.isFinite(x.t.logSame))) {
+      compared++
+      for (const { t } of tests) assert.ok(Math.abs(t.logSame - tests[0].t.logSame) < 1e-6)
+    }
+    const best = tests.reduce((a, b) => (b.t.logDiff > a.t.logDiff ? b : a))
+    if (best.m === 3) hits++
+  }
+  assert.ok(compared >= 10, `one rate had support in ${compared} of 20`)
+  assert.ok(hits >= 18, `true split found in ${hits} of 20`)
 })
 
 test('ratioQuantiles: the ratio of two estimates', () => {

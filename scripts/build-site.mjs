@@ -29,7 +29,7 @@ import path from 'node:path'
 import { readFile, writeFile, mkdir, readdir, rm, copyFile, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { validateResult, validatePricing, validatePlans } from '../shared/schema.mjs'
-import { summarize, usable, sameCell, POOL_TARGET, CHANGE_ODDS, PERIODS_PER_MONTH } from '../shared/analyze.mjs'
+import { summarize, usable, sameCell, POOL_TARGET, CHANGE_ODDS, JOINT_ODDS, PERIODS_PER_MONTH } from '../shared/analyze.mjs'
 import { findPrice } from '../shared/cost.mjs'
 import { scrub } from '../shared/privacy.mjs'
 import { FLAGS, flagInfo, flagPrefix } from '../shared/flags.mjs'
@@ -888,12 +888,12 @@ function windowMarks(x, c, w, { main = false, runAt = {} } = {}) {
     const label = w.rate_changed ? `Rate changed since ${fmt.date(ch.since)}` : `Possible change since ${fmt.date(ch.since)}`
     out.push(mark('caution', label, `${size}${earlier}${odds} Runs from before are left out.${note}`))
   }
-  if (w.cut_at && !(ch && ch.since >= w.cut_at)) out.push(mark('caution', `Runs before ${fmt.date(w.cut_at)} left out`, 'Another model of this plan shows a change of rate on this window from that time.'))
-  if (w.predates_change) out.push(mark('caution', `Figure predates a rate change of ${fmt.date(w.predates_change)}`, 'Another model of this plan showed the change, and this model has no run since.'))
-  // A change that one model shows and the series has not confirmed. This figure keeps its
-  // runs. Where the series has confirmed the change, the note above says so.
+  if (w.cut_at && !(ch && ch.since >= w.cut_at)) out.push(mark('caution', `Runs before ${fmt.date(w.cut_at)} left out`, 'The models of this plan together show a change of rate on this window from that time.'))
+  if (w.predates_change) out.push(mark('caution', `Figure predates a rate change of ${fmt.date(w.predates_change)}`, 'The models of this plan together show the change, and this model has no run since.'))
+  // A possible change that the models of the series show together, where the runs since
+  // it give this model no useful range. The figure is from the runs before that date.
   if (w.pending_change && w.pending_change !== w.predates_change) {
-    out.push(mark('caution', `Possible change since ${fmt.date(w.pending_change)} in another model`, `Another model of this plan shows a change of rate on this window, and the runs of the series together do not confirm it. This figure still uses runs from before that date. ${POSSIBLE_CHANGE_NOTE}`))
+    out.push(mark('caution', `Figure from before a possible change of ${fmt.date(w.pending_change)}`, `The models of this plan together show a possible change of rate on this window from that date. The runs since then give this model no useful range, so this figure is from the runs before it. ${POSSIBLE_CHANGE_NOTE}`))
   }
   // A run that was left out and is older than the change belongs to the earlier rate. It
   // is not an odd run.
@@ -1460,7 +1460,7 @@ function sectionGuide() {
     ['A pooled figure', `A pooled figure rests on several runs of one series on the same plan, with the same protocol and the same suite. It takes runs from the newest back until the range is within ${target} of the median. A run that does not fit the others is left out and counted in the notes.`],
     ['"At most" and "at least"', 'Until the display has moved twice during a block of work, the readings give only an upper bound for the share that one suite uses. The page then says "at most". The number of suites that fit in a window then has only a lower bound, and the page says "at least".'],
     ['A wide range', `When half the width of a range is above ${wide} of its median, the page shows the range with no point value. The median of such a range sits low.`],
-    ['A rate change', `When the runs before some point and the runs after it fit two different rates, the pooled figure uses only the runs after it. The page reports a rate change when two runs or more on each side carry the difference, or when the models of the series together give odds of ${fmt.int(CHANGE_ODDS.clear)} to 1 or more for it. A weaker sign is a possible change. When the newest run alone differs from the runs before it, the data cannot tell a change of allowance from usage outside the benchmark during that run. The next run with a narrow range for that model settles it.`],
+    ['A rate change', `When the runs before some point and the runs after it fit two different rates, the pooled figure uses only the runs after it. The page reports a rate change only when the difference is clear: odds of ${fmt.int(CHANGE_ODDS.clear)} to 1 or more, two runs or more on each side, and a difference that stays when any one run is left out. The models of a plan place a change together and their odds multiply, but the evidence of one model that rests on one run counts for at most ${fmt.int(JOINT_ODDS.single)} to 1. A weaker sign is a possible change. When the newest run alone differs from the runs before it, the data cannot tell a change of allowance from usage outside the benchmark during that run. The next run with a narrow range for that model settles it.`],
     ['A month', `A weekly window counts ${fmt.num(PERIODS_PER_MONTH.weekly)} times in a month, and a daily window ${fmt.num(PERIODS_PER_MONTH.daily)} times. A session window has no fixed number in a month, so the page converts no session figure to a month.`],
     ['The multiple at API list prices', 'This figure divides the API list price of one month of plan usage by the plan price. Both prices are of the same vendor. It says how the plan compares with that vendor\'s own API. It does not compare two vendors, because a vendor with high API prices gets a high multiple for the same work.'],
     ['Effort settings', 'The name of an effort setting belongs to one harness. The same name at two vendors does not mean the same thing, so the page puts no two vendors on one effort scale.'],

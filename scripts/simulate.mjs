@@ -24,14 +24,22 @@
 //     --seed N          seed of the random numbers (default 7)
 //     --detail          print one line per campaign and model
 //     --dump DIR        write the result files of every campaign to DIR/campaign-N.json
+//     --from DIR        run no campaign. Read the campaigns that --dump wrote to DIR and
+//                       analyse the first --weeks runs of each. Give the other options as
+//                       they were for --dump: the truth is worked out from them.
 //
 // The analysis runs after every task, so a campaign takes a few seconds to a minute.
-// Columns of the output, per model:
-//   estimate      share of campaigns in which the last pooled figure is an estimate
-//   median/truth  mean of the pooled median over the true points per suite
-//   in range      share of those estimates whose 95 percent range holds the truth
+// Columns of the output, per model, from the pooled figure after the last run:
+//   estimate      share of campaigns in which the figure is an estimate
+//   median/truth  mean of the median over the true points per suite at the end
+//   in range      share of those estimates whose 95 percent range holds that truth
 //   half width    mean relative half width of the range
-//   change found  share of campaigns in which the pool was cut at a change of rate
+//   marked old    share of campaigns in which the figure is marked as one from before a
+//                 change or a possible change. These figures are not in the three
+//                 columns before this one.
+//   old in range  share of the marked figures whose range holds the truth from before
+//                 the change
+//   clear change  share of campaigns in which the figure reports a clear change of rate
 //   possible      share in which it reports a possible change
 //   runs pooled   mean number of runs behind the figure
 
@@ -58,6 +66,7 @@ const { values } = parseArgs({
     seed: { type: 'string', default: '7' },
     detail: { type: 'boolean', default: false },
     dump: { type: 'string' },
+    from: { type: 'string' },
   },
 })
 const num = (name, min) => {
@@ -129,7 +138,12 @@ async function campaign() {
 const acc = {}
 const statuses = {}
 for (let i = 0; i < reps; i++) {
-  const results = await campaign()
+  let results
+  if (values.from) {
+    const file = path.join(values.from, `campaign-${i}.json`)
+    if (!fs.existsSync(file)) break
+    results = JSON.parse(fs.readFileSync(file, 'utf8')).slice(0, weeks)
+  } else results = await campaign()
   for (const r of results) statuses[r.status] = (statuses[r.status] ?? 0) + 1
   if (values.dump) {
     fs.mkdirSync(values.dump, { recursive: true })
@@ -138,15 +152,20 @@ for (let i = 0; i < reps; i++) {
   const s = summarize(results, SIM_PRICING, PLANS)
   for (const c of s.series[0]?.cells ?? []) {
     const e = c.windows.weekly
-    const a = (acc[c.model] ??= { n: 0, est: 0, ratio: 0, cover: 0, rel: 0, changed: 0, possible: 0, runs: 0 })
-    const truth = base[c.model] * (changeAt != null && changeAt < weeks ? factor : 1) * suiteWork
+    const a = (acc[c.model] ??= { n: 0, est: 0, ratio: 0, cover: 0, rel: 0, old: 0, oldCover: 0, changed: 0, possible: 0, runs: 0 })
+    const changed = changeAt != null && changeAt < weeks
+    const truth = base[c.model] * (changed ? factor : 1) * suiteWork
+    const before = base[c.model] * suiteWork
     a.n++
     if (!e) continue
-    // A change found in one model cuts the pool of every model of the plan.
-    if (e.rate_changed || e.cut_at != null) a.changed++
+    if (e.rate_changed) a.changed++
     else if (e.possible_change) a.possible++
     a.runs += e.n_runs
-    if (e.status === 'estimate' && e.pp_per_suite) {
+    const marked = e.pending_change != null || e.predates_change != null
+    if (marked) {
+      a.old++
+      if (e.pp_per_suite && e.pp_per_suite.lo <= before && before <= e.pp_per_suite.hi) a.oldCover++
+    } else if (e.status === 'estimate' && e.pp_per_suite) {
       a.est++
       a.ratio += e.pp_per_suite.median / truth
       a.rel += (e.pp_per_suite.hi - e.pp_per_suite.lo) / 2 / e.pp_per_suite.median
@@ -165,10 +184,22 @@ for (let i = 0; i < reps; i++) {
 const what = changeAt == null ? 'no change of allowance' : `rates times ${factor} from run ${changeAt} on`
 console.log(`${reps} campaigns of ${weeks} weekly runs, display step ${step}, ${what}`)
 console.log(`run statuses: ${Object.entries(statuses).map(([k, v]) => `${k} ${v}`).join(', ')}`)
-console.log('model       true pp/suite  estimate  median/truth  in range  half width  change found  possible  runs pooled')
+console.log('model       true pp/suite  estimate  median/truth  in range  half width  marked old  old in range  clear change  possible  runs pooled')
 for (const [model, a] of Object.entries(acc)) {
   const truth = base[model] * (changeAt != null && changeAt < weeks ? factor : 1) * suiteWork
   const share = (x, n) => (n ? (x / n).toFixed(2) : 'n/a')
-  const cols = [model.padEnd(11), truth.toFixed(3).padStart(13), share(a.est, a.n).padStart(9), (a.est ? (a.ratio / a.est).toFixed(3) : 'n/a').padStart(13), share(a.cover, a.est).padStart(9), (a.est ? (a.rel / a.est).toFixed(3) : 'n/a').padStart(11), share(a.changed, a.n).padStart(13), share(a.possible, a.n).padStart(9), (a.n ? (a.runs / a.n).toFixed(1) : 'n/a').padStart(12)]
+  const cols = [
+    model.padEnd(11),
+    truth.toFixed(3).padStart(13),
+    share(a.est, a.n).padStart(9),
+    (a.est ? (a.ratio / a.est).toFixed(3) : 'n/a').padStart(13),
+    share(a.cover, a.est).padStart(9),
+    (a.est ? (a.rel / a.est).toFixed(3) : 'n/a').padStart(11),
+    share(a.old, a.n).padStart(11),
+    share(a.oldCover, a.old).padStart(13),
+    share(a.changed, a.n).padStart(13),
+    share(a.possible, a.n).padStart(9),
+    (a.n ? (a.runs / a.n).toFixed(1) : 'n/a').padStart(12),
+  ]
   console.log(cols.join(' '))
 }

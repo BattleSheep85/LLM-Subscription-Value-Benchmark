@@ -405,13 +405,18 @@ export function poolPosterior(runs, opts = {}) {
 }
 
 /**
- * Do two groups of runs share one rate? Returns the Bayes factor of "one common rate for
- * both groups" over "the second group has another common rate, anywhere within a factor
- * `factor` of the first". Both hypotheses use a prior that is flat in log s for the rate
- * they have in common, so the width of that prior cancels.
+ * Do two groups of runs share one rate? Compares "one common rate for both groups" with
+ * "the second group has another common rate, anywhere within a factor `factor` of the
+ * first". Both hypotheses use a prior that is flat in log s for the rate they have in
+ * common, so the width of that prior cancels.
  *
- * Above 1 the readings favour one rate, below 1 a change. Two groups whose ranges do not
- * overlap at all give 0. Null when a group has no usable readings.
+ * `bf` is the Bayes factor of one rate over two. Above 1 the readings favour one rate,
+ * below 1 a change. Two groups whose ranges do not overlap at all give 0.
+ *
+ * `logSame` and `logDiff` are the logs of the two marginal likelihoods, on one scale for
+ * every way of splitting the same runs into two groups. So `logDiff` of two splits can be
+ * compared: the split with the larger value explains the readings better. `logDiff` is
+ * -Infinity where the runs of one group fit no common rate, and then `fits` is false.
  *
  * The full shape of each likelihood enters, so this notices a change that the ranges of
  * the two groups, compared as intervals, would still let pass.
@@ -419,8 +424,10 @@ export function poolPosterior(runs, opts = {}) {
  * @param {{q:number, points:object[]}[][]} a   runs of the first group
  * @param {{q:number, points:object[]}[][]} b   runs of the second group
  * @param {{factor?: number, spread?: number, grid?: number}} [opts]
+ * @returns {{bf:number, logSame:number, logDiff:number, fits:boolean}|null} null when a
+ *   group has no usable readings
  */
-export function sameRateFactor(a, b, opts = {}) {
+export function sameRateTest(a, b, opts = {}) {
   const F = opts.factor ?? 3
   const G = opts.grid ?? 1024
   const spread = opts.spread ?? 0
@@ -433,27 +440,32 @@ export function sameRateFactor(a, b, opts = {}) {
     const r = hardRange(segs)
     if (!r.ok || !Number.isFinite(r.hi)) return null
     top = Math.max(top, r.hi)
-    if (r.lo > 0) low = Math.min(low, r.lo)
+    // The grid must reach below the lowest upper bound, or a run that only gives an
+    // upper bound has no support on it and would count as a run that fits nothing.
+    low = Math.min(low, r.lo > 0 ? r.lo : r.hi)
   }
+  // The grid depends on all runs together, never on the split.
   const bottom = Math.max(top / 1e4, Math.min(low, top))
   const from = Math.log(bottom / F) - spread
   const h = (Math.log(top * F) + spread - from) / G
   const group = sets => {
-    const logw = new Float64Array(G)
+    const w = new Float64Array(G)
     for (const segs of sets) {
       const like = runLikelihood(segs, from, h, G, spread)
       if (!like) return null
-      for (let g = 0; g < G; g++) logw[g] += like[g] > 0 ? Math.log(like[g]) : -Infinity
+      for (let g = 0; g < G; g++) w[g] += like[g] > 0 ? Math.log(like[g]) : -Infinity
     }
-    let best = -Infinity
-    for (let g = 0; g < G; g++) if (logw[g] > best) best = logw[g]
-    if (best === -Infinity) return null
-    for (let g = 0; g < G; g++) logw[g] = Math.exp(logw[g] - best)
-    return logw
+    let scale = -Infinity
+    for (let g = 0; g < G; g++) if (w[g] > scale) scale = w[g]
+    if (scale === -Infinity) return null
+    for (let g = 0; g < G; g++) w[g] = Math.exp(w[g] - scale)
+    return { w, scale }
   }
-  const la = group(A)
-  const lb = group(B)
-  if (!la || !lb) return 0
+  const ga = group(A)
+  const gb = group(B)
+  if (!ga || !gb) return { bf: 0, logSame: -Infinity, logDiff: -Infinity, fits: false }
+  const la = ga.w
+  const lb = gb.w
   const prefix = new Float64Array(G + 1)
   for (let g = 0; g < G; g++) prefix[g + 1] = prefix[g] + lb[g]
   const W = Math.max(1, Math.round(Math.log(F) / h))
@@ -466,8 +478,23 @@ export function sameRateFactor(a, b, opts = {}) {
     const j = Math.min(G - 1, g + W)
     diff += (la[g] * (prefix[j + 1] - prefix[i])) / (j - i + 1)
   }
-  if (!(same > 0) || !(diff > 0)) return 0
-  return same / diff
+  const scale = ga.scale + gb.scale
+  return {
+    bf: same > 0 && diff > 0 ? same / diff : 0,
+    logSame: same > 0 ? Math.log(same) + scale : -Infinity,
+    logDiff: diff > 0 ? Math.log(diff) + scale : -Infinity,
+    fits: true,
+  }
+}
+
+/**
+ * The Bayes factor of `sameRateTest` alone: one common rate over two. 0 where the two
+ * groups do not overlap at all, and also where the runs of one group fit no common rate.
+ * Null when a group has no usable readings.
+ */
+export function sameRateFactor(a, b, opts = {}) {
+  const t = sameRateTest(a, b, opts)
+  return t == null ? null : t.bf
 }
 
 export function ratioQuantiles(qa, qb) {
