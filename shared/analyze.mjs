@@ -2,9 +2,14 @@
 //
 // Nothing in this file branches on a vendor name. Vendor-specific facts enter only through
 // data/pricing.json and data/plans.json, and each of those rows carries its source.
+//
+// The headline is price-free: the share of a plan window that one standard suite uses, for
+// one model at one effort. It is computed the same way for every vendor, from the meter
+// readings around that model's own block of work. Dollar figures are a second layer on top
+// and exist only where the pricing table has a row for the model.
 
-import { costOfUsage, addUsageByModel, totalTokens } from './cost.mjs'
-import { slopeInterval, intersectIntervals, costPerPoint, segmentByWindow, ratioInterval, edgeSpan } from './stats.mjs'
+import { costOfUsage, addUsageByModel, totalTokens, USAGE_KEYS } from './cost.mjs'
+import { slopeBounds, slopePosterior, poolPosterior, ratioQuantiles, sameRateFactor, segmentByWindow, isRollingReset, sameReset } from './stats.mjs'
 
 // How many windows of each kind fit in an average month. A short "session" window is not
 // converted: where a plan also has a longer window, the longer one caps what can be used.
@@ -12,59 +17,324 @@ export const PERIODS_PER_MONTH = { weekly: 365.25 / 7 / 12, daily: 365.25 / 12, 
 
 const KIND_RANK = { monthly: 4, weekly: 3, daily: 2, session: 1, other: 0 }
 
+// Work units: the horizontal axis of every rate estimate. One work unit is one million
+// weighted tokens. The weights are a fixed convention, the same for every vendor, and no
+// price table is read. They matter only between two readings inside a suite: over a whole
+// number of suites they cancel, because the figure reported is (points per work unit) times
+// (work units per suite). `weight_sensitivity` on each pooled figure shows how far it moves
+// under the two other weightings below.
+export const WORK_WEIGHTS = { input: 1, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 5 }
+export const ALT_WEIGHTS = {
+  flat: { input: 1, cache_read: 1, cache_write_5m: 1, cache_write_1h: 1, output: 1 },
+  output_heavy: { input: 1, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 10 },
+}
+
+// How far the counted work of one unit may be off from what the meter counts, as a share
+// of the unit (one standard deviation). The error adds up over units like a random walk,
+// and a reading gets twice the standard deviation as its tolerance. On the suite axis the
+// size of a suite is not measured at all, so the allowance is the spread of the work
+// itself between two runs of the same suite.
+export const WORK_TOLERANCE = 0.05
+export const SUITE_TOLERANCE = 0.25
+
+// How far the rate of one run may differ from the rate that pooled runs have in common: a
+// factor of up to exp(RUN_SPREAD) either way, about 10 percent. A meter does not have to
+// weigh every week's work exactly alike (the share of cached input differs from run to
+// run, and the weights above are a convention). Without this allowance, runs that disagree
+// a little pool into a range that is narrow and wrong.
+export const RUN_SPREAD = 0.1
+
 const fin = x => (typeof x === 'number' && Number.isFinite(x) ? x : null)
 const cellKey = c => `${c.model}|${c.effort ?? ''}`
+export const sameCell = (a, b) => a.model === b.model && (a.effort ?? null) === (b.effort ?? null)
+const zeros = () => USAGE_KEYS.map(() => 0)
+const work = (c, weights = WORK_WEIGHTS) => USAGE_KEYS.reduce((s, k, i) => s + c[i] * weights[k], 0) / 1e6
+const mean = xs => (xs.length ? xs.reduce((s, v) => s + v, 0) / xs.length : null)
+const TOL = 1e-9
+// The equally likely points of a posterior travel with an estimate without being printed.
+const hide = (obj, key, value) => Object.defineProperty(obj, key, { value, enumerable: false, writable: true })
+
+/** Work units of one usage report (a map of model to normalized usage). */
+export function workUnitsOf(usageByModel, weights = WORK_WEIGHTS) {
+  return work(classes(usageByModel), weights)
+}
+
+function classes(usageByModel) {
+  const c = zeros()
+  for (const u of Object.values(usageByModel || {})) USAGE_KEYS.forEach((k, i) => (c[i] += u[k] || 0))
+  return c
+}
 
 function unitCosts(unit, pricing, vendor, date) {
-  // An empty report is not a report of zero tokens. Pricing it at $0 would make meter
-  // movement look free, so it counts as unknown.
-  if (!unit.usage_by_model || Object.keys(unit.usage_by_model).length === 0) return { usd: null, usdAsReported: null, tokens: null, complete: false, flags: ['no_token_report'] }
+  // An empty report is not a report of zero tokens. Counting it as zero work would make
+  // meter movement look free, so it counts as unknown.
+  if (!unit.usage_by_model || Object.keys(unit.usage_by_model).length === 0) return { usd: null, usdAsReported: null, tokens: null, c: null, priced: false, flags: ['no_token_report'] }
   const a = costOfUsage(unit.usage_by_model, pricing, vendor, date, { cacheWrites: 'api_default' })
   const b = costOfUsage(unit.usage_by_model, pricing, vendor, date, { cacheWrites: 'as_reported' })
   let tokens = 0
   for (const u of Object.values(unit.usage_by_model)) tokens += totalTokens(u)
   const flags = [...a.flags]
   if (a.unpriced.length) flags.push('unpriced_model')
-  return { usd: a.usd, usdAsReported: b.usd, tokens, complete: a.complete, flags, unpriced: a.unpriced }
+  return { usd: a.usd, usdAsReported: b.usd, tokens, c: classes(unit.usage_by_model), priced: a.complete, flags }
 }
 
-function intervalToJson(it) {
-  const c = costPerPoint(it)
-  return {
-    consistent: it.consistent,
-    bounded: c.bounded,
-    moved_without_cost: it.movedWithoutCost,
-    n_readings: it.nPoints,
-    pp_per_usd: { lo: fin(it.sLo), hi: fin(it.sHi) },
-    usd_per_pp: { lo: fin(c.cLo), mid: fin(c.cMid), hi: fin(c.cHi) },
-    rel_half_width: fin(c.relHalfWidth),
+/** The task list of one suite, as the run recorded it. Older files do not carry it. */
+export function suiteOf(result) {
+  const s = result.workload?.suite
+  if (Array.isArray(s) && s.length) return [...s]
+  // Fallback: the distinct tasks of the suite units, in the order they first ran.
+  const seen = []
+  for (const e of result.events || []) if (e.type === 'unit' && e.role === 'suite' && !seen.includes(e.task)) seen.push(e.task)
+  if (seen.length) return seen
+  for (const e of result.events || []) if (e.type === 'unit' && e.role !== 'meter_probe' && !seen.includes(e.task)) seen.push(e.task)
+  return seen
+}
+
+const gcd = (a, b) => {
+  while (b) [a, b] = [b, a % b]
+  return a
+}
+
+// Largest step S, not below `floor`, such that every rise is within `tol` of a whole
+// number of steps. Null when there is none.
+function commonStep(rises, tol, floor) {
+  const least = Math.min(...rises)
+  const total = rises.reduce((t, r) => t + r, 0)
+  for (let m = 1; least / m >= floor * (1 - 1e-9); m++) {
+    const ns = rises.map(r => Math.max(1, Math.round((r * m) / least)))
+    const S = total / ns.reduce((t, n) => t + n, 0)
+    if (S >= floor * (1 - 1e-9) && rises.every((r, i) => Math.abs(r - ns[i] * S) <= tol)) return S
   }
+  return null
 }
 
-function estimate(points, step) {
-  const segments = segmentByWindow(points)
-  const intervals = segments.map(seg => slopeInterval(seg, step))
-  const combined = intersectIntervals(intervals)
-  let deltaPp = 0
-  let costSpanned = 0
-  let edge = null
-  for (const seg of segments) {
-    if (seg.length < 2) continue
-    deltaPp += seg[seg.length - 1].d - seg[0].d
-    costSpanned += seg[seg.length - 1].x - seg[0].x
-    const e = edgeSpan(seg)
-    if (e) {
-      if (!edge) edge = { steps_pp: 0, cost_usd: 0, cost_lo_usd: 0, cost_hi_usd: 0, variance_usd2: 0, segments: 0 }
-      edge.steps_pp += e.steps
-      edge.cost_usd += e.cost
-      edge.cost_lo_usd += e.costLo
-      edge.cost_hi_usd += e.costHi
-      edge.variance_usd2 += e.variance
-      edge.segments += 1
+// Meter values are kept to four decimals.
+const VALUE_UNIT = 1e-4
+
+/**
+ * The step a display really moves in can be coarser than its decimals suggest: a bar that
+ * moves in fifths, whole points shown as 12.3 and 13.3, or a count of thirty requests shown
+ * as 3.33, 6.67, 10. Where every rise seen is a whole number of some coarser step, that
+ * step is used. A step that is too coarse can only widen a range. A step that is too fine
+ * makes a range too narrow, and nothing else in the analysis would notice.
+ *
+ * With no rise there is nothing to go by, and the declared step stands.
+ */
+export function displayStep(rises, declared) {
+  const up = rises.filter(r => r > 2 * VALUE_UNIT)
+  if (!up.length) return declared
+  // Exact test: the greatest common divisor of the rises, in units of the kept precision.
+  const exact = up.map(r => Math.round(r / VALUE_UNIT)).reduce(gcd, 0) * VALUE_UNIT
+  if (exact >= 2 * declared * (1 - 1e-9)) return Number(exact.toPrecision(6))
+  // Values that the harness rounded (3.33 for 3.333...) are off by up to half the declared
+  // step each, so their rises share no exact divisor. Under a looser test a coarser step
+  // is taken only where it is far above the declared one and three rises agree on it.
+  if (up.length >= 3) {
+    const loose = commonStep(up, declared, 20 * declared)
+    if (loose != null) return Number(loose.toPrecision(6))
+  }
+  return declared
+}
+
+const risesOf = readings => {
+  const out = []
+  for (let i = 1; i < readings.length; i++) if (readings[i].d > readings[i - 1].d) out.push(readings[i].d - readings[i - 1].d)
+  return out
+}
+
+const sameInstance = (a, b, q, rolling) => !(b.d < a.d - TOL * q) && (rolling || a.resetsAt == null || b.resetsAt == null || sameReset(a.resetsAt, b.resetsAt))
+
+// Readings of one window from one source around one block of work, as raw points.
+// Two readings with no task between them are one reading: the later one, which had more
+// time to catch up. A display that rose between the two shows a meter that trails the work.
+function collapse(block, windowId, source, q, rolling) {
+  const out = []
+  let late = false
+  for (const r of block.readings) {
+    if (r.m.source !== source) continue
+    const w = r.m.windows.find(x => x.id === windowId)
+    if (!w) continue
+    const p = { c: r.c, k: r.k, v: r.v, d: w.used_pp, resetsAt: w.resets_at ?? null, baseline: r.baseline, settled: false, spread: w.spread_pp ?? 0 }
+    const prev = out[out.length - 1]
+    if (prev && prev.k === p.k && sameInstance(prev, p, q, rolling)) {
+      if (p.d - prev.d >= q * (1 - TOL)) late = true
+      out[out.length - 1] = { ...p, baseline: prev.baseline, settled: true }
+    } else out.push(p)
+  }
+  return { points: out, late }
+}
+
+/**
+ * Likelihood segments for one cell and one window of one run.
+ * @param {object} series  raw series from analyzeResult (cell.raw.series[windowId])
+ * @param {{weights?: object, lag?: boolean, q?: number}} [opts]
+ *   q: a display step to use in place of the one this run showed (from pooled runs).
+ *   lag: treat the meter as one that can trail the work. The first reading of a block may
+ *   then still miss work of the block before it, and a reading in the middle may miss the
+ *   work since the reading before it. Only a reading that followed a quiet wait is trusted.
+ */
+export function seriesSegments(series, opts = {}) {
+  if (!series) return []
+  const weights = opts.weights ?? WORK_WEIGHTS
+  const out = []
+  for (const seg of series.segments) {
+    let pts
+    if (series.axis === 'suites') pts = seg.filter(p => p.aligned).map(p => ({ ...p, x: p.k / series.suite_length, sd: SUITE_TOLERANCE * Math.sqrt(p.k / series.suite_length) }))
+    else {
+      // The sum of squared unit sizes was taken with the standard weights. Under other
+      // weights it scales with the square of the work.
+      const scale = p => (p.v > 0 ? work(p.c, weights) / work(p.c) : 1)
+      pts = seg.map(p => ({ ...p, x: work(p.c, weights), sd: WORK_TOLERANCE * Math.sqrt(p.v) * scale(p) }))
     }
+    if (pts.length < 2 || !(pts[pts.length - 1].x - pts[0].x > 0)) continue
+    const noise = Math.max(...pts.map(p => p.spread || 0))
+    const points = pts.map((p, i) => {
+      let lag = 0
+      if (opts.lag) {
+        if (i === 0) lag = p.baseline ? 0 : Infinity
+        else if (i === pts.length - 1 && p.settled) lag = 0
+        else lag = p.x - pts[i - 1].x
+      }
+      // The error of the counted work since the first reading of the segment.
+      const tol = 2 * Math.sqrt(Math.max(0, p.sd ** 2 - pts[0].sd ** 2))
+      return { x: p.x, d: p.d, lag, tol }
+    })
+    // A display that bounces by b between reads is a display with a step of q + 2b.
+    out.push({ q: (opts.q ?? series.q) + 2 * noise, points })
   }
-  if (edge) edge.usd_per_pp = edge.steps_pp > 0 ? edge.cost_usd / edge.steps_pp : null
-  return { combined, segments: segments.length, deltaPp, costSpanned, edge }
+  return out
+}
+
+function hardInterval(segments) {
+  let lo = 0
+  let hi = Infinity
+  let feasible = true
+  for (const s of segments) {
+    const b = slopeBounds(s.points, s.q)
+    lo = Math.max(lo, b.sLo)
+    hi = Math.min(hi, b.sHi)
+    feasible = feasible && b.feasible
+  }
+  return { lo, hi, feasible: feasible && lo < hi }
+}
+
+const QUANTILE_POINTS = 200
+// Standard normal quantile (Acklam's rational approximation, relative error below 1.2e-9).
+function normalQuantile(p) {
+  const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239]
+  const b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572]
+  const c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783]
+  const d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416]
+  const pl = 0.02425
+  if (p < pl) {
+    const q = Math.sqrt(-2 * Math.log(p))
+    return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+  }
+  if (p > 1 - pl) return -normalQuantile(1 - p)
+  const q = p - 0.5
+  const r = q * q
+  return ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+}
+
+// Equally likely points of a quantity known as mean plus or minus a standard error.
+function meanQuantiles(m, se) {
+  const q = new Float64Array(QUANTILE_POINTS)
+  for (let k = 0; k < QUANTILE_POINTS; k++) q[k] = Math.max(m * 0.05, m + (se || 0) * normalQuantile((k + 0.5) / QUANTILE_POINTS))
+  return q
+}
+
+function productQuantiles(qa, qb) {
+  const inv = Float64Array.from(qb, v => 1 / v)
+  return ratioQuantiles(qa, inv)
+}
+
+const band = (r, f = 1) => (r ? { lo: r.lo * f, median: r.median * f, hi: r.hi * f } : null)
+const invBand = (r, f = 1) => (r ? { lo: f / r.hi, median: f / r.median, hi: f / r.lo } : null)
+
+/**
+ * Size of one suite for one cell, from the units that finished: the sum over the suite's
+ * tasks of the mean per task. The standard error uses the spread between units of the same
+ * task, so it is known only when a task ran more than once.
+ */
+export function suiteSize(samples, suite, weights = WORK_WEIGHTS) {
+  const tasks = []
+  let complete = suite.length > 0
+  let allPriced = true
+  let haveTokens = true
+  for (const t of suite) {
+    const us = samples.filter(s => s.task === t && s.ok)
+    const withTokens = us.filter(s => s.c != null)
+    if (!us.length) complete = false
+    if (withTokens.length < us.length || !withTokens.length) haveTokens = false
+    if (withTokens.some(s => !s.priced)) allPriced = false
+    const wu = withTokens.map(s => work(s.c, weights))
+    const m = mean(wu)
+    const v = wu.length >= 2 ? wu.reduce((s, x) => s + (x - m) ** 2, 0) / (wu.length - 1) : null
+    tasks.push({
+      task: t,
+      n: us.length,
+      mean_work_units: m,
+      var_work_units: v,
+      mean_usd: mean(withTokens.filter(s => s.usd != null).map(s => s.usd)),
+      mean_usd_as_reported: mean(withTokens.filter(s => s.usdAsReported != null).map(s => s.usdAsReported)),
+      mean_tokens: mean(withTokens.map(s => s.tokens)),
+    })
+  }
+  const out = { complete, n_suites: tasks.length ? Math.min(...tasks.map(t => t.n)) : 0, work_units: null, work_units_se: null, usd: null, usd_as_reported: null, tokens: null, tasks }
+  if (!complete || !haveTokens) return out
+  out.work_units = tasks.reduce((s, t) => s + t.mean_work_units, 0)
+  out.tokens = tasks.reduce((s, t) => s + t.mean_tokens, 0)
+  // Tasks that ran once borrow the relative spread of the tasks that ran more often.
+  const known = tasks.filter(t => t.var_work_units != null && t.mean_work_units > 0)
+  if (known.length) {
+    const cv2 = known.reduce((s, t) => s + (t.var_work_units / t.mean_work_units ** 2) * t.n, 0) / known.reduce((s, t) => s + t.n, 0)
+    out.work_units_se = Math.sqrt(tasks.reduce((s, t) => s + (t.var_work_units ?? cv2 * t.mean_work_units ** 2) / t.n, 0))
+  }
+  if (allPriced && tasks.every(t => t.mean_usd != null)) {
+    out.usd = tasks.reduce((s, t) => s + t.mean_usd, 0)
+    out.usd_as_reported = tasks.reduce((s, t) => s + t.mean_usd_as_reported, 0)
+  }
+  return out
+}
+
+/**
+ * Rate estimate from likelihood segments, expressed per suite.
+ * @param {object[]} segments  from seriesSegments
+ * @param {'work_units'|'suites'} axis
+ * @param {object|null} size   from suiteSize, for the work-unit axis
+ */
+export function estimateRate(segments, axis, size, pooled = null) {
+  // One run: its own rate. Several runs (`pooled`: one list of segments per run): the rate
+  // they have in common, where each run may sit a little off it.
+  const p = pooled ? poolPosterior(pooled, { quantiles: QUANTILE_POINTS, spread: RUN_SPREAD }) : slopePosterior(segments, { quantiles: QUANTILE_POINTS })
+  const out = {
+    status: p.status,
+    axis,
+    // Points per work unit (or per suite on the suite axis): central 95 percent range.
+    slope: p.status === 'estimate' ? { lo: p.lo, median: p.median, hi: p.hi } : null,
+    slope_hard: { lo: fin(p.sLo), hi: fin(p.sHi) },
+    rel_half_width: fin(p.relHalfWidth),
+    pp_per_suite: null,
+    // "One suite uses less than this": holds as soon as two readings bracket some work,
+    // and usage from outside the benchmark cannot make it too low.
+    pp_per_suite_max: null,
+    n_segments: p.nSegments,
+    n_readings: p.nPoints,
+    work_spanned: p.xSpan,
+    moved_pp: p.dSpan,
+  }
+  hide(out, 'q', p.q)
+  if (p.status === 'none' || p.status === 'inconsistent') return out
+  const perSuite = axis === 'suites' ? 1 : size && size.work_units != null ? size.work_units : null
+  if (perSuite == null) return out
+  if (p.sHi != null) out.pp_per_suite_max = p.sHi * perSuite
+  if (p.status === 'estimate') {
+    if (axis !== 'suites' && size.work_units_se) {
+      const r = productQuantiles(p.q, meanQuantiles(size.work_units, size.work_units_se))
+      out.pp_per_suite = { lo: r.lo, median: r.median, hi: r.hi }
+    } else out.pp_per_suite = band(out.slope, perSuite)
+  }
+  return out
 }
 
 /**
@@ -76,228 +346,225 @@ export function analyzeResult(result, pricing) {
   const vendor = result.account.vendor
   const date = result.started_at
   const flags = new Set(result.flags || [])
+  const suite = suiteOf(result)
 
-  // Pass 1: walk the timeline, accumulating own cost and collecting readings per window.
-  let x = 0
-  let xAsReported = 0
+  // Pass 1: walk the timeline. Each cell gets its blocks: a run of units of that cell with
+  // the readings around them. Work is counted from the start of the block.
+  let usd = 0
+  let usdAsReported = 0
   let tokens = 0
+  let workUnits = 0
   let costComplete = true
-  const windows = new Map()
-  const units = []
-  const timeline = [] // { type, x, unitIndex?, meter? }
+  let nTaskUnits = 0
+  let nProbeUnits = 0
   const totalUsage = {}
+  const cellMap = new Map()
+  const windows = new Map() // id -> { meta, bySource: Map(source -> { step, readings: [] }) }
+  let block = null
+  let lastReading = null
+  let cum = zeros()
+  let sumSq = 0 // sum of squared unit sizes in the block, for the work tolerance
+  let taskSeen = false
+  let tasksSinceReading = 0
 
   for (const e of result.events) {
-    if (e.type === 'unit') {
-      const c = unitCosts(e, pricing, vendor, date)
-      for (const f of c.flags) flags.add(f)
-      if (c.usd == null) {
-        costComplete = false
-      } else {
-        x += c.usd
-        xAsReported += c.usdAsReported
-        tokens += c.tokens
-        if (!c.complete) costComplete = false
-        addUsageByModel(totalUsage, e.usage_by_model)
-      }
-      if (e.overage) flags.add('overage_in_use')
-      if (e.billing && e.billing !== 'subscription' && e.billing !== 'unknown') flags.add('not_subscription_billing')
-      units.push({ event: e, usd: c.usd, usdAsReported: c.usdAsReported, tokens: c.tokens, xAfter: x, meterBefore: null, meterAfter: null })
-      timeline.push({ type: 'unit', unitIndex: units.length - 1 })
-    } else if (e.type === 'meter') {
+    if (e.type === 'meter') {
       for (const w of e.windows) {
-        if (!windows.has(w.id)) windows.set(w.id, { id: w.id, kind: w.kind, scope: w.scope ?? null, primary: w.primary ?? null, step: w.step_pp, unit: w.unit ?? 'percent', points: [], displays: new Map() })
+        if (!windows.has(w.id)) windows.set(w.id, { id: w.id, kind: w.kind, scope: w.scope ?? null, primary: w.primary ?? null, unit: w.unit ?? 'percent', bySource: new Map() })
         const rec = windows.get(w.id)
-        rec.step = Math.max(rec.step, w.step_pp)
-        rec.displays.set(`${e.source}|${w.step_pp}`, w.step_pp)
-        rec.points.push({ x, xAsReported, d: w.used_pp, resetsAt: w.resets_at ?? null, seq: e.seq })
+        if (!rec.bySource.has(e.source)) rec.bySource.set(e.source, { source: e.source, step: w.step_pp, readings: [] })
+        const s = rec.bySource.get(e.source)
+        // A display that showed "16" and later "16.1" has a step of 0.1 all along.
+        s.step = Math.min(s.step, w.step_pp)
+        s.readings.push({ d: w.used_pp, resetsAt: w.resets_at ?? null, at: Date.parse(e.at), x: 0 })
       }
-      timeline.push({ type: 'meter', event: e, x })
+      lastReading = { m: e, baseline: !taskSeen }
+      tasksSinceReading = 0
+      if (block) block.readings.push({ m: e, c: [...cum], k: block.tasks.length, v: sumSq, baseline: false })
+      continue
     }
-  }
-
-  // Link each unit to the readings just before and just after it.
-  let lastMeter = null
-  let pending = []
-  for (const t of timeline) {
-    if (t.type === 'meter') {
-      for (const u of pending) u.meterAfter = t.event
-      pending = []
-      lastMeter = t.event
-    } else {
-      units[t.unitIndex].meterBefore = lastMeter
-      pending.push(units[t.unitIndex])
+    if (e.type !== 'unit') continue
+    const c = unitCosts(e, pricing, vendor, date)
+    for (const f of c.flags) flags.add(f)
+    if (c.usd == null) costComplete = false
+    else {
+      usd += c.usd
+      usdAsReported += c.usdAsReported
+      tokens += c.tokens
+      workUnits += work(c.c)
+      if (!c.priced) costComplete = false
+      addUsageByModel(totalUsage, e.usage_by_model)
     }
+    if (e.overage) flags.add('overage_in_use')
+    if (e.billing && e.billing !== 'subscription' && e.billing !== 'unknown') flags.add('not_subscription_billing')
+    if (e.role === 'meter_probe') {
+      // A request the harness made to read the meter is own usage too. It is small, and it
+      // is counted as work of the block it falls in.
+      nProbeUnits++
+      if (block && c.c) {
+        USAGE_KEYS.forEach((_, i) => (cum[i] += c.c[i]))
+        block.probe_work += work(c.c)
+      }
+      continue
+    }
+    nTaskUnits++
+    taskSeen = true
+    const key = cellKey(e.cell)
+    if (!cellMap.has(key)) cellMap.set(key, { cell: e.cell, blocks: [], samples: [], usage: {}, events: [] })
+    const rec = cellMap.get(key)
+    if (!block || block.key !== key) {
+      cum = zeros()
+      sumSq = 0
+      // The reading before the block is its start only if no other cell worked after it.
+      // Otherwise the block starts at its own first reading.
+      const start = lastReading && tasksSinceReading === 0
+      block = { key, readings: start ? [{ m: lastReading.m, c: zeros(), k: 0, v: 0, baseline: lastReading.baseline }] : [], tasks: [], probe_work: 0, work: 0 }
+      rec.blocks.push(block)
+    }
+    tasksSinceReading++
+    block.tasks.push(e.task)
+    if (c.c) {
+      USAGE_KEYS.forEach((_, i) => (cum[i] += c.c[i]))
+      block.work += work(c.c)
+      sumSq += work(c.c) ** 2
+    }
+    rec.samples.push({ task: e.task, ok: e.ok === true, c: c.c, usd: c.usd, usdAsReported: c.usdAsReported, tokens: c.tokens, priced: c.priced })
+    rec.events.push(e)
+    if (e.usage_by_model) addUsageByModel(rec.usage, e.usage_by_model)
   }
-
-  // Readings of one window from different sources or steps can round in different ways, so
-  // they do not share one display offset. Each reading still lies within one step of the
-  // truth by its own rule, and the two largest steps together cover any pair of rules.
+  if (!costComplete) flags.add('cost_incomplete')
   for (const w of windows.values()) {
-    if (w.displays.size > 1) {
-      const steps = [...w.displays.values()].sort((a, b) => b - a)
-      w.step = steps[0] + steps[1]
-      flags.add(`mixed_displays:${w.id}`)
+    for (const src of w.bySource.values()) {
+      src.declared = src.step
+      src.rises = risesOf(src.readings)
+      src.step = displayStep(src.rises, src.declared)
+      if (src.step > src.declared) flags.add(`coarser_step_seen:${w.id}`)
     }
   }
 
-  // Pass 2: per-window estimates over the whole run.
+  // Pass 2: facts per window over the whole run. No rate is computed here: a run mixes
+  // models, and one rate for the mix would assume how the meter weighs them.
   const windowsOut = {}
   for (const w of windows.values()) {
-    const est = estimate(w.points, w.step)
-    const estAsReported = estimate(w.points.map(p => ({ ...p, x: p.xAsReported })), w.step)
-    if (!est.combined.consistent && w.points.length >= 2) flags.add(`inconsistent:${w.id}`)
-    if (est.segments > 1) flags.add(`window_reset_midrun:${w.id}`)
-    const j = intervalToJson(est.combined)
-    const first = w.points[0]
-    const last = w.points[w.points.length - 1]
+    const sources = [...w.bySource.values()].sort((a, b) => a.step - b.step || b.readings.length - a.readings.length || (a.source < b.source ? -1 : 1))
+    const main = sources[0]
+    const rolling = isRollingReset(main.readings)
+    const segs = segmentByWindow(main.readings, { q: main.step, ignoreResetTime: rolling })
+    let delta = 0
+    for (const seg of segs) for (let i = 1; i < seg.length; i++) delta += Math.max(0, seg[i].d - seg[i - 1].d)
+    if (segs.length > 1) flags.add(`window_reset_midrun:${w.id}`)
+    if (rolling) flags.add(`rolling_window:${w.id}`)
+    if (sources.length > 1) flags.add(`mixed_sources:${w.id}`)
     windowsOut[w.id] = {
       id: w.id,
       kind: w.kind,
       scope: w.scope,
       primary: w.primary,
       unit: w.unit,
-      step_pp: w.step,
-      start_pp: first ? first.d : null,
-      end_pp: last ? last.d : null,
-      delta_pp: est.deltaPp,
-      cost_spanned_usd: est.costSpanned,
-      segments: est.segments,
-      // Own cost and meter movement between the first and the last observed step of the
-      // display. Null until the display has stepped twice. Pooling uses only this.
-      edge: est.edge,
-      ...j,
-      usd_per_pp_as_reported: intervalToJson(estAsReported.combined).usd_per_pp,
-      // Value of a full window at API list price: 100 points times dollars per point.
-      window_value_usd: { lo: fin(j.usd_per_pp.lo * 100), mid: j.usd_per_pp.mid == null ? null : j.usd_per_pp.mid * 100, hi: j.usd_per_pp.hi == null ? null : j.usd_per_pp.hi * 100 },
+      step_pp: main.step,
+      // What the harness declared. `step_pp` is coarser where every rise seen was a multiple
+      // of a coarser step.
+      step_declared_pp: main.declared,
+      sources: sources.map(s => ({ source: s.source, step_pp: s.step, step_declared_pp: s.declared, n_readings: s.readings.length })),
+      start_pp: main.readings[0].d,
+      end_pp: main.readings[main.readings.length - 1].d,
+      delta_pp: delta,
+      segments: segs.length,
+      rolling_reset: rolling,
     }
   }
-  if (!costComplete) flags.add('cost_incomplete')
 
-  // Pass 3: per-cell figures.
-  const cellMap = new Map()
-  let block = null // contiguous run of units of one cell, with the readings around them
-  const closeBlock = () => {
-    if (block) cellMap.get(block.key).blocks.push(block)
-    block = null
-  }
-  let prevMeterForBlock = null
-  let xBlock = 0
-  for (const t of timeline) {
-    if (t.type === 'meter') {
-      prevMeterForBlock = t
-      if (block) block.readings.push({ meter: t.event, x: xBlock })
-      continue
-    }
-    const u = units[t.unitIndex]
-    const e = u.event
-    if (e.role === 'meter_probe') {
-      if (block && u.usd != null) xBlock += u.usd // a probe inside a block is own usage too
-      continue
-    }
-    const key = cellKey(e.cell)
-    if (!cellMap.has(key)) cellMap.set(key, { cell: e.cell, units: [], blocks: [], usage: {} })
-    if (!block || block.key !== key) {
-      closeBlock()
-      xBlock = 0
-      block = { key, readings: prevMeterForBlock ? [{ meter: prevMeterForBlock.event, x: 0 }] : [] }
-    }
-    if (u.usd != null) xBlock += u.usd
-    const rec = cellMap.get(key)
-    rec.units.push(u)
-    if (e.usage_by_model) addUsageByModel(rec.usage, e.usage_by_model)
-  }
-  closeBlock()
-
+  // Pass 3: per cell.
   const cellsOut = []
   for (const rec of cellMap.values()) {
-    const byTask = new Map()
-    for (const u of rec.units) {
-      const t = u.event.task
-      if (!byTask.has(t)) byTask.set(t, [])
-      byTask.get(t).push(u)
-    }
-    let suiteCost = 0
-    let suiteCostKnown = true
-    let suiteTokens = 0
-    const tasks = []
-    for (const [task, us] of byTask) {
-      const priced = us.filter(u => u.usd != null)
-      const meanUsd = priced.length ? priced.reduce((s, u) => s + u.usd, 0) / priced.length : null
-      const meanTokens = priced.length ? priced.reduce((s, u) => s + u.tokens, 0) / priced.length : null
-      if (meanUsd == null) suiteCostKnown = false
-      else {
-        suiteCost += meanUsd
-        suiteTokens += meanTokens
+    // Without a token report for every unit, work is counted in whole suites instead.
+    const axis = rec.samples.every(s => s.c != null) ? 'work_units' : 'suites'
+    const L = suite.length
+    if (axis === 'suites') flags.add('work_counted_in_suites')
+    const size = suiteSize(rec.samples, suite)
+    const totalWork = rec.blocks.reduce((s, b) => s + b.work + b.probe_work, 0)
+    const probeShare = totalWork > 0 ? rec.blocks.reduce((s, b) => s + b.probe_work, 0) / totalWork : 0
+    if (probeShare > 0.05) flags.add('meter_requests_over_5pct_of_work')
+
+    const series = {}
+    const perWindow = {}
+    const observed = {} // task -> window -> { sum, n }
+    for (const w of windows.values()) {
+      let best = null
+      for (const s of w.bySource.values()) {
+        const rolling = isRollingReset(s.readings)
+        const segments = []
+        let late = false
+        for (const b of rec.blocks) {
+          const col = collapse(b, w.id, s.source, s.step, rolling)
+          late = late || col.late
+          const pts = col.points.map(p => ({ ...p, aligned: L > 0 && p.k % L === 0 && b.tasks.slice(0, p.k).every((t, i) => t === suite[i % L]), task: p.k > 0 ? b.tasks[p.k - 1] : null }))
+          for (const seg of segmentByWindow(pts, { q: s.step, ignoreResetTime: rolling })) segments.push(seg)
+        }
+        const cand = { source: s.source, q: s.step, q_declared: s.declared, rises: s.rises, axis, suite_length: L, late, segments }
+        // Pick the source by how much work it brackets per display step. That does not
+        // depend on what the readings say, so the choice cannot tilt the estimate.
+        const info = seriesSegments(cand).reduce((t, g) => t + (g.points[g.points.length - 1].x - g.points[0].x) / g.q, 0)
+        const n = segments.reduce((t, g) => t + g.length, 0)
+        if (!best || info > best.info || (info === best.info && n > best.n)) best = { ...cand, info, n }
       }
-      // Mean observed meter movement per unit, per window. Coarse on one run, and it
-      // averages toward the truth over many runs because the display offset is random.
-      const observed = {}
-      for (const u of us) {
-        if (!u.meterBefore || !u.meterAfter) continue
-        for (const wa of u.meterAfter.windows) {
-          const wb = u.meterBefore.windows.find(w => w.id === wa.id)
-          if (!wb) continue
-          // Skip a pair that spans a window reset, by the same rule that splits segments
-          // (reset time changed, or the display went down).
-          const pair = [{ x: 0, d: wb.used_pp, resetsAt: wb.resets_at ?? null }, { x: 0, d: wa.used_pp, resetsAt: wa.resets_at ?? null }]
-          if (segmentByWindow(pair).length > 1) continue
-          if (!observed[wa.id]) observed[wa.id] = { sum: 0, n: 0 }
-          observed[wa.id].sum += wa.used_pp - wb.used_pp
-          observed[wa.id].n += 1
+      if (!best) continue
+      const { info, n, ...ser } = best
+      series[w.id] = ser
+      if (ser.late) flags.add(`late_meter_step:${w.id}`)
+      const est = estimateRate(seriesSegments(ser, { lag: ser.late }), axis, size)
+      if (est.status === 'inconsistent') flags.add(`inconsistent:${w.id}`)
+      perWindow[w.id] = { window_id: w.id, source: ser.source, step_pp: ser.q, late_step: ser.late, ...est }
+      // Mean displayed movement per unit of each task. Coarse on one run. It is the only
+      // figure a single desktop task can give.
+      for (const seg of ser.segments) {
+        for (let i = 1; i < seg.length; i++) {
+          if (seg[i].k - seg[i - 1].k !== 1 || !seg[i].task) continue
+          const o = ((observed[seg[i].task] ??= {})[w.id] ??= { sum: 0, n: 0 })
+          o.sum += seg[i].d - seg[i - 1].d
+          o.n += 1
         }
       }
+    }
+
+    const byTask = new Map()
+    for (const e of rec.events) {
+      if (!byTask.has(e.task)) byTask.set(e.task, [])
+      byTask.get(e.task).push(e)
+    }
+    const tasks = []
+    for (const [task, es] of byTask) {
+      const st = size.tasks.find(t => t.task === task)
       tasks.push({
         task,
-        n: us.length,
-        ok: us.filter(u => u.event.ok).length,
-        task_ok: us.filter(u => u.event.task_ok === true).length,
-        task_checked: us.filter(u => u.event.task_ok != null).length,
-        mean_usd: meanUsd,
-        mean_tokens: meanTokens,
-        mean_duration_ms: us.reduce((s, u) => s + u.event.duration_ms, 0) / us.length,
-        observed_pp_per_unit: Object.fromEntries(Object.entries(observed).map(([id, o]) => [id, { mean: o.sum / o.n, n: o.n }])),
+        n: es.length,
+        ok: es.filter(e => e.ok).length,
+        task_ok: es.filter(e => e.task_ok === true).length,
+        task_checked: es.filter(e => e.task_ok != null).length,
+        mean_work_units: st ? st.mean_work_units : null,
+        mean_usd: st ? st.mean_usd : null,
+        mean_tokens: st ? st.mean_tokens : null,
+        mean_duration_ms: es.reduce((s, e) => s + e.duration_ms, 0) / es.length,
+        observed_pp_per_unit: Object.fromEntries(Object.entries(observed[task] ?? {}).map(([id, o]) => [id, { mean: o.sum / o.n, n: o.n }])),
       })
     }
-    const perWindow = {}
-    for (const w of windows.values()) {
-      const intervals = []
-      for (const b of rec.blocks) {
-        const pts = b.readings
-          .map(r => {
-            const mw = r.meter.windows.find(m => m.id === w.id)
-            return mw ? { x: r.x, d: mw.used_pp, resetsAt: mw.resets_at ?? null } : null
-          })
-          .filter(Boolean)
-        for (const seg of segmentByWindow(pts)) intervals.push(slopeInterval(seg, w.step))
-      }
-      const cellInterval = intersectIntervals(intervals)
-      const acct = windowsOut[w.id]
-      const direct = cellInterval.consistent && cellInterval.sLo > 0 && cellInterval.sHi < Infinity && suiteCostKnown
-        ? { lo: suiteCost * cellInterval.sLo, hi: suiteCost * cellInterval.sHi, mid: (suiteCost * (cellInterval.sLo + cellInterval.sHi)) / 2 }
-        : null
-      // Derived figure: this cell's dollar cost times the account-wide points-per-dollar.
-      // It assumes the meter charges this model in proportion to its API price.
-      const derived = suiteCostKnown && acct.consistent && acct.pp_per_usd.hi != null
-        ? {
-            lo: suiteCost * acct.pp_per_usd.lo,
-            hi: suiteCost * acct.pp_per_usd.hi,
-            mid: acct.bounded ? (suiteCost * (acct.pp_per_usd.lo + acct.pp_per_usd.hi)) / 2 : null,
-          }
-        : null
-      perWindow[w.id] = { cell_interval: intervalToJson(cellInterval), pp_per_suite_direct: direct, pp_per_suite_derived: derived }
-    }
-    cellsOut.push({
+    const cell = {
       model: rec.cell.model,
-      effort: rec.cell.effort,
-      n_units: rec.units.length,
-      suites_complete: tasks.length ? Math.min(...tasks.map(t => t.n)) : 0,
-      suite_usd: suiteCostKnown ? suiteCost : null,
-      suite_tokens: suiteCostKnown ? suiteTokens : null,
+      effort: rec.cell.effort ?? null,
+      axis,
+      n_units: rec.events.length,
+      suites_complete: size.n_suites,
+      suite_work_units: size.work_units,
+      suite_usd: size.usd,
+      suite_usd_as_reported: size.usd_as_reported,
+      suite_tokens: size.tokens,
       usage: rec.usage,
       tasks,
       windows: perWindow,
-    })
+    }
+    // Raw material for pooling across runs. Not part of the published summary.
+    Object.defineProperty(cell, 'raw', { value: { series, samples: rec.samples }, enumerable: false })
+    cellsOut.push(cell)
   }
 
   return {
@@ -311,161 +578,393 @@ export function analyzeResult(result, pricing) {
     started_at: result.started_at,
     finished_at: result.finished_at,
     protocol_version: result.protocol_version,
+    suite,
     flags: [...flags].sort(),
-    cost: { usd: x, usd_as_reported: xAsReported, tokens, complete: costComplete },
+    cost: { usd, usd_as_reported: usdAsReported, tokens, work_units: workUnits, complete: costComplete },
     usage_by_model: totalUsage,
-    n_units: units.length,
+    n_units: nTaskUnits,
+    n_meter_requests: nProbeUnits,
     n_readings: result.events.filter(e => e.type === 'meter').length,
     windows: windowsOut,
     cells: cellsOut,
   }
 }
 
-/** The main window of a given kind: the unscoped one, or the one a reading marked primary. */
-export function primaryWindow(analysis, kind) {
-  const ws = Object.values(analysis.windows).filter(w => w.kind === kind)
+/**
+ * The window that caps total use: of the longest kind, unscoped where there is one. A plan
+ * that reports only scoped windows still gets a main window.
+ */
+export function mainWindow(analysis) {
+  const ws = Object.values(analysis.windows)
   if (!ws.length) return null
-  return ws.find(w => w.primary === true) || ws.find(w => !w.scope) || ws[0]
+  const rank = w => [w.scope ? 0 : 1, w.unit === 'percent' ? 1 : 0, KIND_RANK[w.kind] ?? 0, w.primary === true ? 1 : 0]
+  return [...ws].sort((a, b) => {
+    const ra = rank(a)
+    const rb = rank(b)
+    for (let i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return rb[i] - ra[i]
+    return a.id < b.id ? -1 : 1
+  })[0]
 }
 
-/** The longest window kind present in an analysis (the one that caps total use). */
-export function bindingKind(analysis) {
+// The main window for one cell. Where the plan's main window is scoped (a separate quota
+// for each group of models), the cell's main window is the one of that kind that its own
+// work moved the most.
+function cellMainWindow(main, windows) {
+  if (!main) return null
+  if (!main.scope) return windows[main.id] ? main.id : null
   let best = null
-  for (const w of Object.values(analysis.windows)) {
-    if (w.scope) continue
-    if (!best || KIND_RANK[w.kind] > KIND_RANK[best]) best = w.kind
+  for (const [id, w] of Object.entries(windows)) {
+    if (w.kind !== main.kind || w.unit !== main.unit) continue
+    const steps = w.step_pp > 0 ? (w.moved_pp ?? 0) / w.step_pp : 0
+    if (!best || steps > best.steps || (steps === best.steps && id === main.id)) best = { id, steps }
   }
-  return best
+  return best ? best.id : null
 }
 
-function usable(a) {
-  return (a.status === 'ok' || a.status === 'partial') && a.n_readings >= 2 && a.n_units >= 1
+/** The estimate of one cell on its main window, in one analyzed run. Null when there is none. */
+export function mainEstimate(analysis, cell) {
+  const c = analysis.cells.find(x => sameCell(x, cell))
+  const main = mainWindow(analysis)
+  if (!c || !main) return null
+  const windows = {}
+  for (const [id, e] of Object.entries(c.windows)) windows[id] = { ...e, kind: analysis.windows[id].kind, unit: analysis.windows[id].unit }
+  const id = cellMainWindow(main, windows)
+  return id ? c.windows[id] : null
 }
+
+/** The main window of a given kind: marked primary, else unscoped, else the first by id. */
+export function windowOfKind(analysis, kind) {
+  const ws = Object.values(analysis.windows).filter(w => w.kind === kind).sort((a, b) => (a.id < b.id ? -1 : 1))
+  if (!ws.length) return null
+  return ws.find(w => w.primary === true && !w.scope) || ws.find(w => !w.scope) || ws.find(w => w.primary === true) || ws[0]
+}
+
+/** A run whose readings can enter a pooled figure. */
+export function usable(a) {
+  if (a.status !== 'ok' && a.status !== 'partial') return false
+  if (a.n_readings < 2 || a.n_units < 1) return false
+  // A run that did not draw on the plan, or that ran into paid overage, measures something else.
+  return !a.flags.includes('not_subscription_billing') && !a.flags.includes('overage_in_use')
+}
+
+// The pool stops taking older runs once the central 95 percent range is within this share
+// of the median. A shorter pool follows a change of allowance sooner.
+export const POOL_TARGET = 0.1
+
+// How strongly the readings must favour "the rate changed" over "one rate" before the
+// pool is cut. At `possible` the older runs are left out. Only at `clear` does the summary
+// say that the rate changed.
+export const CHANGE_ODDS = { possible: 3, clear: 20 }
 
 /**
- * Pool the trailing runs of one series for one window id.
+ * Pool one cell on one window over several runs of one series.
  *
- * The point estimate is the total own cost between display steps over the total movement
- * between those steps (see edgeSpan in stats.mjs). A run in which the display stepped
- * fewer than two times adds nothing to it. Every usable run still adds its hard floor.
+ * Each run adds its likelihood segments, and the pooled figure assumes one rate for all of
+ * them. Three rules keep that assumption honest:
  *
- * This assumes the allowance did not change across the pooled runs. `runs_agree` is false
- * when the hard bounds of two runs do not overlap, which means the allowance changed or
- * one run saw usage from outside the benchmark. The site prints that next to the figure.
+ * 1. A run whose own readings fit no rate is left out (`unfit_run_ids`).
+ * 2. Runs are taken from the newest to the oldest. A run whose hard bounds do not overlap
+ *    the runs already kept is left out. Where newer and older runs are kept around it, it
+ *    is an odd run (`dropped_run_ids`): it saw usage from outside the benchmark. Where
+ *    every run before some point is left out, the rate changed at that point.
+ * 3. The kept runs are split at every point into "newest m" and "the ones before", and the
+ *    two groups are tested for one common rate (`sameRateFactor`). This finds a change
+ *    that is too small for any one run to show. Without it, runs that disagree a little
+ *    would pool into a range that is narrow and wrong.
+ *
+ * After a change only the runs since it are pooled, and the change is reported with its
+ * size (`change`). `rate_changed` is set only on clear evidence (`CHANGE_ODDS.clear`). On
+ * weaker evidence the older runs are still left out, and `possible_change` is set. When
+ * the newest run alone differs from all runs before it, the data cannot tell a change of
+ * allowance from outside usage during that run: the next run settles it.
+ *
+ * Of the runs that remain, only as many of the newest as the precision target needs are
+ * used (`POOL_TARGET`). The others agree and are listed as `spare_run_ids`.
+ *
+ * @param {object[]} runs      analyses, oldest first, that hold the cell
+ * @param {{model:string, effort:string|null}} cell
+ * @param {string} windowId
+ * @param {{weights?: object, runIds?: string[], notBefore?: string}} [opts]  `runIds` fixes
+ *   the pool to the named runs (used to redo a figure under other token weights on the
+ *   same runs). `notBefore` leaves out runs that started before that time.
  */
-export function poolRuns(analyses, windowId) {
-  let cost = 0
-  let steps = 0
-  let variance = 0
-  let floor = 0
-  let ceiling = Infinity
-  const runIds = []
-  const stepRunIds = []
-  for (const a of analyses) {
-    const w = a.windows[windowId]
-    if (!w || !w.consistent || !a.cost.complete) continue
-    runIds.push(a.run_id)
-    if (w.usd_per_pp.lo != null) floor = Math.max(floor, w.usd_per_pp.lo)
-    if (w.usd_per_pp.hi != null) ceiling = Math.min(ceiling, w.usd_per_pp.hi)
-    if (w.edge && w.edge.steps_pp > 0) {
-      cost += w.edge.cost_usd
-      steps += w.edge.steps_pp
-      variance += w.edge.variance_usd2
-      stepRunIds.push(a.run_id)
+export function poolCellWindow(runs, cell, windowId, opts = {}) {
+  const holders = runs.map(a => ({ a, c: a.cells.find(x => sameCell(x, cell)) })).filter(h => h.c && h.c.raw.series[windowId])
+  if (!holders.length) return null
+  const axis = holders[holders.length - 1].c.axis
+  const sameAxis = holders.filter(h => h.c.axis === axis)
+  // A change of rate that another cell of the series showed on this window: runs from
+  // before it are not pooled here either. Leaving runs out cannot bias a figure.
+  const same = opts.notBefore ? sameAxis.filter(h => h.a.started_at >= opts.notBefore) : sameAxis
+  const cut = same.length < sameAxis.length
+  if (!same.length) return null
+  // A meter that trailed the work in one run is treated as one that can trail in every run.
+  const lag = sameAxis.some(h => h.c.raw.series[windowId].late)
+  const samples = sameAxis.flatMap(h => h.c.raw.samples)
+  const suite = sameAxis[sameAxis.length - 1].a.suite
+  const size = suiteSize(samples, suite, opts.weights)
+  // One display step per source for all pooled runs, from every rise seen in any of them.
+  // A run in which the display never moved then gets the step the other runs showed.
+  const stepOf = new Map()
+  for (const src of new Set(same.map(h => h.c.raw.series[windowId].source))) {
+    const group = same.map(h => h.c.raw.series[windowId]).filter(x => x.source === src)
+    const declared = Math.min(...group.map(x => x.q_declared ?? x.q))
+    stepOf.set(src, displayStep(group.flatMap(x => x.rises ?? []), declared))
+  }
+  const stepFor = h => stepOf.get(h.c.raw.series[windowId].source) ?? h.c.raw.series[windowId].q
+  const segmentsOf = h => seriesSegments(h.c.raw.series[windowId], { lag, weights: opts.weights, q: stepFor(h) })
+  const estimate = group => estimateRate(null, axis, size, group.map(k => k.segments))
+  const widen = b => ({ lo: b.lo * Math.exp(-RUN_SPREAD), hi: b.hi * Math.exp(RUN_SPREAD) })
+  const ids = group => group.map(k => k.h.a.run_id)
+
+  let kept = [] // newest first
+  const dropped = []
+  const unfit = []
+  let change = null
+  let spare = []
+  if (opts.runIds) {
+    kept = [...same].reverse().filter(h => opts.runIds.includes(h.a.run_id)).map(h => ({ h, segments: segmentsOf(h) }))
+  } else {
+    let lo = 0
+    let hi = Infinity
+    for (const h of [...same].reverse()) {
+      const segments = segmentsOf(h)
+      if (!segments.length) continue
+      const own = hardInterval(segments)
+      if (!own.feasible) {
+        unfit.push(h.a.run_id)
+        continue
+      }
+      const b = widen(own)
+      if (Math.max(lo, b.lo) < Math.min(hi, b.hi)) {
+        lo = Math.max(lo, b.lo)
+        hi = Math.min(hi, b.hi)
+        kept.push({ h, segments })
+      } else dropped.push(h.a.run_id)
+    }
+    // Runs that were left out and are older than every kept run are not odd runs: the rate
+    // differs from some point on. That is a change, the same as one found by the split below.
+    const oldestKept = kept.length ? kept[kept.length - 1].h.a.started_at : null
+    const tail = oldestKept ? [...same].reverse().filter(h => dropped.includes(h.a.run_id) && h.a.started_at < oldestKept).map(h => ({ h, segments: segmentsOf(h) })) : []
+    const describe = (newer, older, olderGroup, first, odds) => {
+      const r = newer.status === 'estimate' && older.status === 'estimate' ? ratioQuantiles(newer.q, older.q) : null
+      return {
+        since_run_id: first.run_id,
+        since: first.started_at,
+        // Odds for a change over one rate. Null where the two groups do not overlap at all.
+        odds: odds == null ? null : fin(odds),
+        clear: odds == null || odds >= CHANGE_ODDS.clear,
+        // New rate over old rate. Above 1: the same work now uses more of the window.
+        ratio: r ? { lo: r.lo, median: r.median, hi: r.hi } : null,
+        earlier_slope: older.slope,
+        earlier_pp_per_suite: older.pp_per_suite,
+        earlier_run_ids: ids(olderGroup).reverse(),
+      }
+    }
+    if (tail.length) {
+      // The earlier rate, from the earlier runs that agree with the newest of them.
+      const group = []
+      let tLo = 0
+      let tHi = Infinity
+      for (const k of tail) {
+        const b = widen(hardInterval(k.segments))
+        if (Math.max(tLo, b.lo) < Math.min(tHi, b.hi)) {
+          tLo = Math.max(tLo, b.lo)
+          tHi = Math.min(tHi, b.hi)
+          group.push(k)
+        }
+      }
+      change = describe(estimate(kept), estimate(group), tail, kept[kept.length - 1].h.a, null)
+      for (const k of tail) dropped.splice(dropped.indexOf(k.h.a.run_id), 1)
+    }
+    // Did the rate change inside the kept runs? Compare the newest m with the rest. Two
+    // groups of runs can show a change that is too small for any one run to show.
+    let best = null
+    for (let m = 1; m < kept.length; m++) {
+      const bf = sameRateFactor(kept.slice(0, m).map(k => k.segments), kept.slice(m).map(k => k.segments), { spread: RUN_SPREAD })
+      if (bf != null && (!best || bf < best.bf)) best = { m, bf }
+    }
+    if (best && best.bf * CHANGE_ODDS.possible < 1) {
+      // A change inside the kept runs is later than one at their far end, so it is the one
+      // reported.
+      change = describe(estimate(kept.slice(0, best.m)), estimate(kept.slice(best.m)), kept.slice(best.m), kept[best.m - 1].h.a, 1 / best.bf)
+      kept = kept.slice(0, best.m)
+    }
+    // No more history than the precision target needs.
+    for (let m = 1; m < kept.length; m++) {
+      const e = estimate(kept.slice(0, m))
+      if (e.status === 'estimate' && e.rel_half_width <= POOL_TARGET) {
+        spare = ids(kept.slice(m)).reverse()
+        kept = kept.slice(0, m)
+        break
+      }
     }
   }
-  if (!runIds.length) return null
-  const usdPerPp = steps > 0 && cost > 0 ? cost / steps : null
+  const est = estimate(kept)
+  if (!kept.length && unfit.length) est.status = 'inconsistent'
+  const out = {
+    window_id: windowId,
+    ...est,
+    step_pp: stepFor(kept.length ? kept[0].h : same[same.length - 1]),
+    lag_allowed: lag,
+    n_runs: kept.length,
+    run_ids: ids(kept).reverse(),
+    spare_run_ids: spare,
+    dropped_run_ids: dropped.reverse(),
+    unfit_run_ids: unfit.reverse(),
+    rate_changed: change != null && change.clear,
+    possible_change: change != null && !change.clear,
+    change,
+    // Set when another cell of the series showed a change of rate on this window and the
+    // runs from before it were left out here too.
+    cut_at: cut ? opts.notBefore : null,
+    predates_change: null,
+    runs_agree: dropped.length === 0 && change == null,
+  }
+  return hide(out, 'q', est.q)
+}
+
+const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
+
+function valueOf(est, size, w, plan) {
+  if (!w || w.unit !== 'percent' || !est) return null
+  const per = PERIODS_PER_MONTH[w.kind] ?? null
+  const price = plan && plan.price_usd_month > 0 ? plan.price_usd_month : null
+  const times = (v, f) => (v == null ? null : fin(v * f))
+  const scale = (r, f) => (r && f != null ? { lo: times(r.lo, f), median: times(r.median, f), hi: times(r.hi, f) } : null)
+  let suites = null
+  if (est.pp_per_suite) suites = scale(invBand(est.pp_per_suite, 100), 1)
+  else if (est.pp_per_suite_max > 0) suites = { lo: 100 / est.pp_per_suite_max, median: null, hi: null } // at least this many
+  const perMonth = scale(suites, per)
+  const usd = size && size.usd != null ? size.usd : null
+  // Dollars of API list price per meter point. Null, never zero, when the model has no
+  // price row or the rate has no estimate.
+  let usdPerPp = null
+  if (usd != null && est.pp_per_suite) usdPerPp = scale(invBand(est.pp_per_suite, usd), 1)
+  else if (usd != null && est.pp_per_suite_max > 0) usdPerPp = { lo: usd / est.pp_per_suite_max, median: null, hi: null }
   return {
-    n_runs: runIds.length,
-    run_ids: runIds,
-    n_runs_with_steps: stepRunIds.length,
-    sum_cost_usd: cost,
-    sum_steps_pp: steps,
+    window_id: w.id,
+    window_kind: w.kind,
+    periods_per_month: per,
+    price_usd_month: price,
+    suites_per_window: suites,
+    suites_per_month: perMonth,
+    suites_per_plan_usd: scale(perMonth, price ? 1 / price : null),
     usd_per_pp: usdPerPp,
-    rel_error_1sigma: usdPerPp != null ? Math.sqrt(variance) / cost : null,
-    floor_usd_per_pp: floor > 0 ? floor : null,
-    ceiling_usd_per_pp: Number.isFinite(ceiling) ? ceiling : null,
-    runs_agree: floor <= ceiling,
+    // API list price of the work a full month of windows holds, and that over the plan price.
+    monthly_usd: scale(perMonth, usd),
+    multiple: scale(perMonth, usd != null && price ? usd / price : null),
   }
 }
 
-const mean = xs => (xs.length ? xs.reduce((s, v) => s + v, 0) / xs.length : null)
-
 /**
- * Work-based figures per model and effort: how much of the plan one suite uses, and how many
- * suites fit in a window, a month and a plan dollar.
- *
- * points per suite = (API list cost of one suite) / (dollars per point of the account)
- *
- * This assumes the meter charges each model in proportion to its API list price. Where one
- * run bounds a cell by itself, `direct_pp_per_suite` carries that independent figure, and the
- * two can be compared.
+ * Pooled figures for every cell of one series.
+ * @param {object[]} poolable  usable analyses of one series on one plan, oldest first
+ * @param {object|null} plan
  */
-export function capacityByCell(latest, poolable, pooled, plan) {
-  const kind = bindingKind(latest)
-  const w = kind ? primaryWindow(latest, kind) : null
-  if (!w) return []
-  const per = PERIODS_PER_MONTH[kind] ?? null
-  const price = plan && plan.price_usd_month > 0 ? plan.price_usd_month : null
-  const p = pooled[w.id] && pooled[w.id].usd_per_pp != null ? pooled[w.id] : null
-  const figures = (usdPerPp, suiteUsd) => {
-    if (usdPerPp == null || !(usdPerPp > 0) || !Number.isFinite(usdPerPp) || !(suiteUsd > 0)) return null
-    const perWindow = (100 * usdPerPp) / suiteUsd
-    return {
-      pp_per_suite: suiteUsd / usdPerPp,
-      suites_per_window: perWindow,
-      suites_per_month: per ? perWindow * per : null,
-      suites_per_plan_usd: per && price ? (perWindow * per) / price : null,
+export function poolSeries(poolable, plan) {
+  if (!poolable.length) return []
+  const latest = poolable[poolable.length - 1]
+  const main = mainWindow(latest)
+  const cells = []
+  for (const a of [...poolable].reverse()) for (const c of a.cells) if (!cells.some(x => sameCell(x, c))) cells.push({ model: c.model, effort: c.effort ?? null })
+  // A change of allowance moves every model of the plan. So when one cell shows a change
+  // of rate on a window, no cell pools runs from before it on that window. The cells are
+  // pooled once to find such changes, and the latest one per window is then applied.
+  const cutAt = {}
+  for (const cell of cells) {
+    const holders = poolable.filter(a => a.cells.some(x => sameCell(x, cell)))
+    const ids = [...new Set(holders.flatMap(a => Object.keys(a.cells.find(x => sameCell(x, cell)).raw.series)))]
+    for (const id of ids) {
+      const p = poolCellWindow(holders, cell, id)
+      if (p && p.rate_changed && (!cutAt[id] || p.change.since > cutAt[id])) cutAt[id] = p.change.since
     }
   }
   const out = []
-  for (const c of latest.cells) {
-    // Mean suite cost over the pooled runs that hold a whole suite for this cell.
-    const costs = []
-    const tokens = []
-    for (const a of poolable) {
-      const m = a.cells.find(x => x.model === c.model && (x.effort ?? null) === (c.effort ?? null))
-      if (m && m.suite_usd != null && m.suites_complete >= 1) {
-        costs.push(m.suite_usd)
-        tokens.push(m.suite_tokens)
+  for (const cell of cells) {
+    const holders = poolable.filter(a => a.cells.some(x => sameCell(x, cell)))
+    const last = holders[holders.length - 1]
+    const lastCell = last.cells.find(x => sameCell(x, cell))
+    const axis = lastCell.axis
+    const sameAxis = holders.filter(a => a.cells.find(x => sameCell(x, cell)).axis === axis)
+    const samples = sameAxis.flatMap(a => a.cells.find(x => sameCell(x, cell)).raw.samples)
+    const size = suiteSize(samples, latest.suite)
+    const ids = [...new Set(sameAxis.flatMap(a => Object.keys(a.cells.find(x => sameCell(x, cell)).raw.series)))]
+    const windows = {}
+    for (const id of ids) {
+      let p = poolCellWindow(sameAxis, cell, id)
+      // Apply another cell's change only where it is later than this cell's own.
+      if (p && cutAt[id] && (!p.change || p.change.since < cutAt[id])) {
+        // (A weaker sign of a change in this cell, earlier than the clear one, is dropped
+        // with the runs it was about.)
+        const after = poolCellWindow(sameAxis, cell, id, { notBefore: cutAt[id] })
+        // A cell with no run since the change keeps its old figure, marked as such.
+        if (after) p = after
+        else p.predates_change = cutAt[id]
       }
+      if (!p) continue
+      const meta = [...sameAxis].reverse().map(a => a.windows[id]).find(Boolean)
+      windows[id] = hide({ kind: meta.kind, scope: meta.scope, unit: meta.unit, ...p, latest: lastCell.windows[id] ?? null, value: valueOf(p, size, meta, plan) }, 'q', p.q)
     }
-    const suiteUsd = mean(costs)
     const row = {
-      model: c.model,
-      effort: c.effort ?? null,
-      window_id: w.id,
-      window_kind: kind,
-      periods_per_month: per,
-      n_runs: costs.length,
-      suite_usd: suiteUsd,
-      suite_tokens: mean(tokens),
-      latest: null,
-      pooled: null,
-      direct_pp_per_suite: c.windows[w.id]?.pp_per_suite_direct ?? null,
-      assumes: 'meter_proportional_to_api_list_price',
+      model: cell.model,
+      effort: cell.effort,
+      axis,
+      in_latest_run: latest.cells.some(x => sameCell(x, cell)),
+      n_runs: sameAxis.length,
+      last_run_id: last.run_id,
+      last_run_at: last.started_at,
+      suite: {
+        complete: size.complete,
+        n_suites: size.n_suites,
+        work_units: size.work_units,
+        work_units_se: size.work_units_se,
+        usd: size.usd,
+        usd_as_reported: size.usd_as_reported,
+        tokens: size.tokens,
+        tasks: size.tasks.map(({ var_work_units, ...t }) => t),
+      },
+      main_window_id: cellMainWindow(main, windows),
+      weight_sensitivity: null,
+      windows,
     }
-    if (suiteUsd != null) {
-      // A low dollars-per-point bound is a high points-per-suite bound, and the reverse.
-      const lo = figures(w.usd_per_pp.lo, suiteUsd)
-      const mid = figures(w.usd_per_pp.mid, suiteUsd)
-      const hi = figures(w.usd_per_pp.hi, suiteUsd)
-      const pick = k => ({ lo: lo ? lo[k] : null, mid: mid ? mid[k] : null, hi: hi ? hi[k] : null })
-      if (w.consistent) {
-        row.latest = {
-          pp_per_suite: { lo: hi ? hi.pp_per_suite : null, mid: mid ? mid.pp_per_suite : null, hi: lo ? lo.pp_per_suite : null },
-          suites_per_window: pick('suites_per_window'),
-          suites_per_month: pick('suites_per_month'),
-          suites_per_plan_usd: pick('suites_per_plan_usd'),
-        }
+    // How far the main figure moves under the other token weightings.
+    const m = row.main_window_id ? windows[row.main_window_id] : null
+    if (m && axis === 'work_units' && m.pp_per_suite) {
+      let worst = 0
+      for (const weights of Object.values(ALT_WEIGHTS)) {
+        // The same runs, so that only the weighting differs.
+        const alt = poolCellWindow(sameAxis, cell, m.window_id, { weights, runIds: m.run_ids })
+        worst = alt && alt.pp_per_suite ? Math.max(worst, Math.abs(alt.pp_per_suite.median / m.pp_per_suite.median - 1)) : Infinity
       }
-      const f = p ? figures(p.usd_per_pp, suiteUsd) : null
-      if (f) row.pooled = { ...f, rel_error_1sigma: p.rel_error_1sigma, n_runs: p.n_runs }
+      row.weight_sensitivity = fin(worst)
     }
     out.push(row)
   }
   return out
+}
+
+/**
+ * Ratio of two pooled figures for the same cell: how many times more of the base plan's
+ * window one suite uses than of the plan's window. A plan that gives m times the usage of
+ * the base gives a ratio of m.
+ */
+function tierRatio(mine, base) {
+  if (!mine || !base) return null
+  if (mine.status !== 'estimate' || base.status !== 'estimate') return null
+  // On the work-unit axis the two rates are compared directly, so that a difference in
+  // suite size between the two accounts (the same work, measured twice) adds no noise.
+  const useSlope = mine.axis === 'work_units' && base.axis === 'work_units'
+  if (!useSlope && (!mine.pp_per_suite || !base.pp_per_suite)) return null
+  const scaled = (e, f) => Float64Array.from(e.q, v => v * f)
+  const qa = useSlope ? base.q : scaled(base, base.pp_per_suite.median / base.slope.median)
+  const qb = useSlope ? mine.q : scaled(mine, mine.pp_per_suite.median / mine.slope.median)
+  const all = new Float64Array(qa.length * qb.length)
+  let n = 0
+  for (const a of qa) for (const b of qb) all[n++] = a / b
+  all.sort()
+  const at = t => all[Math.min(all.length - 1, Math.max(0, Math.round(t * all.length - 0.5)))]
+  return { lo: at(0.025), median: at(0.5), hi: at(0.975), lo99: at(0.005), hi99: at(0.995) }
 }
 
 /**
@@ -493,39 +992,27 @@ export function summarize(results, pricing, plans, opts = {}) {
     const latest = good[good.length - 1] || null
     const planId = (latest || s.runs[s.runs.length - 1]).account.plan
     const plan = planById.get(planId) || null
-    // Pool only runs on the same plan as the latest one.
-    const poolable = good.filter(a => a.account.plan === planId).slice(-poolSize)
-    const pooled = {}
-    if (latest) for (const id of Object.keys(latest.windows)) pooled[id] = poolRuns(poolable, id)
-
-    let value = null
-    if (latest && plan) {
-      const kind = bindingKind(latest)
-      const w = kind ? primaryWindow(latest, kind) : null
-      const per = kind ? PERIODS_PER_MONTH[kind] : null
-      if (w && per) {
-        const p = pooled[w.id]
-        const monthly = c => (c == null ? null : c * 100 * per)
-        value = {
-          window_id: w.id,
-          window_kind: kind,
-          periods_per_month: per,
-          latest_monthly_usd: { lo: monthly(w.usd_per_pp.lo), mid: monthly(w.usd_per_pp.mid), hi: monthly(w.usd_per_pp.hi) },
-          pooled_monthly_usd: p && p.usd_per_pp != null ? monthly(p.usd_per_pp) : null,
-          pooled_rel_error_1sigma: p ? p.rel_error_1sigma : null,
-          price_usd_month: plan.price_usd_month,
-          latest_multiple: plan.price_usd_month > 0
-            ? { lo: fin(monthly(w.usd_per_pp.lo) / plan.price_usd_month), mid: w.usd_per_pp.mid == null ? null : monthly(w.usd_per_pp.mid) / plan.price_usd_month, hi: w.usd_per_pp.hi == null ? null : monthly(w.usd_per_pp.hi) / plan.price_usd_month }
-            : null,
-          pooled_multiple: p && p.usd_per_pp != null && plan.price_usd_month > 0 ? monthly(p.usd_per_pp) / plan.price_usd_month : null,
-        }
-      }
-    }
-    const capacity = latest ? capacityByCell(latest, poolable, pooled, plan) : []
-    series.push({ ...s, plan_id: planId, plan_known: !!plan, latest_run_id: latest ? latest.run_id : null, pooled, value, capacity, runs: s.runs })
+    // Pool only runs on the same plan, the same protocol and the same suite as the latest.
+    const poolable = latest ? good.filter(a => a.account.plan === planId && a.protocol_version === latest.protocol_version && sameList(a.suite, latest.suite)).slice(-poolSize) : []
+    const cells = poolSeries(poolable, plan)
+    const main = latest ? mainWindow(latest) : null
+    // The plan's value depends on the model it is spent on, so it is a range over cells.
+    const multiples = cells.map(c => (c.main_window_id ? c.windows[c.main_window_id].value?.multiple?.median : null)).filter(v => v != null)
+    series.push({
+      ...s,
+      plan_id: planId,
+      plan_known: !!plan,
+      price_usd_month: plan ? plan.price_usd_month : null,
+      latest_run_id: latest ? latest.run_id : null,
+      pool_run_ids: poolable.map(a => a.run_id),
+      main_window: main ? { id: main.id, kind: main.kind, scope: main.scope, unit: main.unit, step_pp: main.step_pp, periods_per_month: PERIODS_PER_MONTH[main.kind] ?? null } : null,
+      cells,
+      multiple_range: multiples.length ? { min: Math.min(...multiples), max: Math.max(...multiples), n_cells: multiples.length } : null,
+    })
   }
 
-  // Tier checks: a plan's claim against a base plan, per window kind.
+  // Tier checks: a plan's claim against a base plan, for one model at one effort on one
+  // window kind. Two plans are compared only on work both of them ran.
   const tierChecks = []
   for (const plan of plans.plans) {
     for (const claim of plan.claims || []) {
@@ -539,55 +1026,48 @@ export function summarize(results, pricing, plans, opts = {}) {
         const la = a.runs.find(r => r.run_id === a.latest_run_id)
         const lb = b.runs.find(r => r.run_id === b.latest_run_id)
         const kinds = claim.window_kind === 'unspecified' ? [...new Set(Object.values(la.windows).filter(w => !w.scope).map(w => w.kind))] : [claim.window_kind]
+        const head = {
+          vendor: plan.vendor,
+          plan_id: plan.id,
+          base_plan_id: claim.relative_to,
+          claimed_multiple: claim.multiple,
+          claim_quote: claim.quote,
+          claim_source_url: claim.source_url,
+          submitter: a.submitter,
+          adapter: a.adapter,
+          surface: a.surface,
+          days_apart: Math.abs(Date.parse(la.started_at) - Date.parse(lb.started_at)) / 86_400_000,
+        }
         for (const kind of kinds) {
-          const wa = primaryWindow(la, kind)
-          const wb = primaryWindow(lb, kind)
-          const row = {
-            vendor: plan.vendor,
-            plan_id: plan.id,
-            base_plan_id: claim.relative_to,
-            window_kind: kind,
-            claimed_multiple: claim.multiple,
-            claim_quote: claim.quote,
-            claim_source_url: claim.source_url,
-            submitter: a.submitter,
-            adapter: a.adapter,
-            surface: a.surface,
-            run_ids: [la.run_id, lb.run_id],
-            days_apart: Math.abs(Date.parse(la.started_at) - Date.parse(lb.started_at)) / 86_400_000,
-            latest: null,
-            pooled: null,
-            verdict: 'no_data',
-          }
+          const wa = windowOfKind(la, kind)
+          const wb = windowOfKind(lb, kind)
           if (!wa || !wb) {
-            row.verdict = wa ? 'base_has_no_such_window' : 'plan_has_no_such_window'
-            tierChecks.push(row)
+            tierChecks.push({ ...head, window_kind: kind, model: null, effort: null, ratio: null, n_runs: null, runs_agree: null, verdict: wa ? 'base_has_no_such_window' : 'plan_has_no_such_window' })
             continue
           }
-          const toC = w => ({ cLo: w.usd_per_pp.lo ?? 0, cHi: w.usd_per_pp.hi ?? Infinity, cMid: w.usd_per_pp.mid })
-          if (wa.consistent && wb.consistent) {
-            const r = ratioInterval(toC(wa), toC(wb))
-            row.latest = { lo: fin(r.lo), mid: fin(r.mid), hi: fin(r.hi) }
-            if (r.hi < claim.multiple) row.verdict = 'below_claim'
-            else if (r.lo > claim.multiple) row.verdict = 'above_claim'
-            else if (Number.isFinite(r.hi) && r.lo > 0) row.verdict = 'consistent_with_claim'
-            else row.verdict = 'not_yet_bounded'
-          } else {
-            row.verdict = 'inconsistent_run'
+          const common = a.cells.filter(c => b.cells.some(x => sameCell(x, c)))
+          if (!common.length) {
+            tierChecks.push({ ...head, window_kind: kind, model: null, effort: null, ratio: null, n_runs: null, runs_agree: null, verdict: 'no_common_cell' })
+            continue
           }
-          const pa = a.pooled[wa.id]
-          const pb = b.pooled[wb.id]
-          if (pa && pb && pa.usd_per_pp != null && pb.usd_per_pp != null) {
-            const rel = Math.sqrt((pa.rel_error_1sigma ?? 0) ** 2 + (pb.rel_error_1sigma ?? 0) ** 2)
-            const ratio = pa.usd_per_pp / pb.usd_per_pp
-            // Two-sigma band. One run with outside usage can flip a single-run verdict, so
-            // the pooled verdict is the one to read once several runs exist.
-            let verdict = 'consistent_with_claim'
-            if (ratio * (1 + 2 * rel) < claim.multiple) verdict = 'below_claim'
-            else if (ratio * (1 - 2 * rel) > claim.multiple) verdict = 'above_claim'
-            row.pooled = { ratio, rel_error_1sigma: rel, n_runs: [pa.n_runs_with_steps ?? pa.n_runs, pb.n_runs_with_steps ?? pb.n_runs], runs_agree: pa.runs_agree !== false && pb.runs_agree !== false, verdict }
+          for (const ca of common) {
+            const cb = b.cells.find(x => sameCell(x, ca))
+            const ea = ca.windows[wa.id] ?? null
+            const eb = cb.windows[wb.id] ?? null
+            const row = { ...head, window_kind: kind, model: ca.model, effort: ca.effort, ratio: null, n_runs: [ea ? ea.n_runs : 0, eb ? eb.n_runs : 0], runs_agree: (!ea || ea.runs_agree) && (!eb || eb.runs_agree), verdict: 'not_yet_bounded' }
+            if ((ea && ea.status === 'inconsistent') || (eb && eb.status === 'inconsistent')) row.verdict = 'inconsistent_run'
+            const r = tierRatio(ea, eb)
+            if (r) {
+              row.ratio = { lo: r.lo, median: r.median, hi: r.hi }
+              // A verdict against the claim needs the 99 percent range to exclude it: the
+              // table holds many rows, and each one is a separate chance of a false alarm.
+              if (r.hi99 < claim.multiple) row.verdict = 'below_claim'
+              else if (r.lo99 > claim.multiple) row.verdict = 'above_claim'
+              else if (r.lo <= claim.multiple && claim.multiple <= r.hi && r.hi / r.lo <= 1.5) row.verdict = 'consistent_with_claim'
+              else row.verdict = 'not_yet_resolved'
+            }
+            tierChecks.push(row)
           }
-          tierChecks.push(row)
         }
       }
     }

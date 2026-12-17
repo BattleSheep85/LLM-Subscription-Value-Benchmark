@@ -4,7 +4,21 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
-import { createAdapter, windowsFromRateLimitInfo, windowsFromUsageResponse, windowsFromUsageReport, usageFromEvents, ID, VENDOR } from '../bench/adapters/claude-code.mjs'
+import {
+  createAdapter,
+  windowsFromRateLimitInfo,
+  windowsFromUsageResponse,
+  windowsFromUsageReport,
+  usageFromEvents,
+  sessionAliases,
+  CONFIG_KEYS,
+  READ_TASK_SETTINGS,
+  TEST_COMMAND_RULES,
+  ID,
+  VENDOR,
+} from '../bench/adapters/claude-code.mjs'
+import { stepTracker } from '../bench/adapters/common.mjs'
+import { normalizeConfig, DEFAULTS } from '../bench/config.mjs'
 import { validateUsage } from '../shared/cost.mjs'
 import { findPrivateData } from '../shared/schema.mjs'
 
@@ -79,12 +93,22 @@ async function setup(scenario, account = {}, extraEnv = {}) {
       .split('\n')
       .filter(Boolean)
       .map(l => JSON.parse(l))
-  return { adapter, calls, dir }
+  // Change what the fake answers from now on (for two meter readings in one run).
+  const setScenario = next => writeFile(state, JSON.stringify(next))
+  // A work folder of a unit. It is not the scratch folder of the adapter.
+  const work = path.join(root, `work-${n}`)
+  await mkdir(work, { recursive: true })
+  return { adapter, calls, dir, work, setScenario }
 }
+
+// A usage report with the given percent per row kind.
+const reportOf = rows => ({ rate_limits: { limits: Object.entries(rows).map(([kind, percent]) => ({ kind, group: kind === 'session' ? 'session' : 'weekly', percent, resets_at: RESET_ISO })) } })
+const argAfter = (args, flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined)
+const UNIT = { prompt: 'x', profile: 'read', timeoutMs: 30_000 }
 
 // ---- Pure mapping functions ----
 
-test('windowsFromRateLimitInfo: fractions become whole-percent windows with neutral ids', () => {
+test('windowsFromRateLimitInfo: fractions become percent windows with neutral ids', () => {
   const ws = windowsFromRateLimitInfo(rateLimit())
   const byId = Object.fromEntries(ws.map(w => [w.id, w]))
   assert.deepEqual(byId.session, { id: 'session', kind: 'session', used_pp: 31, step_pp: 1, resets_at: new Date((RESET_S - 86400) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') })
@@ -130,7 +154,8 @@ test('windowsFromUsageReport: rows map by kind, never by label', () => {
     [
       ['session', 'session', 31.4, 0.1],
       ['weekly', 'weekly', 10.4, 0.1],
-      ['weekly:model:opus', 'weekly', 5, 1],
+      // The report showed one decimal, so its whole-number row has the same step.
+      ['weekly:model:opus', 'weekly', 5, 0.1],
     ],
   )
   assert.equal(ws[1].primary, true)
@@ -264,21 +289,105 @@ test('runUnit: usage, turns, effort, cache class and billing from the stream', a
   assert.equal(call.stdin, prompt, 'the prompt goes on stdin')
   assert.ok(!call.args.some(a => a.includes('reorderQuantity')), 'the prompt is never an argument')
   for (const f of ['--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']) assert.ok(call.args.includes(f), f)
-  assert.equal(call.args[call.args.indexOf('--tools') + 1], 'Read,Glob,Grep')
-  assert.ok(!call.args.includes('--allowedTools'))
   assert.ok(!call.args.includes('acceptEdits'))
   assert.equal(path.resolve(call.cwd), path.resolve(dir))
 })
 
-test('runUnit: the edit profile allows edits and only the test command', async () => {
-  const { adapter, calls, dir } = await setup({ rateLimit: rateLimit() })
-  await adapter.runUnit({ prompt: 'fix it', profile: 'edit', cell: { model: 'claude-sonnet-5-5', effort: null }, cwd: dir, timeoutMs: 30_000 })
+// Rights of a task unit. The tool set is the default one of the harness for every task.
+// Only the permission mechanism limits what a tool call may do.
+
+test('runUnit: a read task keeps the default tool set, and ask rules stop every command and edit', async () => {
+  const { adapter, calls, work } = await setup({ rateLimit: rateLimit() })
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5', effort: 'high' }, cwd: work })
+  assert.equal(r.ok, true, r.error)
   const a = (await calls()).at(-1).args
-  assert.equal(a[a.indexOf('--permission-mode') + 1], 'acceptEdits')
-  assert.ok(a[a.indexOf('--tools') + 1].includes('Edit'))
+  assert.ok(!a.includes('--tools'), 'no reduced tool list')
+  assert.ok(!a.includes('--allowedTools') && !a.includes('--disallowedTools'), 'a deny rule for a whole tool would remove the tool again')
+  assert.equal(argAfter(a, '--permission-prompts'), 'none', 'a call that would prompt is denied')
+  assert.equal(argAfter(a, '--permission-mode'), 'default', 'edits and commands prompt in this mode')
+  const file = argAfter(a, '--settings')
+  assert.ok(path.isAbsolute(file))
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { permissions: { ask: ['Bash', 'PowerShell', 'Edit'] } })
+  assert.deepEqual(READ_TASK_SETTINGS, { permissions: { ask: ['Bash', 'PowerShell', 'Edit'] } })
+  assert.ok(path.relative(work, file).startsWith('..'), 'the settings file is not a project file of the task')
+  assert.ok(!file.trim().startsWith('{'), 'a file path, not inline JSON (quoting on Windows)')
+})
+
+test('runUnit: the edit profile keeps the default tool set, allows edits and only the test command', async () => {
+  const { adapter, calls, work } = await setup({ rateLimit: rateLimit() })
+  const r = await adapter.runUnit({ prompt: 'fix it', profile: 'edit', cell: { model: 'claude-sonnet-5-5', effort: null }, cwd: work, timeoutMs: 30_000 })
+  assert.equal(r.ok, true, r.error)
+  const a = (await calls()).at(-1).args
+  assert.ok(!a.includes('--tools'), 'no reduced tool list')
+  assert.ok(!a.includes('--disallowedTools') && !a.includes('--settings'))
+  assert.equal(argAfter(a, '--permission-prompts'), 'none')
+  assert.equal(argAfter(a, '--permission-mode'), 'acceptEdits')
   const allowed = a.slice(a.indexOf('--allowedTools') + 1)
   assert.deepEqual(allowed, ['Bash(node --test)', 'Bash(node --test *)', 'PowerShell(node --test)', 'PowerShell(node --test *)'])
+  assert.deepEqual(allowed, TEST_COMMAND_RULES)
   assert.ok(!a.includes('--effort'), 'no effort flag when the cell has none')
+})
+
+test('runUnit: read and edit tasks send the same flags apart from the rights', async () => {
+  const { adapter, calls, work } = await setup({ rateLimit: rateLimit() })
+  const cell = { model: 'claude-sonnet-5-5', effort: 'high' }
+  await adapter.runUnit({ ...UNIT, cell, cwd: work })
+  await adapter.runUnit({ ...UNIT, profile: 'edit', cell, cwd: work })
+  const [read, edit] = (await calls()).map(c => c.args)
+  const shared = ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-5-5', '--effort', 'high', '--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--permission-prompts', 'none']
+  assert.deepEqual(read.slice(0, shared.length), shared)
+  assert.deepEqual(edit.slice(0, shared.length), shared)
+  assert.deepEqual(read.slice(shared.length, -1), ['--permission-mode', 'default', '--settings'])
+  assert.deepEqual(edit.slice(shared.length), ['--permission-mode', 'acceptEdits', '--allowedTools', ...TEST_COMMAND_RULES])
+})
+
+test('runUnit: a profile that is not "edit" gets the read rights', async () => {
+  const { adapter, calls, work } = await setup({ rateLimit: rateLimit() })
+  await adapter.runUnit({ ...UNIT, profile: 'something-new', cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  const a = (await calls()).at(-1).args
+  assert.equal(argAfter(a, '--permission-mode'), 'default')
+  assert.ok(a.includes('--settings') && !a.includes('--allowedTools'))
+})
+
+test('runUnit: the settings file of a read task is written again before each read task', async () => {
+  const { adapter, calls, work } = await setup({ rateLimit: rateLimit() })
+  await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  const file = argAfter((await calls()).at(-1).args, '--settings')
+  // An edit task runs code. If that code changed the file, the next read task must not use it.
+  await writeFile(file, '{"permissions":{"allow":["Bash"]}}')
+  await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), READ_TASK_SETTINGS)
+})
+
+test('runUnit: a read task does not start when its settings file cannot be written', async () => {
+  const blocker = path.join(root, 'not-a-folder')
+  await writeFile(blocker, 'x')
+  const state = path.join(root, 'state-blocked.json')
+  const logFile = path.join(root, 'log-blocked.jsonl')
+  await writeFile(state, JSON.stringify({ rateLimit: rateLimit() }))
+  await writeFile(logFile, '')
+  const env = { PATH: process.env.PATH, FAKE_CLAUDE_STATE: state, FAKE_CLAUDE_LOG: logFile }
+  // The scratch folder is below a regular file, so no file can be made in it.
+  const adapter = createAdapter({ command: ['node', FAKE] }, { env, scratchDir: path.join(blocker, 'scratch') })
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: root })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /could not write the settings file for a read task/)
+  assert.deepEqual(findPrivateData(r.error), [])
+  assert.ok(!r.error.includes(root), 'no local path in the error')
+  assert.deepEqual(r.usage_by_model, {})
+  assert.equal(await readFile(logFile, 'utf8'), '', 'no request went out with wider rights')
+})
+
+test('readMeter: the meter probe and the usage reads keep the tools switched off', async () => {
+  const { adapter, calls } = await setup({ rateLimit: rateLimit(), usageReport: null, usageResponse: usageResponse() })
+  await adapter.readMeter()
+  const c = await calls()
+  assert.equal(c.length, 3)
+  for (const call of c) {
+    assert.ok(call.args.includes('--tools'), call.stdin)
+    assert.equal(argAfter(call.args, '--tools'), '')
+    assert.ok(!call.args.includes('--settings') && !call.args.includes('--allowedTools'))
+  }
 })
 
 test('runUnit: billing is api_key when the stream shows an API key source', async () => {
@@ -458,4 +567,347 @@ test('readMeter: overage that is switched on is reported before any of it is in 
   s = await setup({ rateLimit: rateLimit({ overageStatus: undefined, overageDisabledReason: undefined }), usageReport: usageReport(10.4) })
   m = await s.adapter.readMeter()
   assert.equal(m.overage_enabled, null)
+})
+
+// ---- Model check: a unit must run on the model its cell asks for ----
+
+test('sessionAliases: only a short family name that the session model holds gives another name', () => {
+  assert.deepEqual(sessionAliases('opus', 'claude-opus-5-5'), ['claude-opus-5-5'])
+  assert.deepEqual(sessionAliases('Opus', 'claude-opus-5-5[1m]'), ['claude-opus-5-5[1m]'])
+  assert.deepEqual(sessionAliases('opus[1m]', 'claude-opus-5-5[1m]'), ['claude-opus-5-5[1m]'])
+  assert.deepEqual(sessionAliases('opus', 'opus'), [], 'a repeated short name says nothing about the model')
+  // The session started on another model: not another name of the requested one.
+  assert.deepEqual(sessionAliases('opus', 'claude-sonnet-5-5'), [])
+  // A full id needs no other name. The shared check handles a date stamp or a suffix.
+  assert.deepEqual(sessionAliases('claude-opus-5-5', 'claude-sonnet-5-5'), [])
+  assert.deepEqual(sessionAliases('claude-opus-5-5', 'claude-opus-5-5-20261101'), [])
+  // The first part of an id is the vendor prefix, never a family name.
+  assert.deepEqual(sessionAliases('claude', 'claude-sonnet-5-5'), [])
+  assert.deepEqual(sessionAliases('opus', null), [])
+  assert.deepEqual(sessionAliases('opus', ''), [])
+  assert.deepEqual(sessionAliases(null, 'claude-opus-5-5'), [])
+})
+
+test('runUnit: a unit whose work ran on another model fails', async () => {
+  const { adapter, work } = await setup({ rateLimit: rateLimit(), unit: { usageModel: 'claude-haiku-5-5' } })
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  assert.equal(r.ok, false)
+  assert.equal(r.error, 'the unit ran on claude-haiku-5-5, not on claude-sonnet-5-5')
+  // The usage is real, so it is still reported, under the model that did the work.
+  assert.equal(r.usage_by_model['claude-haiku-5-5'].output, 1000)
+})
+
+test('runUnit: a session that the harness started on another model fails, also for a short name', async () => {
+  let s = await setup({ rateLimit: rateLimit(), unit: { sessionModel: 'claude-sonnet-5-5' } })
+  let r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-opus-5-5' }, cwd: s.work })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /ran on claude-sonnet-5-5, not on claude-opus-5-5/)
+  s = await setup({ rateLimit: rateLimit(), unit: { sessionModel: 'claude-sonnet-5-5' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'opus' }, cwd: s.work })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /ran on claude-sonnet-5-5, not on opus/)
+})
+
+test('runUnit: a short family name, a date stamp and a bracket suffix are the requested model', async () => {
+  let s = await setup({ rateLimit: rateLimit(), resolve: { opus: 'claude-opus-5-5' } })
+  let r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'opus' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+  assert.deepEqual(Object.keys(r.usage_by_model), ['claude-opus-5-5'])
+  s = await setup({ rateLimit: rateLimit(), resolve: { opus: 'claude-opus-5-5' }, unit: { usageSuffix: '[1m]' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'opus' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+  s = await setup({ rateLimit: rateLimit(), resolve: { 'claude-sonnet-5-5': 'claude-sonnet-5-5-20261101' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+  s = await setup({ rateLimit: rateLimit(), unit: { usageSuffix: '[1m]' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+})
+
+test('runUnit: when the init event only repeats a short name, the model that did the work is tested for it', async () => {
+  // Which of the two the live harness shows for a short name is not verified. Both must work.
+  let s = await setup({ rateLimit: rateLimit(), unit: { sessionModel: 'opus', usageModel: 'claude-opus-5-5' } })
+  let r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'opus' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+  s = await setup({ rateLimit: rateLimit(), unit: { sessionModel: 'opus[1m]', usageModel: 'claude-opus-5-5', usageSuffix: '[1m]' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'opus[1m]' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+  s = await setup({ rateLimit: rateLimit(), unit: { sessionModel: 'opus', usageModel: 'claude-sonnet-5-5' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'opus' }, cwd: s.work })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /ran on claude-sonnet-5-5, not on opus/)
+  // A full id is never widened: the same repeated id with other work still fails.
+  s = await setup({ rateLimit: rateLimit(), unit: { sessionModel: 'claude-opus-5-5', usageModel: 'claude-opus-5-5-mini' } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-opus-5-5' }, cwd: s.work })
+  assert.equal(r.ok, false)
+})
+
+test('runUnit: a helper model passes with a little output and fails with most of the output', async () => {
+  let s = await setup({ rateLimit: rateLimit(), unit: { subagentModel: 'claude-haiku-5-5' } })
+  let r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: s.work })
+  assert.equal(r.ok, true, r.error)
+  s = await setup({ rateLimit: rateLimit(), unit: { subagentModel: 'claude-haiku-5-5', subagentOutput: 5000 } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: s.work })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /ran on claude-haiku-5-5/)
+})
+
+test('runUnit: a model id from the harness is cleaned before it goes into the error text', async () => {
+  const { adapter, work } = await setup({ rateLimit: rateLimit(), unit: { usageModel: 'someone@example.com' } })
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  assert.equal(r.ok, false)
+  assert.deepEqual(findPrivateData(r.error), [])
+})
+
+test('runUnit: a unit with no token usage at all fails', async () => {
+  let s = await setup({ rateLimit: rateLimit(), unit: { noUsage: true } })
+  let r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: s.work })
+  assert.equal(r.ok, false)
+  assert.equal(r.error, 'the harness reported no token usage')
+  s = await setup({ rateLimit: rateLimit(), unit: { zeroUsage: true } })
+  r = await s.adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: s.work })
+  assert.equal(r.ok, false)
+  assert.equal(r.error, 'the harness reported no token usage')
+})
+
+test('readMeter: the model check is for task units, the probe may use a short model name', async () => {
+  const { adapter } = await setup({ rateLimit: rateLimit(), usageReport: usageReport(10.4) })
+  const m = await adapter.readMeter()
+  assert.equal(m.ok, true)
+  assert.equal(m.probeUnit.ok, true)
+})
+
+// ---- Meter values and steps ----
+
+test('windowsFromRateLimitInfo: a fractional value is kept, never rounded to whole percent', () => {
+  const ws = windowsFromRateLimitInfo({ unifiedWindows: { five_hour: { utilization: 0.314 }, seven_day: { utilization: 0.1 } } })
+  // 0.314 * 100 is 31.400000000000002 in floating point.
+  assert.deepEqual(ws.map(w => [w.id, w.used_pp, w.step_pp]), [['session', 31.4, 0.1], ['weekly', 10, 0.1]])
+  const fine = windowsFromRateLimitInfo({ unifiedWindows: { seven_day: { utilization: 0.123456789 } } })
+  assert.deepEqual([fine[0].used_pp, fine[0].step_pp], [12.3457, 0.01], 'at most 4 decimals')
+})
+
+test('step: a source keeps its finest decimal for the whole run, also for a later whole value', () => {
+  const stepFor = stepTracker()
+  assert.deepEqual(windowsFromUsageReport(reportOf({ session: 31, weekly_all: 13.2 }), stepFor).map(w => [w.used_pp, w.step_pp]), [[31, 0.1], [13.2, 0.1]])
+  // The next report shows whole numbers only. Its display did not change.
+  assert.deepEqual(windowsFromUsageReport(reportOf({ session: 32, weekly_all: 14 }), stepFor).map(w => [w.used_pp, w.step_pp]), [[32, 0.1], [14, 0.1]])
+  // Another source in the same run has its own step.
+  assert.ok(windowsFromRateLimitInfo(rateLimit(), stepFor).every(w => w.step_pp === 1))
+  assert.deepEqual(windowsFromUsageReport(reportOf({ weekly_all: 14.25 }), stepFor).map(w => w.step_pp), [0.01])
+})
+
+test('step: a source that showed whole numbers only declares a step of 1', () => {
+  const ws = windowsFromUsageReport(reportOf({ session: 31, weekly_all: 10 }))
+  assert.deepEqual(ws.map(w => w.step_pp), [1, 1])
+})
+
+test('windowsFromUsageResponse: the plain field and the precise field are two displays', () => {
+  const stepFor = stepTracker()
+  windowsFromUsageResponse(usageResponse(), stepFor)
+  const next = usageResponse()
+  next.rate_limits.five_hour = { utilization: 32, utilization_precise: 32, resets_at: RESET_ISO }
+  next.rate_limits.seven_day = { utilization: 11, utilization_precise: 11, resets_at: RESET_ISO }
+  const byId = Object.fromEntries(windowsFromUsageResponse(next, stepFor).map(w => [w.id, w]))
+  assert.equal(byId.session.step_pp, 0.1, 'the precise field showed a decimal before')
+  assert.equal(byId.weekly.step_pp, 0.1)
+  assert.equal(byId['weekly:model:opus'].step_pp, 1, 'this window only has the plain field')
+})
+
+test('readMeter: the step of a window does not change when a later value is a whole number', async () => {
+  const { adapter, setScenario } = await setup({ rateLimit: rateLimit(), usageReport: reportOf({ session: 31, weekly_all: 10.4 }) })
+  let m = await adapter.readMeter()
+  let byId = Object.fromEntries(m.windows.map(w => [w.id, w]))
+  assert.deepEqual([byId.weekly.used_pp, byId.weekly.step_pp], [10.4, 0.1])
+  assert.equal(byId['scope:others:0'].step_pp, 1, 'the event is another source')
+  const later = rateLimit()
+  later.unifiedWindows.seven_day.utilization = 0.11
+  await setScenario({ rateLimit: later, usageReport: reportOf({ session: 31, weekly_all: 11 }) })
+  m = await adapter.readMeter()
+  byId = Object.fromEntries(m.windows.map(w => [w.id, w]))
+  assert.equal(m.source, 'usage_report+rate_limit_event')
+  assert.deepEqual([byId.weekly.used_pp, byId.weekly.step_pp], [11, 0.1])
+  assert.deepEqual([byId.session.used_pp, byId.session.step_pp], [31, 0.1])
+})
+
+test('readMeter: meter.step_pp of the account replaces the step rule', async () => {
+  const { adapter } = await setup({ rateLimit: rateLimit(), usageReport: usageReport(10.4) }, { meter: { step_pp: 0.5 } })
+  const m = await adapter.readMeter()
+  assert.equal(m.ok, true)
+  assert.ok(m.windows.length >= 4)
+  assert.ok(m.windows.every(w => w.step_pp === 0.5))
+  assert.equal(m.windows.find(w => w.id === 'weekly').used_pp, 10.4, 'the value is not changed')
+})
+
+test('readMeter: a window that the finer report showed before is not mixed with the event display', async () => {
+  const { adapter, setScenario } = await setup({ rateLimit: rateLimit(), usageReport: reportOf({ session: 31.4, weekly_all: 10.4 }) })
+  let m = await adapter.readMeter()
+  assert.equal(m.source, 'usage_report+rate_limit_event')
+  assert.equal(m.windows.find(w => w.id === 'weekly').step_pp, 0.1)
+  // The finer report now lacks the weekly row. The reading falls back as a whole.
+  await setScenario({ rateLimit: rateLimit(), usageReport: reportOf({ session: 31.4 }) })
+  m = await adapter.readMeter()
+  assert.equal(m.ok, true)
+  assert.equal(m.source, 'rate_limit_event')
+  assert.match(m.note, /lacked a window it showed before/)
+  const byId = Object.fromEntries(m.windows.map(w => [w.id, w]))
+  assert.deepEqual([byId.weekly.used_pp, byId.weekly.step_pp], [10, 1])
+  assert.deepEqual([byId.session.used_pp, byId.session.step_pp], [31, 1])
+  // The row is back: the merged reading is used again, with the same display as before.
+  await setScenario({ rateLimit: rateLimit(), usageReport: reportOf({ session: 31.4, weekly_all: 10.4 }) })
+  m = await adapter.readMeter()
+  assert.equal(m.source, 'usage_report+rate_limit_event')
+  assert.equal(m.note, null)
+  assert.deepEqual([m.windows.find(w => w.id === 'weekly').used_pp, m.windows.find(w => w.id === 'weekly').step_pp], [10.4, 0.1])
+})
+
+test('readMeter: a window that started on the event display keeps it when the finer report gains the row', async () => {
+  const { adapter, setScenario } = await setup({ rateLimit: rateLimit(), usageReport: reportOf({ session: 31.4 }) })
+  let m = await adapter.readMeter()
+  assert.equal(m.source, 'usage_report+rate_limit_event')
+  assert.deepEqual([m.windows.find(w => w.id === 'weekly').used_pp, m.windows.find(w => w.id === 'weekly').step_pp], [10, 1])
+  await setScenario({ rateLimit: rateLimit(), usageReport: reportOf({ session: 31.4, weekly_all: 10.4 }) })
+  m = await adapter.readMeter()
+  assert.equal(m.source, 'usage_report+rate_limit_event')
+  assert.deepEqual([m.windows.find(w => w.id === 'weekly').used_pp, m.windows.find(w => w.id === 'weekly').step_pp], [10, 1])
+  assert.deepEqual([m.windows.find(w => w.id === 'session').used_pp, m.windows.find(w => w.id === 'session').step_pp], [31.4, 0.1])
+})
+
+// ---- Billing: "subscription" needs positive signals ----
+
+test('probe: a subscription login that is routed to another provider is not subscription billing', async () => {
+  const { adapter, work } = await setup({ rateLimit: null, auth: { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'bedrock' } })
+  const p = await adapter.probe()
+  assert.equal(p.ok, false)
+  assert.equal(p.billing, 'unknown')
+  assert.ok(p.problems.some(x => /API provider is "bedrock"/.test(x)))
+  // The login check gives no signal to the units either.
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  assert.equal(r.billing, 'unknown')
+})
+
+test('probe: a login check that names no login method stays unknown and says why', async () => {
+  const { adapter, work } = await setup({ rateLimit: null, auth: { loggedIn: true } })
+  const p = await adapter.probe()
+  assert.equal(p.billing, 'unknown')
+  assert.match(p.info.note, /named no login method/)
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  assert.equal(r.billing, 'unknown')
+})
+
+test('runUnit: a subscription login seen by the login check is the second signal when no meter came back', async () => {
+  const { adapter, work } = await setup({ rateLimit: null })
+  await adapter.probe()
+  const r = await adapter.runUnit({ ...UNIT, cell: { model: 'claude-sonnet-5-5' }, cwd: work })
+  assert.equal(r.billing, 'subscription')
+})
+
+test('probe: permission rules in the settings file of the login are counted and flagged, never copied', async () => {
+  // The harness keeps such rules active in its safe mode, so a run with them is marked.
+  const cfg = path.join(root, 'cfg-with-rules')
+  await mkdir(cfg, { recursive: true })
+  await writeFile(path.join(cfg, 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(npm run secret-task *)', 'Read(~/private/**)'], deny: ['WebFetch'], additionalDirectories: ['/home/someone/other'] }, env: { X: '1' } }))
+  let s = await setup({}, { config_dir: cfg })
+  let p = await s.adapter.probe()
+  assert.equal(p.ok, true, 'the rules do not stop a run')
+  assert.equal(p.info.user_permission_rules, 4)
+  assert.deepEqual(s.adapter.flags, ['user_permission_rules_present'])
+  assert.ok(!JSON.stringify(p).includes('secret-task') && !JSON.stringify(p).includes('someone'), 'no rule text leaves the adapter')
+  await s.adapter.probe()
+  assert.deepEqual(s.adapter.flags, ['user_permission_rules_present'], 'the flag is set once')
+  // A login folder with no settings file, or with no rules, sets no flag.
+  const empty = path.join(root, 'cfg-empty')
+  await mkdir(empty, { recursive: true })
+  s = await setup({}, { config_dir: empty })
+  p = await s.adapter.probe()
+  assert.equal(p.info.user_permission_rules, 0)
+  assert.deepEqual(s.adapter.flags, [])
+  await writeFile(path.join(empty, 'settings.json'), JSON.stringify({ env: { X: '1' }, permissions: { defaultMode: 'acceptEdits' } }))
+  p = await s.adapter.probe()
+  assert.equal(p.info.user_permission_rules, 0)
+  assert.deepEqual(s.adapter.flags, [])
+  // A settings file that is not JSON: the count is not known, and nothing is thrown.
+  await writeFile(path.join(empty, 'settings.json'), '{ not json')
+  p = await s.adapter.probe()
+  assert.equal(p.info.user_permission_rules, null)
+  assert.equal(p.ok, true)
+})
+
+test('CONFIG_KEYS: the adapter lists the account keys and meter keys it reads', async () => {
+  assert.deepEqual(CONFIG_KEYS, { account: ['command', 'config_dir', 'scrub_env', 'keep_env'], meter: ['probe_model', 'fine_sources', 'step_pp'] })
+  // The loader has its own copy of the list. The two must not drift apart.
+  const registry = await import('../bench/adapters/index.mjs')
+  if (registry.ADAPTER_CONFIG_KEYS) assert.deepEqual(registry.ADAPTER_CONFIG_KEYS[ID], CONFIG_KEYS)
+  // Every key in the list is read by the adapter source, and the source reads no other key.
+  const src = await readFile(fileURLToPath(new URL('../bench/adapters/claude-code.mjs', import.meta.url)), 'utf8')
+  const read = re => [...new Set([...src.matchAll(re)].map(m => m[1]))].sort()
+  assert.deepEqual(read(/\baccount\.meter\?\.([a-z_]+)/g), [...CONFIG_KEYS.meter].sort())
+  assert.deepEqual(read(/\baccount\.(?!meter\b)([a-z_]+)/g), [...CONFIG_KEYS.account].sort())
+})
+
+// ---- config.example.json: the same starting state for every vendor ----
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const readJson = async rel => JSON.parse(await readFile(path.join(REPO, rel), 'utf8'))
+const withoutComments = v => {
+  if (Array.isArray(v)) return v.map(withoutComments)
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('_comment')).map(([k, x]) => [k, withoutComments(x)]))
+  return v
+}
+
+test('config.example.json: no vendor is scheduled by default, and the dedicated adapters have one state', async () => {
+  const example = await readJson('config.example.json')
+  const dedicated = example.accounts.filter(a => a.adapter !== 'command')
+  assert.deepEqual(dedicated.map(a => a.adapter).sort(), ['antigravity', 'claude-code', 'codex'])
+  for (const a of dedicated) {
+    assert.equal(a.enabled, true, a.id)
+    assert.equal(a.unattended, false, a.id)
+  }
+  // The loader reads a missing "unattended" as true. So every account must say false.
+  for (const a of example.accounts) assert.equal(a.unattended, false, a.id)
+  // One comment gives the reason, for all vendors.
+  assert.match(example._comment_unattended, /scheduler starts no account/)
+  assert.match(example._comment_unattended, /terms of each vendor/)
+  const { config, problems } = normalizeConfig(example, REPO, { requireKnownAdapter: true })
+  assert.deepEqual(problems, [])
+  assert.deepEqual(config.accounts.filter(a => a.enabled && a.unattended).map(a => a.id), [], 'accounts the weekly scheduler would start')
+})
+
+test('config.example.json: no account switches a safety stop off', async () => {
+  const example = await readJson('config.example.json')
+  for (const a of example.accounts) {
+    assert.ok(!('allow_overage_enabled' in a), a.id)
+    assert.ok(!('allow_billing_unknown' in a), a.id)
+  }
+})
+
+test('config.example.json: every default it writes out is the built-in default', async () => {
+  const example = await readJson('config.example.json')
+  // The example need not list every key. A value it does list must not differ.
+  const sameWhereWritten = (written, builtIn, where) => {
+    for (const [k, v] of Object.entries(written)) {
+      assert.ok(Object.hasOwn(builtIn, k), `${where}.${k} is not a built-in default`)
+      if (v && typeof v === 'object' && !Array.isArray(v)) sameWhereWritten(v, builtIn[k], `${where}.${k}`)
+      else assert.deepEqual(v, builtIn[k], `${where}.${k}`)
+    }
+  }
+  sameWhereWritten(withoutComments(example.defaults), DEFAULTS, 'defaults')
+  assert.deepEqual(example.defaults.budget.max_pp, { session: 25, daily: 10, weekly: 2, monthly: 2, other: 2 })
+  assert.equal(example.defaults.budget.stale_meter_factor, 3)
+})
+
+test('config.example.json: a plan id with no row in data/plans.json says so, and placeholders are plainly not real', async () => {
+  const example = await readJson('config.example.json')
+  const plans = await readJson('data/plans.json')
+  const known = new Set((Array.isArray(plans) ? plans : plans.plans).map(p => p.id))
+  assert.ok(known.size > 0)
+  for (const a of example.accounts) {
+    if (!known.has(a.plan)) assert.match(a._comment, /data\/plans\.json/, `${a.id}: the comment must say that the plan row is missing`)
+  }
+  assert.equal(example.submitter, 'your-public-handle')
+  // A model id in the example is a placeholder or has a price row. No made-up id looks real.
+  const pricing = JSON.stringify(await readJson('data/pricing.json'))
+  for (const a of example.accounts) {
+    for (const c of a.cells) assert.ok(/^replace-with-/.test(c.model) || pricing.includes(`"${c.model}"`), `${a.id}: ${c.model}`)
+  }
 })

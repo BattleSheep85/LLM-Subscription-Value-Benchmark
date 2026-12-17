@@ -1,51 +1,91 @@
 // Adapter: OpenAI Codex command line (`codex exec`), on a ChatGPT plan login.
 //
+// Nothing here ran against the live service or on Windows. Tests use the fake in tests/fakes.
+//
 // Vendor-specific choices made here (each one belongs in docs/AUDIT.md as well):
 //
 //   Harness version   `codex --version` is recorded. Versions older than 0.178.0 (the stable
 //                     release the research was checked against) are refused. Flags are
-//                     chosen by version: `--effort` and `--no-subagents` are used only from
-//                     the first version where the research found them (0.180.0-alpha.2 and
-//                     0.179.0-alpha.5). Older versions get the same settings through the
-//                     config keys `-c model_reasoning_effort=...` and `-c agents.enabled=false`,
-//                     which exist in every checked version. A version that is newer than the
-//                     newest checked one is used, and probe() says so in `info`.
+//                     chosen by version: `--effort` is used only from the first version
+//                     where the research found it (0.180.0-alpha.2). Older versions get the
+//                     same setting through the config key `-c model_reasoning_effort=...`,
+//                     which exists in every checked version. A version that is newer than
+//                     the newest checked one is used, and probe() says so in `info`.
 //   Isolation         CODEX_HOME = the account's config_dir (one folder per account, holding
 //                     its own login). Every unit runs `codex exec --json` with
 //                     --ignore-user-config (no config.toml, profiles or MCP servers from the
 //                     folder), --skip-git-repo-check, -C <fresh work folder>, and these config
-//                     keys: approval_policy "never", web_search "disabled",
-//                     project_doc_max_bytes 0 (no AGENTS.md), agents.enabled false (no
-//                     sub-agents), memories.use_memories false, memories.generate_memories
-//                     false, features.memories false, check_for_update_on_startup false,
+//                     keys: approval_policy "never", project_doc_max_bytes 0 (no AGENTS.md),
+//                     memories.use_memories false, memories.generate_memories false,
+//                     features.memories false, check_for_update_on_startup false,
 //                     service_tier "default" (the harness drops this value, so no tier is
 //                     requested, which is what `codex exec` does with no setting), and
 //                     forced_login_method "chatgpt" (refuses an API-key login).
 //                     `--ephemeral` is NOT used: the session file is needed (see below).
-//   Rights            Read-only tasks run with `-s read-only`, edit tasks with
-//                     `-s workspace-write`. The harness has no per-command allow list, so an
-//                     edit task can run any shell command inside the work folder sandbox.
+//                     With `use_user_config: true` the unit runs without
+//                     --ignore-user-config, so the user's own configuration applies. The run
+//                     then carries the flag `user_config_used`.
+//   Tool set          Task units get the default tool set of the harness. No flag and no
+//                     config key removes a tool from a task unit: web search and sub-agents
+//                     stay as the harness sets them by default, and their descriptions count
+//                     as usage. Which tools the default set holds in each version is NOT
+//                     verified. The meter probe request is a meter reading device and not a
+//                     task, so it alone runs with web_search "disabled" and with sub-agents
+//                     off (`--no-subagents`, or `-c agents.enabled=false` on older versions).
+//                     Whether the tokens of a sub-agent are inside the `turn.completed.usage`
+//                     of the unit that started it is NOT verified. If they are not, a unit
+//                     that starts a sub-agent reports too few tokens.
+//   Rights            Limited with the permission mechanism of the harness only, which is
+//                     its sandbox. Read-only tasks run with `-s read-only`, edit tasks with
+//                     `-s workspace-write`, both with approval_policy "never". The harness
+//                     has no per-command allow list. So a read task can run commands that
+//                     only read, and an edit task can run any command inside the work folder
+//                     sandbox, not only `node --test`. With the default tool set, a task can
+//                     also use web search where the harness has it on by default.
 //   Prompt            Sent on stdin (`-` as the prompt argument).
 //   Meter source      In this order, configurable with meter.sources:
 //                     1. `app_server_rate_limits`: `codex app-server` over stdio, JSON-RPC
 //                        `initialize`, the `initialized` notification, then
 //                        `account/rateLimits/read`. No model request, so free of plan usage.
-//                        The harness types this value as a whole percent (i32, rounded from
-//                        its internal value), so step_pp is 1.
 //                     2. `rollout_token_count`: one very small `codex exec` request on
 //                        meter.probe_model (default: the first cell's model) at
 //                        meter.probe_effort (default "low"), then the last `token_count`
 //                        record of its session file under CODEX_HOME/sessions that carries
 //                        limit_id "codex" and a non-null window. This costs plan usage and is
-//                        recorded as a meter_probe unit. Values are rounded to whole percent
-//                        with the same rule the app-server uses, so both sources share one
-//                        display rule; a fractional raw value is mentioned in the note.
+//                        recorded as a meter_probe unit.
+//   Meter values      A value is passed on as the harness gave it, with float noise removed
+//                     (at most 4 decimals). It is never rounded to whole percent. The step
+//                     belongs to the source for the whole run (stepTracker in common.mjs):
+//                     - `app_server_rate_limits`: the harness types this value as a whole
+//                       percent (i32, rounded from its internal value). So this source has
+//                       the documented step 1. A fractional value from it would contradict
+//                       the type. The value is then kept as given and the reading gets a
+//                       note.
+//                     - `rollout_token_count`: the session file holds a float and no
+//                       documented precision. The step is the finest decimal place this
+//                       source has shown so far in the run: 1, 0.1 or 0.01.
+//                     `meter.step_pp` on the account replaces both. Whether the session file
+//                     value rounds or truncates is not known.
 //   Windows           Mapped by the window length the harness reports, never by slot
 //                     (primary / secondary): 300 min -> "session", 1440 -> "daily",
 //                     10080 -> "weekly", 43200 -> "monthly", within +/-5 % (the harness's own
-//                     label rule). Other lengths become "other:<minutes>m". Snapshots of other
+//                     label rule). A window with another length becomes "other:<minutes>m",
+//                     and a window with no length becomes "other:<slot>". Both have kind
+//                     "other", so the budget for that kind applies. This is never silent:
+//                     probe() lists it as a problem that names the length it saw (it does
+//                     not stop the run), each reading names it in its note, and the run
+//                     carries the flag `meter_window_length_unknown`. Snapshots of other
 //                     limit families (limit id not "codex") get the id "<kind>:<limit id>" and
 //                     a scope. The "codex" weekly window is marked primary.
+//   Model check       A task unit fails when the model that produced most of its output
+//                     tokens is not the model the cell asked for (substitutedModel in
+//                     common.mjs, the same code as in every adapter). The harness reports
+//                     no split by model, so all tokens of a unit go to one model: the
+//                     target of a "model rerouted" notice when the harness printed one,
+//                     else the model in the session file, else the model of the cell. A
+//                     reroute notice whose target cannot be read fails the unit too. A task
+//                     unit with no token usage at all also fails. The meter probe is not a
+//                     task unit, so neither rule applies to it.
 //   Token mapping     Source: `turn.completed.usage` of `codex exec --json`, summed over turns.
 //                     The harness takes these from the Responses API usage object:
 //                     input_tokens = usage.input_tokens, cached_input_tokens =
@@ -53,12 +93,12 @@
 //                     input_tokens_details.cache_write_tokens, output_tokens =
 //                     usage.output_tokens, reasoning_output_tokens =
 //                     output_tokens_details.reasoning_tokens (codex-rs/codex-api/src/sse/
-//                     responses.rs; `non_cached_input() = input_tokens - cached_input_tokens`
+//                     responses.rs, and `non_cached_input() = input_tokens - cached_input_tokens`
 //                     in codex-rs/protocol/src/protocol.rs). So cached input is INSIDE
 //                     input_tokens and reasoning is INSIDE output_tokens. Mapping:
 //                       cache_read     = cached_input_tokens
 //                       cache_write_5m = cache_write_input_tokens (assumed inside input, as a
-//                                        detail of it; the cache lifetime is not reported,
+//                                        detail of it. The cache lifetime is not reported,
 //                                        so it goes to the short-lived class)
 //                       input          = input_tokens - cached - cache_write (not below 0)
 //                       output         = output_tokens
@@ -77,11 +117,19 @@
 //                     balance. A drop in the balance during the run is reported as overage.
 //                     A drop in the count of usage-reset credits is noted, because a redeemed
 //                     reset breaks a before/after comparison.
+//   Paid overage      Every reading reports `overage_enabled` from the credits fields of the
+//                     same snapshot: true when the credits are unlimited, when the balance
+//                     is above zero, or when the harness says the account has credits and
+//                     gives no balance. False when the snapshot shows no credits to spend.
+//                     Null when the snapshot has no credits object. The runner does not
+//                     start a run while this is true, unless the account allows it. That
+//                     such credits are spent with no question once a limit is reached is
+//                     NOT verified. The rule takes the careful reading.
 //   Environment       CODEX_API_KEY, CODEX_ACCESS_TOKEN and OPENAI_API_KEY are removed (the
 //                     first one would bill an API key, or with forced_login_method set, make
 //                     the harness delete the saved login). OPENAI_BASE_URL, OPENAI_ORG_ID,
 //                     OPENAI_ORGANIZATION, OPENAI_PROJECT and AZURE_OPENAI_API_KEY are removed
-//                     as a precaution; the research did not establish that this harness reads
+//                     as a precaution. The research did not establish that this harness reads
 //                     them. CODEX_HOME is set to config_dir when one is configured.
 //   Privacy           The app-server answers carry an account id and an e-mail address, and
 //                     session files carry account ids. Only numbers, window lengths, limit ids,
@@ -95,12 +143,26 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { existsSync, statSync } from 'node:fs'
 import { runCommand, buildEnv, parseJsonLines, killTree } from '../proc.mjs'
 import { emptyUsage } from '../../shared/cost.mjs'
-import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub } from './common.mjs'
+import { toIso, slug, makeWindow, round, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel } from './common.mjs'
 
 export const ID = 'codex'
 export const VENDOR = 'openai'
 
+// Account keys and meter keys that only this adapter reads. The configuration loader
+// refuses a key it does not know. The loader reads its copy of this list from
+// ADAPTER_CONFIG_KEYS in index.mjs. The two lists must be the same (a test compares them).
+export const CONFIG_KEYS = {
+  account: ['command', 'config_dir', 'scrub_env', 'keep_env', 'use_user_config', 'expect_plan_type'],
+  meter: ['sources', 'probe_model', 'probe_effort', 'step_pp'],
+}
+
 const PROBE_PROMPT = 'Reply with the single word OK.'
+
+// Names of the two meter sources, as recorded with each reading.
+export const SOURCE_APP_SERVER = 'app_server_rate_limits'
+export const SOURCE_ROLLOUT = 'rollout_token_count'
+// A source whose step the harness documents. See "Meter values" in the header.
+const DOCUMENTED_STEP = { [SOURCE_APP_SERVER]: 1 }
 
 // Oldest and newest versions the research checked. Older is refused, newer is noted.
 export const MIN_VERSION = '0.178.0'
@@ -119,10 +181,9 @@ const ENV_REMOVE = [
 // Variables that move billing away from the saved ChatGPT login if they reach the harness.
 const BILLING_ENV = ['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN']
 
-// Config keys passed on every `codex exec`. Values are TOML.
+// Config keys passed on every `codex exec`. Values are TOML. None of them removes a tool.
 const CONFIG_OVERRIDES = [
   'approval_policy="never"',
-  'web_search="disabled"',
   'project_doc_max_bytes=0',
   'memories.use_memories=false',
   'memories.generate_memories=false',
@@ -131,6 +192,9 @@ const CONFIG_OVERRIDES = [
   'service_tier="default"',
   'forced_login_method="chatgpt"',
 ]
+// Config keys for the meter probe request only. It is a meter reading device and not a
+// task, so it may run with tools switched off. See "Tool set" in the header.
+const PROBE_OVERRIDES = ['web_search="disabled"']
 
 const WINDOW_LENGTHS = [
   { mins: 300, id: 'session', kind: 'session' },
@@ -202,47 +266,77 @@ function windowByLength(mins) {
   return { id: `other:${Math.round(mins)}m`, kind: 'other' }
 }
 
+// The window length as the harness gave it, for a message. Only a number is repeated.
+function lengthSeen(mins) {
+  return typeof mins === 'number' && Number.isFinite(mins) ? `a length of ${round(mins, 2)} minutes` : 'no length'
+}
+
 function pick(o, ...keys) {
   for (const k of keys) if (o && o[k] !== undefined) return o[k]
   return undefined
 }
 
 /**
+ * The step rule of one run: one stepTracker per meter source, because one of the two
+ * sources has a documented step and the other has none. `configured` is meter.step_pp of
+ * the account and replaces both. See "Meter values" in the header.
+ * @returns {(source: string, value: number) => number}
+ */
+export function stepRule(configured = null) {
+  const bySource = new Map()
+  return function stepFor(source, value) {
+    if (!bySource.has(source)) bySource.set(source, stepTracker({ documented: DOCUMENTED_STEP[source] ?? null, configured }))
+    return bySource.get(source)(source, value)
+  }
+}
+
+/**
  * Windows from one rate-limit snapshot. Accepts the app-server shape (camelCase) and the
  * session file shape (snake_case).
- * @returns {{windows: object[], fractional: boolean}}
+ *
+ * `unknown` lists the windows whose length is missing or is not one of the known lengths.
+ * They have kind "other". The caller must report them: they are never passed on in silence.
+ * `fractional` is true when a value is not a whole number.
+ *
+ * @param {object} snap
+ * @param {{limitId?: string, source?: string, stepFor?: Function}} [opts]  `stepFor` is the
+ *   step rule of the run. Without it the step comes from this one snapshot.
+ * @returns {{windows: object[], fractional: boolean, unknown: {id: string, seen: string}[]}}
  */
-export function windowsFromSnapshot(snap, { limitId = DEFAULT_LIMIT_ID } = {}) {
-  const out = []
+export function windowsFromSnapshot(snap, { limitId = DEFAULT_LIMIT_ID, source = SOURCE_ROLLOUT, stepFor = stepRule() } = {}) {
+  const rows = []
+  const unknown = []
   let fractional = false
-  if (!snap || typeof snap !== 'object') return { windows: out, fractional }
+  if (!snap || typeof snap !== 'object') return { windows: [], fractional, unknown }
   const isDefault = limitId === DEFAULT_LIMIT_ID
   const scope = isDefault ? null : slug(limitId)
   for (const slot of ['primary', 'secondary']) {
     const w = snap[slot]
     if (!w || typeof w !== 'object') continue
-    const used = pick(w, 'usedPercent', 'used_percent')
-    if (typeof used !== 'number' || !Number.isFinite(used)) continue
+    const raw = pick(w, 'usedPercent', 'used_percent')
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) continue
+    // The value as the harness gave it. It is not rounded to whole percent.
+    const used = meterValue(raw)
     const mins = pick(w, 'windowDurationMins', 'window_minutes')
     const base = windowByLength(typeof mins === 'number' ? mins : NaN) ?? { id: `other:${slot}`, kind: 'other' }
     if (!Number.isInteger(used)) fractional = true
     let id = isDefault ? base.id : `${base.id}:${scope}`
-    if (out.some(x => x.id === id)) id = `${id}:${slot}`
-    out.push(
-      makeWindow({
-        id,
-        kind: base.kind,
-        // The app-server rounds half away from zero; the same rule is applied here so that
-        // both sources report on one display rule.
-        used_pp: Math.sign(used) * Math.round(Math.abs(used)),
-        step_pp: 1,
-        resets_at: toIso(pick(w, 'resetsAt', 'resets_at')),
-        scope,
-        primary: isDefault && base.kind === 'weekly' ? true : null,
-      }),
-    )
+    if (rows.some(x => x.id === id)) id = `${id}:${slot}`
+    if (base.kind === 'other') unknown.push({ id, seen: lengthSeen(mins) })
+    rows.push({
+      id,
+      kind: base.kind,
+      used_pp: used,
+      resets_at: toIso(pick(w, 'resetsAt', 'resets_at')),
+      scope,
+      primary: isDefault && base.kind === 'weekly' ? true : null,
+    })
   }
-  return { windows: out, fractional }
+  // The step belongs to the source. Every value of this snapshot is shown to the rule
+  // first, so all its windows carry the same step.
+  let step = null
+  for (const r of rows) step = stepFor(source, r.used_pp)
+  return { windows: rows.map(r => makeWindow({ ...r, step_pp: step })), fractional, unknown }
 }
 
 function creditsOf(snap) {
@@ -257,6 +351,19 @@ function creditsOf(snap) {
   }
 }
 
+/**
+ * Can paid credits start to pay for usage on this account? From the credits fields of a
+ * rate-limit snapshot (the output of creditsOf). See "Paid overage" in the header.
+ * @returns {boolean|null}  null when the snapshot has no credits object
+ */
+export function overageEnabledFrom(credits) {
+  if (!credits) return null
+  if (credits.unlimited) return true
+  if (credits.balance != null) return credits.balance > 0
+  // The harness says there are credits and gives no balance: take it that some can be spent.
+  return credits.has === true
+}
+
 function reachedType(snap) {
   const r = pick(snap ?? {}, 'rateLimitReachedType', 'rate_limit_reached_type')
   if (r == null) return null
@@ -266,9 +373,12 @@ function reachedType(snap) {
 /**
  * Windows from an app-server `account/rateLimits/read` result. Account ids and the upsell
  * text in the result are never read.
+ * @param {object} result
+ * @param {Function} [stepFor]  the step rule of the run (stepRule)
  */
-export function windowsFromRateLimitsResult(result) {
+export function windowsFromRateLimitsResult(result, stepFor = stepRule()) {
   const windows = []
+  const unknown = []
   let fractional = false
   const byId = result?.rateLimitsByLimitId && typeof result.rateLimitsByLimitId === 'object' ? result.rateLimitsByLimitId : null
   const snaps = []
@@ -287,15 +397,21 @@ export function windowsFromRateLimitsResult(result) {
   for (const { limitId, snap } of snaps) {
     if (!SAFE_TOKEN_RE.test(limitId)) continue
     if (limitId === DEFAULT_LIMIT_ID) codexSnap = snap
-    const r = windowsFromSnapshot(snap, { limitId })
+    const r = windowsFromSnapshot(snap, { limitId, source: SOURCE_APP_SERVER, stepFor })
     fractional = fractional || r.fractional
-    for (const w of r.windows) if (!windows.some(x => x.id === w.id)) windows.push(w)
+    for (const w of r.windows) {
+      if (windows.some(x => x.id === w.id)) continue
+      windows.push(w)
+      const u = r.unknown.find(x => x.id === w.id)
+      if (u) unknown.push(u)
+    }
   }
   const plan = codexSnap?.planType
   const resetCount = result?.rateLimitResetCredits?.availableCount
   return {
     windows,
     fractional,
+    unknown,
     credits: creditsOf(codexSnap),
     reached: reachedType(codexSnap),
     plan_type: typeof plan === 'string' && SAFE_TOKEN_RE.test(plan) ? plan : null,
@@ -363,6 +479,21 @@ export function readExecEvents(events) {
 }
 
 /**
+ * The model a "model rerouted: <from> -> <to> (<reason>)" notice names as the new model,
+ * or null when the text has no model id this adapter can read. The form of the notice
+ * comes from the research notes. It did not run against the live service.
+ */
+export function rerouteTarget(text) {
+  const m = /model rerouted:?\s*\S+\s*(?:->|→|to)\s*([^\s,;()]+)/i.exec(String(text ?? ''))
+  const id = m ? m[1].replace(/[.:]+$/, '') : null
+  return id && SAFE_TOKEN_RE.test(id) ? id : null
+}
+
+function hasTokens(byModel) {
+  return Object.values(byModel).some(u => u.input + u.cache_read + u.cache_write_5m + u.cache_write_1h + u.output > 0)
+}
+
+/**
  * What a session (rollout) file says: per-response usage, model, effort, and the last
  * rate-limit snapshot of the default limit family.
  */
@@ -390,7 +521,7 @@ export function summarizeRollout(text) {
     if (r.type !== 'event_msg' || p.type !== 'token_count') continue
     const info = p.info
     if (info && info.last_token_usage) {
-      // The same totals can be written more than once; count a response only when the
+      // The same totals can be written more than once. A response counts only when the
       // running total changed.
       const key = JSON.stringify(info.total_token_usage ?? info.last_token_usage)
       if (key !== prevKey) {
@@ -463,12 +594,29 @@ export function createAdapter(account, ctx = {}) {
   const probeModel = meterCfg.probe_model ?? account.cells?.[0]?.model ?? null
   const probeEffort = meterCfg.probe_effort === undefined ? 'low' : meterCfg.probe_effort
   const useUserConfig = account.use_user_config === true
+  // One step rule for the whole run, keyed by meter source. See "Meter values" in the header.
+  const stepFor = stepRule(meterCfg.step_pp ?? null)
+  // Flags for the whole run. The runner copies them into the result.
+  const flags = []
+  const addFlag = f => {
+    if (!flags.includes(f)) flags.push(f)
+  }
+  if (useUserConfig) addFlag('user_config_used')
 
   let version = null
   let probeBilling = 'unknown'
   const ownThreads = new Set()
   let lastBalance = null
   let lastResetCredits = null
+
+  // A window whose length the adapter does not know has kind "other". It is reported in
+  // three places: as a problem of the login check, in the note of each reading, and as a
+  // run flag. `unknown` is the list from windowsFromSnapshot.
+  function unknownLengthText(unknown) {
+    if (!unknown?.length) return null
+    addFlag('meter_window_length_unknown')
+    return `window length not known: ${unknown.map(u => `${u.id} (${u.seen})`).join(', ')}`
+  }
 
   const run = (args, opts) => runCommand(cmd, [...pre, ...args], { env, ...opts })
 
@@ -536,8 +684,13 @@ export function createAdapter(account, ctx = {}) {
   }
 
   async function probe() {
+    // `problems` stop a run. `remarks` are problems the owner must see that do not stop it.
+    // They are returned after the others, because the runner gives the first problem as
+    // the reason when it does not start.
     const problems = []
-    const info = { env_scrubbed: scrubEnv, env_removed: built.removed.length, codex_home_isolated: Boolean(account.config_dir) }
+    const remarks = []
+    const mention = text => remarks.push(text)
+    const info = { env_scrubbed: scrubEnv, env_removed: built.removed.length, codex_home_isolated: Boolean(account.config_dir), user_config: useUserConfig ? 'used' : 'ignored' }
     const v = await run(['--version'], { timeoutMs: 30_000 })
     if (v.spawnError || v.code !== 0) {
       return { ok: false, version: null, billing: 'unknown', problems: [`cannot run the codex command (${describeFailure(v)})`], info }
@@ -546,6 +699,7 @@ export function createAdapter(account, ctx = {}) {
     if (!version) problems.push('could not read the codex version')
     else if (compareVersions(version, MIN_VERSION) < 0) problems.push(`codex ${version} is older than ${MIN_VERSION}, the oldest version this adapter was checked against`)
     else if (compareVersions(version, NEWEST_CHECKED_VERSION) > 0) info.note = `codex ${version} is newer than the newest version checked (${NEWEST_CHECKED_VERSION})`
+    // `subagents` is the switch of the meter probe request only. Task units keep the default.
     info.flags = { effort: hasFlag(version, '--effort') ? '--effort' : '-c model_reasoning_effort', subagents: hasFlag(version, '--no-subagents') ? '--no-subagents' : '-c agents.enabled' }
 
     if (account.config_dir && !(existsSync(account.config_dir) && statSync(account.config_dir).isDirectory())) {
@@ -595,9 +749,16 @@ export function createAdapter(account, ctx = {}) {
           problems.push('the harness says ChatGPT authentication is required to read rate limits (API key login?)')
         }
       } else if (rl?.result) {
-        const parsed = windowsFromRateLimitsResult(rl.result)
+        const parsed = windowsFromRateLimitsResult(rl.result, stepFor)
         meterOk = parsed.windows.length > 0
+        info.meter_windows = parsed.windows.map(w => w.id)
         if (!info.plan_type && parsed.plan_type) info.plan_type = parsed.plan_type
+        // Never in silence: a window with a missing or unknown length gets kind "other".
+        if (unknownLengthText(parsed.unknown)) {
+          for (const u of parsed.unknown) {
+            mention(`the harness reports a plan window with ${u.seen}, which is not a length this adapter knows (${WINDOW_LENGTHS.map(w => w.mins).join(', ')} minutes): it is recorded as "${u.id}" with kind "other", and the budget for that kind applies`)
+          }
+        }
       }
     }
     info.account_type = accountType
@@ -610,11 +771,13 @@ export function createAdapter(account, ctx = {}) {
 
     if (billing === 'unknown' && !billingEnv.length && loginMethod === 'chatgpt' && accountType === 'chatgpt' && meterOk) billing = 'subscription'
     probeBilling = billing
-    if (!scrubEnv) problems.push('scrub_env is false: API key and override variables are passed through (results are flagged)')
-    return { ok: problems.filter(p => !p.startsWith('scrub_env')).length === 0, version, billing, problems, info }
+    if (useUserConfig) mention('use_user_config is true: the configuration of the user applies to every task (results are flagged)')
+    if (!scrubEnv) mention('scrub_env is false: API key and override variables are passed through (results are flagged)')
+    return { ok: problems.length === 0, version, billing, problems: [...problems, ...remarks], info }
   }
 
-  function execArgs({ model, effort, sandbox, cwd }) {
+  // `probe` is true for the meter probe request, which alone runs with tools switched off.
+  function execArgs({ model, effort, sandbox, cwd, probe = false }) {
     if (typeof model !== 'string' || !SAFE_TOKEN_RE.test(model)) throw new Error(`model name "${String(model).slice(0, 40)}" is not accepted`)
     if (effort != null && !SAFE_TOKEN_RE.test(effort)) throw new Error(`effort "${String(effort).slice(0, 40)}" is not accepted`)
     const args = ['exec', '--json', '--skip-git-repo-check']
@@ -624,17 +787,21 @@ export function createAdapter(account, ctx = {}) {
       if (hasFlag(version, '--effort')) args.push('--effort', effort)
       else args.push('-c', `model_reasoning_effort="${effort}"`)
     }
-    if (hasFlag(version, '--no-subagents')) args.push('--no-subagents')
-    else args.push('-c', 'agents.enabled=false')
+    if (probe) {
+      if (hasFlag(version, '--no-subagents')) args.push('--no-subagents')
+      else args.push('-c', 'agents.enabled=false')
+      for (const c of PROBE_OVERRIDES) args.push('-c', c)
+    }
     for (const c of CONFIG_OVERRIDES) args.push('-c', c)
     args.push('-')
     return args
   }
 
-  async function runModel({ prompt, model, effort, sandbox, cwd, timeoutMs }) {
+  // One model request. `role` is "task" for a task unit and "probe" for the meter probe.
+  async function runModel({ prompt, model, effort, sandbox, cwd, timeoutMs, role }) {
     let args
     try {
-      args = execArgs({ model, effort, sandbox, cwd })
+      args = execArgs({ model, effort, sandbox, cwd, probe: role === 'probe' })
     } catch (e) {
       return { ok: false, usage_by_model: {}, turns: null, reported_cost_usd: null, billing: 'unknown', overage: null, limited: false, effort_effective: null, cache_ttl: null, error: clip(e.message), duration_ms: 0, rollout: null }
     }
@@ -650,7 +817,10 @@ export function createAdapter(account, ctx = {}) {
         ro = null
       }
     }
-    const usedModel = ro?.model ?? model
+    // The model the harness says the work ran on. It reports no split by model, so all
+    // tokens of the unit go to this one. See "Model check" in the header.
+    const rerouted = rerouteTarget(ex.reroute)
+    const usedModel = rerouted ?? ro?.model ?? model
     let usage = null
     if (ex.usage) usage = normalizeUsage(ex.usage)
     else if (ro?.usage) usage = normalizeUsage(ro.usage)
@@ -674,12 +844,17 @@ export function createAdapter(account, ctx = {}) {
 
     let error = null
     if (r.spawnError || r.timedOut) error = describeFailure(r)
-    else if (ex.reroute) error = clip(`harness rerouted the model: ${scrub(ex.reroute)}`)
     else if (r.code !== 0) error = describeFailure(r, ex.errors.length ? `(${scrub(ex.errors[ex.errors.length - 1])})` : '')
     else if (ex.failed) error = clip(`turn failed: ${scrub(ex.errors[ex.errors.length - 1] ?? 'unknown')}`)
     else if (!ex.completed) error = 'no turn.completed event in the output'
-    else if (!usage) error = 'the harness reported no token usage'
-    if (!error && ro?.model && ro.model !== model) error = clip(`the session ran on ${ro.model}, not on ${model}`)
+    else if (role !== 'probe') {
+      // Two rules that every adapter applies to a task unit in the same way.
+      const other = substitutedModel(model, usageByModel)
+      if (!hasTokens(usageByModel)) error = 'the harness reported no token usage'
+      else if (other) error = clip(`the unit ran on ${scrub(other)}, not on ${model}`)
+      // The harness said it changed the model and the notice names none that can be read.
+      else if (ex.reroute && !rerouted) error = clip(`the harness rerouted the model: ${scrub(ex.reroute)}`)
+    }
     return {
       ok: !error,
       usage_by_model: usageByModel,
@@ -705,15 +880,15 @@ export function createAdapter(account, ctx = {}) {
       const msg = String(resp.error.message ?? 'error')
       return { error: clip(`account/rateLimits/read failed: ${scrub(msg)}`), apiKey: /chatgpt authentication required/i.test(msg) }
     }
-    const parsed = windowsFromRateLimitsResult(resp?.result)
+    const parsed = windowsFromRateLimitsResult(resp?.result, stepFor)
     if (!parsed.windows.length) return { error: 'account/rateLimits/read returned no window' }
-    return { ...parsed, source: 'app_server_rate_limits', free: true }
+    return { ...parsed, source: SOURCE_APP_SERVER, free: true }
   }
 
   async function fromRolloutProbe() {
     if (!probeModel) return { error: 'no probe model configured (meter.probe_model)' }
     const cwd = ctx.scratchDir ?? os.tmpdir()
-    const p = await runModel({ prompt: PROBE_PROMPT, model: probeModel, effort: probeEffort, sandbox: 'read-only', cwd, timeoutMs: 120_000 })
+    const p = await runModel({ prompt: PROBE_PROMPT, model: probeModel, effort: probeEffort, sandbox: 'read-only', cwd, timeoutMs: 120_000, role: 'probe' })
     const probeUnit = {
       role: 'meter_probe',
       cell: { model: probeModel, effort: probeEffort ?? null },
@@ -730,9 +905,9 @@ export function createAdapter(account, ctx = {}) {
     }
     const snap = p.rollout?.snapshot
     if (!snap) return { error: p.error ?? 'the session file had no rate-limit snapshot for the default limit', probeUnit, limited: p.limited, overage: p.overage }
-    const r = windowsFromSnapshot(snap, { limitId: DEFAULT_LIMIT_ID })
+    const r = windowsFromSnapshot(snap, { limitId: DEFAULT_LIMIT_ID, source: SOURCE_ROLLOUT, stepFor })
     if (!r.windows.length) return { error: 'the rate-limit snapshot had no usable window', probeUnit }
-    return { windows: r.windows, fractional: r.fractional, credits: creditsOf(snap), reached: reachedType(snap), reset_credits: null, usage_allowed: null, source: 'rollout_token_count', free: false, probeUnit, unitOverage: p.overage }
+    return { windows: r.windows, fractional: r.fractional, unknown: r.unknown, credits: creditsOf(snap), reached: reachedType(snap), reset_credits: null, usage_allowed: null, source: SOURCE_ROLLOUT, free: false, probeUnit, unitOverage: p.overage }
   }
 
   async function readMeter() {
@@ -749,7 +924,11 @@ export function createAdapter(account, ctx = {}) {
       }
       const notes = []
       if (errors.length) notes.push(`fallback after ${errors.join('; ')}`)
-      if (m.fractional) notes.push('the harness reported a fractional percent; rounded to whole percent')
+      // The value is kept as given. A fraction is worth a note only where the harness
+      // documents whole percent.
+      if (m.fractional && DOCUMENTED_STEP[m.source] === 1) notes.push('the harness reported a fractional percent on a source that is documented as whole percent')
+      const lengths = unknownLengthText(m.unknown)
+      if (lengths) notes.push(lengths)
       // Purchased credits: a falling balance means usage went past the plan allowance.
       let overage = m.unitOverage ?? null
       const bal = m.credits?.balance
@@ -764,12 +943,12 @@ export function createAdapter(account, ctx = {}) {
       }
       const limited = Boolean(m.reached) || m.usage_allowed === false
       if (m.reached) notes.push(`limit reached: ${slug(m.reached)}`)
-      const out = { ok: true, windows: m.windows, source: m.source, free: m.free, overage, limited }
+      const out = { ok: true, windows: m.windows, source: m.source, free: m.free, overage, overage_enabled: overageEnabledFrom(m.credits), limited }
       if (probeUnit) out.probeUnit = probeUnit
       if (notes.length) out.note = clip(notes.join('; '), 300)
       return out
     }
-    const out = { ok: false, windows: [], source: 'none', free: false, overage: null, error: clip(errors.join('; ') || 'no meter source configured', 280) }
+    const out = { ok: false, windows: [], source: 'none', free: false, overage: null, overage_enabled: null, error: clip(errors.join('; ') || 'no meter source configured', 280) }
     if (probeUnit) out.probeUnit = probeUnit
     if (apiKey) out.billing = 'api_key'
     return out
@@ -783,6 +962,7 @@ export function createAdapter(account, ctx = {}) {
       sandbox: profile === 'edit' ? 'workspace-write' : 'read-only',
       cwd,
       timeoutMs,
+      role: 'task',
     })
     const { rollout, ...rest } = u
     return rest
@@ -823,5 +1003,5 @@ export function createAdapter(account, ctx = {}) {
     return { active: newest > cutoff, minutes_since_last: newest ? Math.round((Date.now() - newest) / 60_000) : null }
   }
 
-  return { id: ID, vendor: VENDOR, surface: 'cli', probe, readMeter, runUnit, localActivity, envScrubbed: scrubEnv, execArgs }
+  return { id: ID, vendor: VENDOR, surface: 'cli', probe, readMeter, runUnit, localActivity, envScrubbed: scrubEnv, execArgs, flags }
 }

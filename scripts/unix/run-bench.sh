@@ -5,6 +5,9 @@
 #
 # usage: scripts/unix/run-bench.sh [repository folder]
 # NODE_BIN may name the node program when cron's PATH does not include it.
+# The harness programs of the vendors are found through PATH. cron gives a job a short
+# PATH, so scripts/unix/install-cron.sh writes the PATH of the installing user into the
+# crontab line. A job that is set up in another way has to set PATH itself.
 
 REPO=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 BRANCH=${BENCH_BRANCH:-main}
@@ -18,6 +21,10 @@ LOG="logs/bench-$(date +%Y-%m-%d).log"
 say() { printf '[%s] %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*" >> "$LOG"; }
 
 say "start, user $(id -un), folder $REPO"
+if ! command -v "$NODE_BIN" >/dev/null 2>&1; then
+  say "node was not found (NODE_BIN=$NODE_BIN). Run scripts/unix/install-cron.sh again, or set NODE_BIN and PATH for this job."
+  exit 127
+fi
 current=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 if [ "$current" = "$BRANCH" ]; then
   git pull --ff-only origin "$BRANCH" >> "$LOG" 2>&1 || say "git pull failed. Running with the code already in the folder."

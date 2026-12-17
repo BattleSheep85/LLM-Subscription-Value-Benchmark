@@ -1,16 +1,40 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { analyzeResult, poolRuns, summarize, primaryWindow, bindingKind, PERIODS_PER_MONTH } from '../shared/analyze.mjs'
+import {
+  analyzeResult,
+  displayStep,
+  summarize,
+  poolSeries,
+  poolCellWindow,
+  seriesSegments,
+  suiteSize,
+  suiteOf,
+  mainWindow,
+  mainEstimate,
+  windowOfKind,
+  usable,
+  workUnitsOf,
+  PERIODS_PER_MONTH,
+  POOL_TARGET,
+  CHANGE_ODDS,
+  RUN_SPREAD,
+  WORK_WEIGHTS,
+} from '../shared/analyze.mjs'
 import { validateResult, SCHEMA_VERSION, PROTOCOL_VERSION } from '../shared/schema.mjs'
 import { emptyUsage } from '../shared/cost.mjs'
 
-// Every test model costs $1 per million input tokens, so a unit of `usd` dollars is
-// usd * 1e6 input tokens and the true cost is known exactly.
+// Vendor "tv" has price rows: p1 costs $1 and p2 costs $10 per million input tokens.
+// Vendor "uv" has no price row at all. The meter in these tests never reads a price: it
+// charges each model its own points per work unit, given in `rates`.
 const PRICING = {
   schema_version: 1,
   currency: 'USD',
   unit: 'per_million_tokens',
-  models: ['p1', 'p2', 'probe'].map(model => ({ vendor: 'tv', model, prices: { input: 1, output: 1 }, source_url: 'https://example.invalid/p', retrieved: '2026-01-01' })),
+  models: [
+    { vendor: 'tv', model: 'p1', prices: { input: 1, output: 5 }, source_url: 'https://example.invalid/p', retrieved: '2026-01-01' },
+    { vendor: 'tv', model: 'p2', prices: { input: 10, output: 50 }, source_url: 'https://example.invalid/p', retrieved: '2026-01-01' },
+    { vendor: 'tv', model: 'probe', prices: { input: 1, output: 5 }, source_url: 'https://example.invalid/p', retrieved: '2026-01-01' },
+  ],
 }
 
 const PLANS = {
@@ -22,15 +46,18 @@ const PLANS = {
       vendor: 'tv',
       name: 'Big',
       price_usd_month: 100,
-      claims: [
-        { relative_to: 'tv/base', window_kind: 'weekly', multiple: 5, quote: '5x usage every week', source_url: 'https://example.invalid/plans' },
-        { relative_to: 'tv/base', window_kind: 'session', multiple: 5, quote: '5x usage every session', source_url: 'https://example.invalid/plans' },
-      ],
+      claims: [{ relative_to: 'tv/base', window_kind: 'weekly', multiple: 5, quote: '5x usage every week', source_url: 'https://example.invalid/plans' }],
       source_url: 'https://example.invalid/plans',
       retrieved: '2026-01-01',
     },
+    { id: 'uv/one', vendor: 'uv', name: 'One', price_usd_month: 30, claims: [], source_url: 'https://example.invalid/plans', retrieved: '2026-01-01' },
   ],
 }
+
+const SUITE = ['t1', 't2', 't3']
+// Work of each task in work units (one unit is a million weighted tokens).
+const TASK_WORK = { t1: 0.1, t2: 0.3, t3: 0.6 }
+const usageOf = (model, wu) => ({ [model]: { ...emptyUsage(), input: Math.round(wu * 1e6) } })
 
 function rng(seed) {
   let s = seed >>> 0
@@ -40,84 +67,88 @@ function rng(seed) {
   }
 }
 
-const tokensFor = usd => Math.round(usd * 1e6)
-const usageOf = (model, usd) => ({ [model]: { ...emptyUsage(), input: tokensFor(usd) } })
-
 /**
- * Builds a result timeline from a simulated meter. Each meter definition has a true slope
- * `s` (points per dollar of own cost), a display step `q` and a display offset.
+ * Builds a result timeline from a simulated plan. `rates` gives the points of the base
+ * meter per work unit for each model. Each meter shows base points times `ratio`, in
+ * steps of `q`, with a display offset.
  */
 class Sim {
-  constructor({ meters, start = '2026-12-20T03:00:00Z', submitter = 'tester', account = 'acct-a', plan = 'tv/base', adapter = 'sim', surface = 'cli', status = 'ok', runSuffix = '' }) {
-    this.x = 0
+  constructor({ meters, rates = { p1: 1, p2: 10 }, start = '2026-12-20T03:00:00Z', submitter = 'tester', account = 'acct-a', plan = 'tv/base', vendor = 'tv', adapter = 'sim', surface = 'cli', status = 'ok', suite = SUITE, kind = 'scheduled' }) {
+    this.pp = 0
+    this.foreignPp = 0
     this.t = Date.parse(start)
     this.startIso = start
     this.events = []
-    this.meters = meters.map(m => ({ q: 1, offset: 0.37, startPp: 10, resetsAt: '2026-12-27T00:00:00Z', foreign: 0, base: 0, ...m }))
-    this.meta = { submitter, account, plan, adapter, surface, status, runSuffix }
+    this.rates = rates
+    this.meters = (meters ?? [{ id: 'weekly', kind: 'weekly', primary: true }]).map(m => ({ q: 1, offset: 0.37, startPp: 10, resetsAt: '2026-12-27T00:00:00Z', ratio: 1, base: 0, ...m }))
+    this.meta = { submitter, account, plan, vendor, adapter, surface, status, suite, kind }
   }
   stamp() {
     const at = new Date(this.t).toISOString().replace(/\.\d{3}Z$/, 'Z')
     this.t += 60_000
     return at
   }
-  unit({ model = 'p1', effort = 'low', task = 't1', role = 'suite', usd = 0.1, usage, ok = true } = {}) {
-    this.x += usd
-    this.events.push({
-      type: 'unit',
-      at: this.stamp(),
-      role,
-      cell: { model, effort },
-      task,
-      duration_ms: 1000,
-      ok,
-      usage_by_model: usage !== undefined ? usage : usageOf(model, usd),
-    })
+  unit({ model = 'p1', effort = 'low', task = 't1', role = 'suite', wu, usage, ok = true, pp } = {}) {
+    const w = wu ?? TASK_WORK[task] ?? 0.1
+    this.pp += pp ?? (this.rates[model] ?? 0) * w
+    const e = { type: 'unit', at: this.stamp(), role, cell: { model, effort }, task, duration_ms: 1000, ok, usage_by_model: usage !== undefined ? usage : usageOf(model, w) }
+    this.events.push(e)
     return this
   }
-  probe(usd = 0.01) {
-    return this.unit({ model: 'probe', effort: null, task: 'meter_probe', role: 'meter_probe', usd })
+  suite(model = 'p1', effort = 'low', { read = true, role = 'suite', scale = 1 } = {}) {
+    for (const t of this.meta.suite) {
+      this.unit({ model, effort, task: t, role, wu: TASK_WORK[t] * scale })
+      if (read) this.read()
+    }
+    return this
   }
-  truePp(m) {
-    return m.startPp + m.s * (this.x - m.base) + m.foreign
+  foreign(pp) {
+    this.foreignPp += pp
+    return this
   }
-  meter() {
-    const windows = this.meters.map(m => {
-      const d = Math.round(Math.floor((this.truePp(m) + m.offset) / m.q) * m.q * 1e6) / 1e6
-      const w = { id: m.id, kind: m.kind ?? m.id, used_pp: d, step_pp: m.q }
-      if (m.resetsAt) w.resets_at = m.resetsAt
-      if (m.primary) w.primary = true
-      if (m.scope) w.scope = m.scope
-      return w
-    })
-    this.events.push({ type: 'meter', at: this.stamp(), source: 'sim', windows })
+  show(m) {
+    const v = m.startPp + (this.pp + this.foreignPp - m.base) * m.ratio
+    return Math.round(m.q * Math.floor((v + m.offset) / m.q + 1e-9) * 1e6) / 1e6
+  }
+  read({ only, source = 'sim', q } = {}) {
+    const windows = this.meters
+      .filter(m => !only || only.includes(m.id))
+      .map(m => {
+        const w = { id: m.id, kind: m.kind, used_pp: this.show(q ? { ...m, q } : m), step_pp: q ?? m.q }
+        if (m.resetsAt) w.resets_at = m.resetsAt
+        if (m.scope) w.scope = m.scope
+        if (m.primary != null) w.primary = m.primary
+        if (m.unit) w.unit = m.unit
+        return w
+      })
+    this.events.push({ type: 'meter', at: this.stamp(), windows, source })
     return this
   }
   reset(id, resetsAt) {
-    const m = this.meters.find(w => w.id === id)
+    const m = this.meters.find(x => x.id === id)
+    m.base = this.pp + this.foreignPp
     m.startPp = 0
-    m.base = this.x
-    m.foreign = 0
     m.resetsAt = resetsAt
     return this
   }
-  addForeign(id, pp) {
-    this.meters.find(w => w.id === id).foreign += pp
+  wait(ms) {
+    this.t += ms
     return this
   }
   result() {
-    const { submitter, account, plan, adapter, surface, status, runSuffix } = this.meta
+    const { submitter, account, plan, vendor, adapter, surface, status, suite, kind } = this.meta
     const r = {
       schema_version: SCHEMA_VERSION,
       protocol_version: PROTOCOL_VERSION,
-      run_id: `${this.startIso.replace(/[-:]/g, '')}-${account}${runSuffix}`,
-      kind: 'scheduled',
+      run_id: `${this.startIso.replace(/[-:]/g, '')}-${account}-${surface}`,
+      kind,
       status,
       submitter,
-      account: { id: account, plan, vendor: 'tv' },
-      harness: { adapter, surface, version: '1.0.0', os: 'win32', bench_version: '0.0.0' },
+      account: { id: account, plan, vendor },
+      harness: { adapter, surface, version: '1.0.0', os: 'linux', bench_version: '0.0.0+test' },
       started_at: this.startIso,
       finished_at: new Date(this.t).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      workload: { suite },
       events: this.events.map((e, i) => ({ seq: i, ...e })),
       flags: [],
     }
@@ -126,487 +157,808 @@ class Sim {
   }
 }
 
-const contains = (w, truth, label = '') => {
-  assert.ok(w.usd_per_pp.lo <= truth * (1 + 1e-9), `${label} floor ${w.usd_per_pp.lo} is above the truth ${truth}`)
-  assert.ok(w.usd_per_pp.hi == null || w.usd_per_pp.hi >= truth * (1 - 1e-9), `${label} ceiling ${w.usd_per_pp.hi} is below the truth ${truth}`)
+const cellOf = (a, model) => a.cells.find(c => c.model === model)
+
+// One run: a suite of p1, then a suite of p2 with repeats until the display moved `steps`.
+function standardRun({ start, offset, rates, q = 1, steps = 2, account = 'acct-a', plan = 'tv/base', vendor = 'tv', last = 'p2', seed = 1 }) {
+  const rnd = rng(seed)
+  const first = last === 'p2' ? 'p1' : 'p2'
+  const sim = new Sim({ start, rates, account, plan, vendor, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q, offset, startPp: Math.floor(rnd() * 30) }] })
+  sim.read().read()
+  sim.suite(first)
+  const from = sim.show(sim.meters[0])
+  let i = 0
+  // Like the runner: the whole suite first, then repeats until the display moved enough.
+  while ((i < 3 || sim.show(sim.meters[0]) - from < steps * q - 1e-9) && i < 400) {
+    sim.unit({ model: last, task: SUITE[i % 3], role: i < 3 ? 'suite' : 'filler', wu: TASK_WORK[SUITE[i % 3]] * (0.85 + 0.3 * rnd()) }).read()
+    i++
+  }
+  return sim.wait(60_000).read().result()
 }
 
-test('random timelines: the floor is never above the truth and the interval contains it', () => {
-  const r = rng(7)
-  for (let trial = 0; trial < 150; trial++) {
-    const s = 0.5 + r() * 20
-    const q = [1, 0.1, 0.5][trial % 3]
-    const sim = new Sim({ meters: [{ id: 'weekly', s, q, offset: r() * q, startPp: r() * 30, primary: true }] })
-    sim.probe(r() * 0.01).meter()
-    const n = 1 + Math.floor(r() * 25)
-    for (let i = 0; i < n; i++) {
-      sim.unit({ usd: 0.005 + r() * 0.2, model: i % 2 ? 'p1' : 'p2' })
-      if (r() < 0.8) sim.probe(r() * 0.01).meter()
-    }
-    sim.probe(0.002).meter()
-    const a = analyzeResult(sim.result(), PRICING)
-    const w = a.windows.weekly
-    assert.equal(w.consistent, true, `trial ${trial}`)
-    contains(w, 1 / s, `trial ${trial}`)
-    if (w.bounded) {
-      assert.ok(w.usd_per_pp.lo <= w.usd_per_pp.mid && w.usd_per_pp.mid <= w.usd_per_pp.hi)
-      assert.ok(Math.abs(w.window_value_usd.mid - w.usd_per_pp.mid * 100) < 1e-9)
-    }
-    assert.equal(w.window_value_usd.lo, w.usd_per_pp.lo * 100)
+test('work units: fixed weights, the same for every vendor', () => {
+  const u = { ...emptyUsage(), input: 1_000_000, cache_read: 1_000_000, cache_write_5m: 1_000_000, output: 1_000_000 }
+  assert.ok(Math.abs(workUnitsOf({ any: u }) - (1 + 0.1 + 1.25 + 5)) < 1e-12)
+  assert.equal(workUnitsOf({}), 0)
+  assert.equal(workUnitsOf(null), 0)
+  assert.deepEqual(Object.keys(WORK_WEIGHTS).sort(), ['cache_read', 'cache_write_1h', 'cache_write_5m', 'input', 'output'])
+})
+
+test('each cell is measured on its own block of readings, with no price involved', () => {
+  // p2 costs ten times p1 per token at list price, and this meter charges it only twice
+  // as much. An analysis that spread the movement by list price would be wrong for both.
+  const rates = { p1: 2.3, p2: 4.1 }
+  const sim = new Sim({ rates, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read().read()
+  for (let i = 0; i < 3; i++) sim.suite('p1')
+  for (let i = 0; i < 3; i++) sim.suite('p2')
+  const a = analyzeResult(sim.wait(60_000).read().result(), PRICING)
+  const p1 = cellOf(a, 'p1')
+  const p2 = cellOf(a, 'p2')
+  assert.equal(p1.axis, 'work_units')
+  assert.equal(p1.suites_complete, 3)
+  assert.ok(Math.abs(p1.suite_work_units - 1.0) < 1e-9)
+  assert.ok(Math.abs(p1.suite_usd - 1.0) < 1e-9)
+  assert.ok(Math.abs(p2.suite_usd - 10.0) < 1e-9)
+  // True points per suite: 2.3 for p1 and 4.1 for p2.
+  for (const [c, truth] of [[p1, 2.3], [p2, 4.1]]) {
+    const w = c.windows.weekly
+    assert.equal(w.status, 'estimate')
+    assert.ok(w.pp_per_suite.lo <= truth && truth <= w.pp_per_suite.hi, `${c.model}: ${JSON.stringify(w.pp_per_suite)}`)
+    assert.ok(Math.abs(w.pp_per_suite.median / truth - 1) < 0.05)
+    assert.ok(w.pp_per_suite_max >= truth)
   }
+  assert.deepEqual(a.flags.filter(f => f.startsWith('inconsistent')), [])
+  // The run-level window record holds facts only: no rate for the mix of models.
+  assert.deepEqual(Object.keys(a.windows.weekly).sort(), ['delta_pp', 'end_pp', 'id', 'kind', 'primary', 'rolling_reset', 'scope', 'segments', 'sources', 'start_pp', 'step_declared_pp', 'step_pp', 'unit'])
+  assert.ok(Math.abs(a.windows.weekly.delta_pp - 19.2) <= 0.2)
+  assert.equal(a.windows.weekly.step_pp, 0.1)
 })
 
-test('a tight run recovers the true rate, and its numbers add up', () => {
-  const s = 10 // 0.1 USD per point
-  const sim = new Sim({ meters: [{ id: 'weekly', s, q: 0.1, offset: 0.03, primary: true }] })
-  sim.meter()
-  for (let i = 0; i < 20; i++) sim.unit({ usd: 0.1 }).meter()
+test('a vendor with no price row gets the same headline, no dollar figure and no false alarm', () => {
+  const build = vendor => {
+    const sim = new Sim({ vendor, account: `acct-${vendor}`, plan: vendor === 'tv' ? 'tv/base' : 'uv/one', rates: { p1: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+    sim.read().read()
+    for (let i = 0; i < 4; i++) sim.suite('p1')
+    return sim.wait(60_000).read().result()
+  }
+  const priced = analyzeResult(build('tv'), PRICING)
+  const unpriced = analyzeResult(build('uv'), PRICING)
+  assert.deepEqual(cellOf(unpriced, 'p1').windows.weekly.pp_per_suite, cellOf(priced, 'p1').windows.weekly.pp_per_suite)
+  assert.equal(cellOf(unpriced, 'p1').suite_usd, null)
+  assert.ok(unpriced.flags.includes('unpriced_model') && unpriced.flags.includes('cost_incomplete'))
+  assert.deepEqual(unpriced.flags.filter(f => f.startsWith('inconsistent')), [])
+  // In the summary: the same points per suite and suites per month, null for every dollar field.
+  const s = summarize([build('tv'), build('uv')], PRICING, PLANS)
+  const a = s.series.find(x => x.vendor === 'tv').cells[0].windows.weekly
+  const b = s.series.find(x => x.vendor === 'uv').cells[0].windows.weekly
+  assert.deepEqual(b.pp_per_suite, a.pp_per_suite)
+  assert.deepEqual(b.value.suites_per_month, a.value.suites_per_month)
+  assert.ok(a.value.usd_per_pp.lo > 0 && a.value.multiple.median > 0)
+  assert.equal(b.value.usd_per_pp, null)
+  assert.equal(b.value.monthly_usd, null)
+  assert.equal(b.value.multiple, null)
+  assert.ok(b.value.suites_per_plan_usd.median > 0, 'the plan price is known, so suites per plan dollar are too')
+  assert.equal(s.series.find(x => x.vendor === 'uv').multiple_range, null)
+})
+
+test('a cell that a budget cut short is not a whole suite', () => {
+  const sim = new Sim({ rates: { p1: 2, p2: 4 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read().read().suite('p1')
+  // The run stops after the second task of p2.
+  sim.unit({ model: 'p2', task: 't1' }).read().unit({ model: 'p2', task: 't2' }).read()
+  const a = analyzeResult(sim.wait(60_000).read().result(), PRICING)
+  const p2 = cellOf(a, 'p2')
+  assert.equal(p2.suites_complete, 0)
+  assert.equal(p2.suite_work_units, null)
+  assert.equal(p2.suite_usd, null)
+  // The rate per work unit is still measured. Points per suite are not claimed.
+  assert.equal(p2.windows.weekly.status, 'estimate')
+  assert.ok(p2.windows.weekly.slope.lo <= 4 && 4 <= p2.windows.weekly.slope.hi)
+  assert.equal(p2.windows.weekly.pp_per_suite, null)
+  assert.equal(cellOf(a, 'p1').suites_complete, 1)
+})
+
+test('suiteSize: failed units do not count, and one run of each task gives no spread', () => {
+  const s = (task, wu, ok = true) => ({ task, ok, c: [wu * 1e6, 0, 0, 0, 0], usd: wu, usdAsReported: wu, tokens: wu * 1e6, priced: true })
+  const once = suiteSize([s('t1', 0.1), s('t2', 0.3), s('t3', 0.6)], SUITE)
+  assert.equal(once.complete, true)
+  assert.equal(once.n_suites, 1)
+  assert.ok(Math.abs(once.work_units - 1) < 1e-12)
+  assert.equal(once.work_units_se, null)
+  const twice = suiteSize([s('t1', 0.1), s('t2', 0.3), s('t3', 0.6), s('t1', 0.12), s('t2', 0.3), s('t3', 0.66)], SUITE)
+  assert.equal(twice.n_suites, 2)
+  assert.ok(twice.work_units_se > 0 && twice.work_units_se < 0.1)
+  const failed = suiteSize([s('t1', 0.1), s('t2', 0.3), s('t3', 0.6, false)], SUITE)
+  assert.equal(failed.complete, false)
+  assert.equal(failed.work_units, null)
+  assert.equal(suiteSize([], SUITE).complete, false)
+  // A unit of an unpriced model leaves the suite without a dollar figure, and with its size.
+  const unpriced = suiteSize([s('t1', 0.1), s('t2', 0.3), { ...s('t3', 0.6), priced: false }], SUITE)
+  assert.equal(unpriced.usd, null)
+  assert.ok(unpriced.work_units > 0)
+})
+
+test('suiteOf: the recorded task list, or the tasks of the suite units in an older file', () => {
+  const r = new Sim({}).read().suite('p1').read().result()
+  assert.deepEqual(suiteOf(r), SUITE)
+  const { workload, ...old } = r
+  assert.deepEqual(suiteOf(old), SUITE)
+  assert.deepEqual(suiteOf({ events: [] }), [])
+})
+
+test('usage from outside mid-run is flagged, and the cells before it are not touched', () => {
+  const sim = new Sim({ rates: { p1: 2, p2: 4 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read().read()
+  for (let i = 0; i < 3; i++) sim.suite('p1')
+  sim.suite('p2')
+  sim.foreign(3) // someone else used three points while p2 was running
+  sim.suite('p2').suite('p2')
+  const a = analyzeResult(sim.wait(60_000).read().result(), PRICING)
+  assert.ok(a.flags.includes('inconsistent:weekly'))
+  assert.equal(cellOf(a, 'p2').windows.weekly.status, 'inconsistent')
+  assert.equal(cellOf(a, 'p2').windows.weekly.pp_per_suite, null)
+  const p1 = cellOf(a, 'p1').windows.weekly
+  assert.equal(p1.status, 'estimate')
+  assert.ok(p1.pp_per_suite.lo <= 2 && 2 <= p1.pp_per_suite.hi)
+})
+
+test('a display step during the last wait marks a meter that trails, and the bounds widen', () => {
+  const build = late => {
+    const sim = new Sim({ rates: { p1: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: 0.5 }] })
+    sim.read().read()
+    sim.suite('p1').suite('p1')
+    // The last unit's two points reach the display only during the final wait.
+    sim.unit({ model: 'p1', task: 't1', wu: 1, pp: late ? 0 : 2 }).read()
+    if (late) sim.pp += 2
+    return analyzeResult(sim.wait(60_000).read().result(), PRICING)
+  }
+  const late = build(true)
+  const onTime = build(false)
+  assert.ok(late.flags.includes('late_meter_step:weekly'))
+  assert.ok(!onTime.flags.includes('late_meter_step:weekly'))
+  const w = cellOf(late, 'p1').windows.weekly
+  assert.equal(w.late_step, true)
+  assert.notEqual(w.status, 'inconsistent')
+  assert.ok(w.slope_hard.lo <= 2 && (w.slope_hard.hi == null || w.slope_hard.hi >= 2))
+  // The same readings with no allowance for lag give tighter bounds.
+  const series = cellOf(late, 'p1').raw.series.weekly
+  const strict = seriesSegments(series, { lag: false })
+  const loose = seriesSegments(series, { lag: true })
+  assert.ok(loose[0].points.slice(1, -1).every(p => p.lag > 0))
+  assert.equal(loose[0].points[loose[0].points.length - 1].lag, 0, 'the reading after the wait is trusted')
+  assert.equal(loose[0].points[0].lag, 0, 'the first reading of the run follows the idle wait')
+  assert.ok(strict[0].points.every(p => p.lag === 0))
+})
+
+test('two readings with no task between them are one reading: the later one', () => {
+  const sim = new Sim({ rates: { p1: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: 0.5 }] })
+  sim.read().read().read() // three idle readings before any task
+  sim.suite('p1')
+  sim.read().read()
   const a = analyzeResult(sim.result(), PRICING)
-  const w = a.windows.weekly
-  assert.ok(w.bounded)
-  contains(w, 0.1)
-  assert.ok(w.rel_half_width < 0.02)
-  assert.ok(Math.abs(a.cost.usd - 2) < 1e-9)
-  assert.equal(a.cost.complete, true)
-  assert.equal(a.n_units, 20)
-  assert.equal(a.n_readings, 21)
-  assert.ok(Math.abs(w.cost_spanned_usd - 2) < 1e-9)
-  assert.ok(Math.abs(w.delta_pp - (w.end_pp - w.start_pp)) < 1e-9)
-  assert.ok(Math.abs(w.delta_pp - 20) <= 0.1 + 1e-9)
-  assert.equal(w.segments, 1)
-  assert.equal(w.n_readings, 21)
-  assert.equal(bindingKind(a), 'weekly')
-  assert.equal(primaryWindow(a, 'weekly').id, 'weekly')
+  const seg = cellOf(a, 'p1').raw.series.weekly.segments[0]
+  assert.deepEqual(seg.map(p => p.k), [0, 1, 2, 3])
+  assert.equal(seg[3].settled, true)
+  assert.equal(seg[0].baseline, true)
+  assert.equal(a.n_readings, 8)
 })
 
-test('outside usage mid-run never raises the floor above the truth', () => {
-  const r = rng(11)
-  for (let trial = 0; trial < 100; trial++) {
-    const s = 2 + r() * 10
-    const sim = new Sim({ meters: [{ id: 'weekly', s, q: [1, 0.1][trial % 2], offset: r(), primary: true }] })
-    sim.meter()
-    for (let i = 0; i < 12; i++) {
-      if (r() < 0.3) sim.addForeign('weekly', r() * 3)
-      sim.unit({ usd: 0.05 + r() * 0.2 }).meter()
+test('the source with the finer step is used, each source keeps its own series', () => {
+  const sim = new Sim({ rates: { p1: 2.3 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read({ source: 'coarse', q: 1 }).read({ source: 'fine' })
+  for (let i = 0; i < 3; i++) {
+    for (const t of SUITE) {
+      sim.unit({ model: 'p1', task: t })
+      sim.read({ source: 'coarse', q: 1 }).read({ source: 'fine' })
     }
-    const a = analyzeResult(sim.result(), PRICING)
-    const w = a.windows.weekly
-    assert.ok(w.usd_per_pp.lo <= (1 / s) * (1 + 1e-9), `trial ${trial}: floor ${w.usd_per_pp.lo} > truth ${1 / s}`)
-    if (!w.consistent) assert.ok(a.flags.includes('inconsistent:weekly'))
-    const p = poolRuns([a], 'weekly')
-    if (p) assert.ok(p.floor_usd_per_pp <= (1 / s) * (1 + 1e-9), `trial ${trial}: pooled floor above the truth`)
   }
+  const a = analyzeResult(sim.result(), PRICING)
+  assert.ok(a.flags.includes('mixed_sources:weekly'))
+  assert.equal(a.windows.weekly.step_pp, 0.1)
+  assert.deepEqual(a.windows.weekly.sources.map(s => s.source), ['fine', 'coarse'])
+  const w = cellOf(a, 'p1').windows.weekly
+  assert.equal(w.source, 'fine')
+  assert.equal(w.step_pp, 0.1)
+  assert.ok(w.pp_per_suite.lo <= 2.3 && 2.3 <= w.pp_per_suite.hi)
+  assert.ok(w.rel_half_width < 0.1)
+  // The two sources were read one after the other with no task between. That is not a
+  // late step: a reading of one source never stands in for a reading of the other.
+  assert.ok(!a.flags.some(f => f.startsWith('late_meter_step')))
 })
 
-test('a window reset mid-run splits the segments and does not leak across them', () => {
-  const s = 10
-  const sim = new Sim({ meters: [{ id: 'weekly', s, q: 1, offset: 0.2, startPp: 40, primary: true }] })
-  sim.meter()
-  for (let i = 0; i < 6; i++) sim.unit({ usd: 0.15 }).meter()
-  sim.unit({ usd: 0.15 })
-  sim.reset('weekly', '2027-01-03T00:00:00Z')
-  sim.unit({ usd: 0.15 }).meter()
-  for (let i = 0; i < 6; i++) sim.unit({ usd: 0.15 }).meter()
+test('a source that shows a whole number once keeps its finest step for the whole run', () => {
+  const sim = new Sim({ rates: { p1: 2.3 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0, startPp: 16 }] })
+  // The first reading shows 16 and declares a step of 1. Later readings show 16.2 and so on.
+  sim.read({ q: 1 })
+  for (let i = 0; i < 2; i++) sim.suite('p1')
   const a = analyzeResult(sim.result(), PRICING)
-  const w = a.windows.weekly
-  assert.equal(w.segments, 2)
-  assert.ok(a.flags.includes('window_reset_midrun:weekly'))
-  assert.ok(w.consistent, 'each segment is consistent on its own')
-  contains(w, 0.1)
-  // The cost between the last reading before the reset and the first after it belongs to no segment.
-  assert.ok(Math.abs(w.cost_spanned_usd - 1.8) < 1e-9, String(w.cost_spanned_usd))
-  assert.ok(w.delta_pp > 0)
-  // Units whose before/after readings straddle the reset are left out of the observed movement.
-  const t = a.cells[0].tasks[0]
-  assert.equal(t.observed_pp_per_unit.weekly.n, 12)
-  assert.ok(t.observed_pp_per_unit.weekly.mean > 0)
+  assert.equal(a.windows.weekly.step_pp, 0.1)
+  const w = cellOf(a, 'p1').windows.weekly
+  assert.equal(w.step_pp, 0.1)
+  assert.ok(w.rel_half_width < 0.2)
 })
 
-test('a falling display without reset times also splits, and is not counted as negative movement', () => {
-  const sim = new Sim({ meters: [{ id: 'weekly', s: 10, q: 1, offset: 0.5, startPp: 50, resetsAt: null, primary: true }] })
-  sim.meter()
-  for (let i = 0; i < 5; i++) sim.unit({ usd: 0.2 }).meter()
-  sim.reset('weekly', null)
-  for (let i = 0; i < 5; i++) sim.unit({ usd: 0.2 }).meter()
-  const a = analyzeResult(sim.result(), PRICING)
-  const w = a.windows.weekly
-  assert.equal(w.segments, 2)
-  assert.ok(w.consistent)
-  contains(w, 0.1)
-  const obs = a.cells[0].tasks[0].observed_pp_per_unit.weekly
-  assert.equal(obs.n, 9, 'the unit across the drop is left out')
-  assert.ok(Math.abs(obs.mean - 2) < 0.5, `mean movement ${obs.mean} should be near 2 points`)
+test('displayStep: the largest step that every rise seen is a whole number of', () => {
+  // Nothing rose: the declared step stands.
+  assert.equal(displayStep([], 1), 1)
+  // A bar that moves in fifths, read as whole percent.
+  assert.equal(displayStep([20], 1), 20)
+  assert.equal(displayStep([20, 40, 20], 1), 20)
+  // Whole points shown with a fixed decimal offset (12.3, 13.3, 15.3).
+  assert.equal(displayStep([1, 2, 1], 0.1), 1)
+  // A fine display: the rises have no coarser step in common.
+  assert.equal(displayStep([0.2, 0.7, 1.4], 0.1), 0.1)
+  assert.equal(displayStep([0.4, 0.6], 0.1), 0.2, 'two rises can agree on a coarser step by chance: wider, never narrower')
+  assert.equal(displayStep([0.4, 0.6, 0.3], 0.1), 0.1)
+  // Thirty requests shown as rounded percent: 3.33, 6.67, 10.
+  assert.ok(Math.abs(displayStep([3.33, 3.34, 3.33], 0.01) - 3.3333) < 0.01)
+  assert.ok(Math.abs(displayStep([3.3333, 3.3334, 6.6667], 0.01) - 3.3333) < 0.001)
+  // Rounded values of a fine display do not look coarse.
+  assert.equal(displayStep([0.37, 1.12, 0.81, 2.05], 0.01), 0.01)
+  // A step the owner stated is never made finer.
+  assert.equal(displayStep([0.5, 0.5], 1), 1)
+  // Float noise is not a rise.
+  assert.equal(displayStep([1.4e-14, 3], 1), 3)
 })
 
-test('meter_probe units count as own usage', () => {
-  // Probes cost as much as the units, so leaving them out would put the truth outside the interval.
-  const s = 10
-  const sim = new Sim({ meters: [{ id: 'weekly', s, q: 0.1, offset: 0.01, primary: true }] })
-  sim.probe(0.1).meter()
-  for (let i = 0; i < 10; i++) sim.unit({ usd: 0.1 }).probe(0.1).meter()
-  const a = analyzeResult(sim.result(), PRICING)
-  assert.ok(Math.abs(a.cost.usd - 2.1) < 1e-9)
-  assert.equal(a.n_units, 21)
-  contains(a.windows.weekly, 0.1)
-  assert.ok(a.windows.weekly.bounded)
-  // Probes are not a cell of their own.
-  assert.deepEqual(a.cells.map(c => c.model), ['p1'])
-  assert.equal(a.cells[0].n_units, 10)
-  // The per-cell interval counts the probes inside the block as well.
-  const ci = a.cells[0].windows.weekly.cell_interval
-  assert.ok(ci.consistent)
-  assert.ok(ci.usd_per_pp.lo <= 0.1 + 1e-9 && ci.usd_per_pp.hi >= 0.1 - 1e-9)
-})
-
-test('per-cell blocks: each contiguous run of one cell gets its own readings', () => {
-  const s = 5
-  const sim = new Sim({ meters: [{ id: 'weekly', s, q: 0.1, offset: 0.04, primary: true }] })
-  sim.meter()
-  for (const task of ['t1', 't2', 't3']) sim.unit({ model: 'p1', effort: 'low', task, usd: 0.2 }).meter()
-  for (const task of ['t1', 't2', 't3']) sim.unit({ model: 'p2', effort: 'high', task, usd: 0.6 }).meter()
-  for (const task of ['t1', 't2', 't3']) sim.unit({ model: 'p1', effort: 'low', task, usd: 0.2 }).meter()
-  const a = analyzeResult(sim.result(), PRICING)
-  assert.equal(a.cells.length, 2)
-  const c1 = a.cells.find(c => c.model === 'p1')
-  const c2 = a.cells.find(c => c.model === 'p2')
-  assert.equal(c1.n_units, 6)
-  assert.equal(c1.suites_complete, 2)
-  assert.equal(c2.suites_complete, 1)
-  assert.ok(Math.abs(c1.suite_usd - 0.6) < 1e-9)
-  assert.ok(Math.abs(c2.suite_usd - 1.8) < 1e-9)
-  assert.equal(c1.usage.p1.input, tokensFor(0.2) * 6)
-  for (const c of [c1, c2]) {
-    const trueSuitePp = c.suite_usd * s
-    const d = c.windows.weekly.pp_per_suite_direct
-    assert.ok(d, 'direct figure exists')
-    assert.ok(d.lo <= trueSuitePp + 1e-9 && d.hi >= trueSuitePp - 1e-9, `${c.model}: ${d.lo}..${d.hi} vs ${trueSuitePp}`)
-    const g = c.windows.weekly.pp_per_suite_derived
-    assert.ok(g.lo <= trueSuitePp + 1e-9 && g.hi >= trueSuitePp - 1e-9)
-    // Three readings per block of p1 (two blocks) give six readings; p2 has four.
-    assert.equal(c.windows.weekly.cell_interval.n_readings, c === c1 ? 8 : 4)
+test('a display that moves in coarser steps than it declares is measured with the steps it shows', () => {
+  // The harness declares whole percent. The display moves in steps of five points.
+  const build = (start, offset, suites) => {
+    const sim = new Sim({ start, rates: { p1: 4 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 5, offset }] })
+    sim.meters[0].declared = 1
+    const read = () => sim.read({ q: 1 })
+    // Sim.read with q would also change the display, so the display keeps q = 5 and only
+    // the declared step is 1.
+    sim.read = function () {
+      const m = this.meters[0]
+      this.events.push({ type: 'meter', at: this.stamp(), source: 'sim', windows: [{ id: m.id, kind: m.kind, used_pp: this.show(m), step_pp: 1, resets_at: m.resetsAt, primary: true }] })
+      return this
+    }
+    sim.read().read()
+    for (let i = 0; i < suites; i++) sim.suite('p1')
+    return sim.wait(60_000).read().result()
   }
-  const t = c1.tasks.find(x => x.task === 't2')
-  assert.equal(t.n, 2)
-  assert.ok(Math.abs(t.mean_usd - 0.2) < 1e-9)
-  assert.ok(Math.abs(t.observed_pp_per_unit.weekly.mean - 1) <= 0.1 + 1e-9)
+  const moved = analyzeResult(build('2026-06-04T03:00:00Z', 1.3, 3), PRICING)
+  assert.ok(moved.flags.includes('coarser_step_seen:weekly'))
+  assert.equal(moved.windows.weekly.step_pp, 5)
+  assert.equal(moved.windows.weekly.step_declared_pp, 1)
+  const w = cellOf(moved, 'p1').windows.weekly
+  assert.equal(w.step_pp, 5)
+  // Twelve points of true movement on a five-point display: the range must hold the truth.
+  assert.ok(w.slope_hard.lo <= 4 && (w.slope_hard.hi == null || 4 <= w.slope_hard.hi), JSON.stringify(w.slope_hard))
+  // A run in which the display did not move has no evidence of its own. Alone it keeps the
+  // declared step. Pooled with the run above it takes the step that run showed.
+  const still = build('2026-06-11T03:00:00Z', 0.2, 1)
+  const alone = cellOf(analyzeResult(still, PRICING), 'p1').windows.weekly
+  assert.equal(alone.step_pp, 1)
+  assert.equal(alone.status, 'upper_only')
+  assert.ok(alone.pp_per_suite_max < 4, 'alone, the step of one point gives a bound that is too tight')
+  const s = summarize([build('2026-06-04T03:00:00Z', 1.3, 3), still], PRICING, PLANS).series[0]
+  const pooled = s.cells[0].windows.weekly
+  assert.equal(pooled.step_pp, 5)
+  assert.ok(pooled.pp_per_suite_max >= 4, JSON.stringify(pooled))
 })
 
-test('units with usage_by_model null leave the cost incomplete and are flagged', () => {
-  const sim = new Sim({ meters: [{ id: 'weekly', s: 10, q: 1, primary: true }] })
-  sim.meter()
-  sim.unit({ role: 'desktop', usage: null, usd: 0.3 }).meter()
-  sim.meter()
+test('a window reset mid-run splits the readings and nothing leaks across it', () => {
+  const sim = new Sim({ rates: { p1: 3 }, meters: [{ id: 'session', kind: 'session', q: 1, offset: 0.2, startPp: 60, resetsAt: '2026-12-20T05:00:00Z' }] })
+  sim.read().read()
+  sim.suite('p1').suite('p1')
+  sim.reset('session', '2026-12-20T10:00:00Z')
+  sim.read()
+  sim.suite('p1').suite('p1')
   const a = analyzeResult(sim.result(), PRICING)
-  assert.ok(a.flags.includes('no_token_report'))
-  assert.ok(a.flags.includes('cost_incomplete'))
-  assert.equal(a.cost.complete, false)
-  assert.equal(a.cost.usd, 0)
-  assert.equal(a.cells[0].suite_usd, null)
-  assert.equal(a.cells[0].tasks[0].mean_usd, null)
-  assert.equal(poolRuns([a], 'weekly'), null, 'an incomplete run is never pooled')
+  assert.ok(a.flags.includes('window_reset_midrun:session'))
+  assert.equal(a.windows.session.segments, 2)
+  // Six points before the reset and six after it. The drop is not negative movement.
+  assert.ok(Math.abs(a.windows.session.delta_pp - 12) <= 2)
+  const w = cellOf(a, 'p1').windows.session
+  assert.equal(w.n_segments, 2)
+  assert.equal(w.status, 'estimate')
+  assert.ok(w.pp_per_suite.lo <= 3 && 3 <= w.pp_per_suite.hi)
 })
 
-test('an unpriced model sets cost_incomplete and is not priced by guesswork', () => {
-  const sim = new Sim({ meters: [{ id: 'weekly', s: 10, q: 1, primary: true }] })
-  sim.meter()
-  sim.unit({ model: 'p1', usd: 0.2 }).meter()
-  sim.unit({ model: 'mystery', usd: 0.2 }).meter()
+test('a reset time that moves with the clock is flagged and does not split the readings', () => {
+  const sim = new Sim({ rates: { p1: 3 }, meters: [{ id: 'session', kind: 'session', q: 1, offset: 0.2 }] })
+  const roll = () => {
+    sim.meters[0].resetsAt = new Date(sim.t + 5 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    sim.read()
+    sim.wait(240_000)
+  }
+  roll()
+  for (let i = 0; i < 2; i++) {
+    for (const t of SUITE) {
+      sim.unit({ model: 'p1', task: t })
+      roll()
+    }
+  }
   const a = analyzeResult(sim.result(), PRICING)
-  assert.ok(a.flags.includes('cost_incomplete'))
-  assert.ok(a.flags.includes('unpriced_model'))
-  assert.equal(a.cost.complete, false)
-  assert.ok(Math.abs(a.cost.usd - 0.2) < 1e-9, 'only the priced unit is counted')
-  assert.equal(a.cells.find(c => c.model === 'mystery').suite_usd, 0, 'the priced part of the unpriced unit is zero')
-  assert.equal(poolRuns([a], 'weekly'), null)
+  assert.ok(a.flags.includes('rolling_window:session'))
+  assert.equal(a.windows.session.rolling_reset, true)
+  assert.equal(a.windows.session.segments, 1)
+  assert.equal(cellOf(a, 'p1').windows.session.n_segments, 1)
 })
 
-test('billing and overage on units are flagged', () => {
-  const sim = new Sim({ meters: [{ id: 'weekly', s: 10, q: 1, primary: true }] })
-  sim.meter().unit().meter()
-  const r = sim.result()
-  r.events[1].billing = 'api_key'
-  r.events[1].overage = true
-  const a = analyzeResult(r, PRICING)
-  assert.ok(a.flags.includes('not_subscription_billing'))
+test('a request made to read the meter counts as work of the block it falls in', () => {
+  const sim = new Sim({ rates: { p1: 2, probe: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  const probe = () => sim.unit({ model: 'probe', effort: null, task: 'meter_probe', role: 'meter_probe', wu: 0.002 }).read()
+  probe()
+  probe()
+  for (let i = 0; i < 2; i++) {
+    for (const t of SUITE) {
+      sim.unit({ model: 'p1', task: t })
+      probe()
+    }
+  }
+  const a = analyzeResult(sim.result(), PRICING)
+  assert.equal(a.n_units, 6)
+  assert.equal(a.n_meter_requests, 8)
+  assert.equal(a.cells.length, 1, 'a meter request is not a cell')
+  const w = cellOf(a, 'p1').windows.weekly
+  assert.ok(Math.abs(w.work_spanned - (2 + 6 * 0.002)) < 1e-9)
+  assert.ok(w.pp_per_suite.lo <= 2 && 2 <= w.pp_per_suite.hi)
+  assert.ok(!a.flags.includes('meter_requests_over_5pct_of_work'))
+})
+
+test('a reading that follows work of two cells does not start the second cell', () => {
+  // An older file: the meter was read after every second unit, with none at the cell
+  // boundary. The p2 block must start at its own first reading, or p1's last unit would be
+  // charged to p2. Here p1 is ten times as heavy on the meter, so the error would be large.
+  const sim = new Sim({ rates: { p1: 10, p2: 1 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read().read()
+  const order = [...SUITE.map(t => ['p1', t]), ...[0, 1, 2].flatMap(() => SUITE.map(t => ['p2', t]))]
+  order.forEach(([model, task], i) => {
+    sim.unit({ model, task })
+    if (i % 2 === 1) sim.read()
+  })
+  const a = analyzeResult(sim.result(), PRICING)
+  const p2 = cellOf(a, 'p2')
+  assert.equal(p2.raw.series.weekly.segments[0][0].k, 1, 'the block starts at its own first reading')
+  assert.equal(p2.windows.weekly.status, 'estimate')
+  assert.ok(p2.windows.weekly.pp_per_suite.lo <= 1 && 1 <= p2.windows.weekly.pp_per_suite.hi, JSON.stringify(p2.windows.weekly.pp_per_suite))
+  assert.deepEqual(a.flags.filter(f => f.startsWith('inconsistent')), [])
+})
+
+test('with no token report, work is counted in whole suites', () => {
+  const sim = new Sim({ rates: { p1: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read().read()
+  for (let i = 0; i < 4; i++) {
+    for (const t of SUITE) sim.unit({ model: 'p1', task: t, usage: {}, pp: 2 * TASK_WORK[t] }).read()
+  }
+  const a = analyzeResult(sim.result(), PRICING)
+  const c = cellOf(a, 'p1')
+  assert.equal(c.axis, 'suites')
+  assert.ok(a.flags.includes('no_token_report') && a.flags.includes('work_counted_in_suites') && a.flags.includes('cost_incomplete'))
+  assert.equal(c.suites_complete, 4)
+  assert.equal(c.suite_work_units, null)
+  assert.equal(c.suite_usd, null)
+  const w = c.windows.weekly
+  assert.equal(w.status, 'estimate')
+  // Only the readings at suite boundaries are used: the first one and one per suite.
+  assert.equal(w.n_readings, 5)
+  assert.ok(w.pp_per_suite.lo <= 2 && 2 <= w.pp_per_suite.hi)
+  assert.deepEqual(a.flags.filter(f => f.startsWith('inconsistent')), [])
+})
+
+test('a single desktop task records the display movement of that task', () => {
+  const sim = new Sim({ kind: 'desktop_bracket', surface: 'desktop', rates: { p1: 30 }, meters: [{ id: 'session', kind: 'session', q: 1, offset: 0.2 }] })
+  sim.read().read()
+  sim.events.push({ type: 'unit', at: sim.stamp(), role: 'desktop', cell: { model: 'p1', effort: null }, task: 't2', duration_ms: 90_000, ok: true, usage_by_model: null })
+  sim.pp += 9
+  sim.read()
+  const a = analyzeResult(sim.result(), PRICING)
+  const c = cellOf(a, 'p1')
+  assert.equal(c.axis, 'suites')
+  assert.equal(c.suites_complete, 0)
+  assert.deepEqual(c.tasks[0].observed_pp_per_unit.session, { mean: 9, n: 1 })
+  assert.equal(c.windows.session.pp_per_suite, null)
+})
+
+test('billing and overage on units are flagged, and such a run is never pooled', () => {
+  const sim = new Sim({})
+  sim.read().read().suite('p1')
+  sim.events.find(e => e.type === 'unit').overage = true
+  const a = analyzeResult(sim.result(), PRICING)
   assert.ok(a.flags.includes('overage_in_use'))
-  r.events[1].billing = 'unknown'
-  r.events[1].overage = false
+  assert.equal(usable(a), false)
+  const sim2 = new Sim({})
+  sim2.read().read().suite('p1')
+  sim2.events.find(e => e.type === 'unit').billing = 'api_key'
+  const b = analyzeResult(sim2.result(), PRICING)
+  assert.ok(b.flags.includes('not_subscription_billing'))
+  assert.equal(usable(b), false)
+  const ok = analyzeResult(new Sim({}).read().read().suite('p1').result(), PRICING)
+  assert.equal(usable(ok), true)
+  assert.equal(usable({ ...ok, status: 'error' }), false)
+  assert.equal(usable({ ...ok, n_readings: 1 }), false)
+})
+
+test('the main window: longest kind, unscoped first, and scoped windows when there is nothing else', () => {
+  const meters = [
+    { id: 'session', kind: 'session', q: 1 },
+    { id: 'weekly', kind: 'weekly', q: 1, primary: true },
+    { id: 'weekly-group-x', kind: 'weekly', q: 1, scope: 'group x' },
+    { id: 'requests', kind: 'monthly', q: 1, unit: 'count' },
+  ]
+  const a = analyzeResult(new Sim({ meters }).read().read().suite('p1').result(), PRICING)
+  assert.equal(mainWindow(a).id, 'weekly')
+  assert.equal(windowOfKind(a, 'weekly').id, 'weekly')
+  assert.equal(windowOfKind(a, 'session').id, 'session')
+  assert.equal(windowOfKind(a, 'daily'), null)
+  assert.equal(mainEstimate(a, { model: 'p1', effort: 'low' }).window_id, 'weekly')
+  assert.equal(mainEstimate(a, { model: 'nope', effort: null }), null)
+  // Only scoped windows: each cell's main window is the one its own work moved.
+  const scoped = [
+    { id: 'weekly-a', kind: 'weekly', q: 1, scope: 'models a' },
+    { id: 'weekly-b', kind: 'weekly', q: 1, scope: 'models b', ratio: 0 },
+  ]
+  const sim = new Sim({ meters: scoped, rates: { p1: 4 } })
+  sim.read().read().suite('p1').suite('p1')
+  const r = sim.result()
   const b = analyzeResult(r, PRICING)
-  assert.ok(!b.flags.includes('not_subscription_billing'))
-  assert.ok(!b.flags.includes('overage_in_use'))
+  assert.ok(mainWindow(b).scope)
+  assert.equal(mainEstimate(b, { model: 'p1', effort: 'low' }).window_id, 'weekly-a')
+  const s = summarize([r], PRICING, PLANS)
+  assert.equal(s.series[0].cells[0].main_window_id, 'weekly-a')
+  assert.ok(s.series[0].main_window.scope)
+  assert.equal(mainWindow({ windows: {} }), null)
 })
 
-function fakeAnalysis(id, w, complete = true) {
-  return { run_id: id, cost: { complete }, windows: { weekly: { consistent: true, usd_per_pp: { lo: 0, mid: null, hi: null }, edge: null, ...w } } }
-}
-
-test('poolRuns arithmetic', () => {
-  const edge = (cost, steps, variance) => ({ cost_usd: cost, steps_pp: steps, variance_usd2: variance })
-  const runs = [
-    fakeAnalysis('r1', { usd_per_pp: { lo: 0.4, mid: 0.5, hi: 0.6 }, edge: edge(1, 2, 0.01) }),
-    fakeAnalysis('r2', { usd_per_pp: { lo: 0.45, mid: null, hi: null }, edge: edge(3, 4, 0.04) }),
-    fakeAnalysis('r3', { usd_per_pp: { lo: 9, mid: null, hi: null }, edge: edge(9, 1, 0), consistent: false }),
-    fakeAnalysis('r4', { usd_per_pp: { lo: 9, mid: null, hi: null }, edge: edge(9, 1, 0) }, false),
-    { run_id: 'r5', cost: { complete: true }, windows: {} },
-    fakeAnalysis('r6', { usd_per_pp: { lo: 0.3, mid: 0.5, hi: 0.7 }, edge: null }),
-  ]
-  const p = poolRuns(runs, 'weekly')
-  assert.deepEqual(p.run_ids, ['r1', 'r2', 'r6'], 'inconsistent and incomplete runs are left out')
-  assert.equal(p.n_runs, 3)
-  assert.equal(p.n_runs_with_steps, 2)
-  assert.equal(p.sum_cost_usd, 4)
-  assert.equal(p.sum_steps_pp, 6)
-  assert.ok(Math.abs(p.usd_per_pp - 4 / 6) < 1e-12)
-  assert.ok(Math.abs(p.rel_error_1sigma - Math.sqrt(0.05) / 4) < 1e-12)
-  // Hard bounds intersect: the largest floor and the smallest ceiling.
-  assert.equal(p.floor_usd_per_pp, 0.45)
-  assert.equal(p.ceiling_usd_per_pp, 0.6)
-  assert.equal(p.runs_agree, true)
-  const apart = poolRuns([runs[0], fakeAnalysis('r7', { usd_per_pp: { lo: 0.7, mid: 0.75, hi: 0.8 } })], 'weekly')
-  assert.equal(apart.runs_agree, false, 'bounds that do not overlap are reported')
-  assert.equal(poolRuns([runs[2], runs[3]], 'weekly'), null)
-  const flat = poolRuns([fakeAnalysis('r8', { usd_per_pp: { lo: 0.2, mid: null, hi: null } })], 'weekly')
-  assert.equal(flat.usd_per_pp, null)
-  assert.equal(flat.rel_error_1sigma, null)
-  assert.equal(flat.floor_usd_per_pp, 0.2)
-  assert.equal(flat.ceiling_usd_per_pp, null)
-})
-
-/** One run on one plan whose weekly window has a known cost per point. */
-function planRun({ usdPerPp, plan, start, submitter = 'alice', account, adapter = 'sim', surface = 'cli', units = 20, usd = 0.1, q = 0.1, offset = 0.05, session = null, status = 'ok' }) {
-  const meters = [{ id: 'weekly', kind: 'weekly', s: 1 / usdPerPp, q, offset, primary: true }]
-  if (session) meters.push({ id: 'session', kind: 'session', s: 1 / session, q, offset, startPp: 0, resetsAt: '2026-12-20T08:00:00Z' })
-  const sim = new Sim({ meters, start, submitter, account: account ?? `${plan.split('/')[1]}-${submitter}`, plan, adapter, surface, status })
-  sim.meter()
-  for (let i = 0; i < units; i++) sim.unit({ usd }).meter()
-  return sim.result()
-}
-
-test('summarize: value of the plan from the binding window and PERIODS_PER_MONTH', () => {
-  const runs = [
-    planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-01T03:00:00Z' }),
-    planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-08T03:00:00Z', offset: 0.07 }),
-  ]
-  const out = summarize(runs, PRICING, PLANS)
-  assert.equal(out.n_results, 2)
-  assert.equal(out.series.length, 1)
-  const s = out.series[0]
-  assert.equal(s.key, 'alice/base-alice/sim/cli')
-  assert.equal(s.plan_id, 'tv/base')
-  assert.equal(s.plan_known, true)
-  assert.equal(s.latest_run_id, runs[1].run_id)
-  const latest = analyzeResult(runs[1], PRICING).windows.weekly
-  const per = PERIODS_PER_MONTH.weekly
-  assert.ok(Math.abs(per - 365.25 / 7 / 12) < 1e-12)
-  const v = s.value
-  assert.equal(v.window_id, 'weekly')
-  assert.equal(v.window_kind, 'weekly')
-  assert.equal(v.periods_per_month, per)
-  assert.equal(v.price_usd_month, 20)
-  for (const k of ['lo', 'mid', 'hi']) {
-    assert.ok(Math.abs(v.latest_monthly_usd[k] - latest.usd_per_pp[k] * 100 * per) < 1e-9, k)
-    assert.ok(Math.abs(v.latest_multiple[k] - (latest.usd_per_pp[k] * 100 * per) / 20) < 1e-9, k)
-  }
-  // The true value: 0.1 USD per point, 100 points a week.
-  const trueMonthly = 0.1 * 100 * per
-  assert.ok(v.latest_monthly_usd.lo <= trueMonthly && v.latest_monthly_usd.hi >= trueMonthly)
-  const p = s.pooled.weekly
-  assert.equal(p.n_runs, 2)
-  assert.ok(Math.abs(v.pooled_monthly_usd - p.usd_per_pp * 100 * per) < 1e-9)
-  assert.ok(Math.abs(v.pooled_multiple - (p.usd_per_pp * 100 * per) / 20) < 1e-9)
-  assert.ok(Math.abs(v.pooled_monthly_usd - trueMonthly) / trueMonthly < 0.02)
-})
-
-test('summarize: an unknown plan has no value, and only usable runs are latest', () => {
-  const ok = planRun({ usdPerPp: 0.1, plan: 'tv/none', start: '2026-12-01T03:00:00Z' })
-  const out = summarize([ok], PRICING, PLANS)
-  assert.equal(out.series[0].plan_known, false)
-  assert.equal(out.series[0].value, null)
-  const bad = planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-09T03:00:00Z', status: 'error' })
-  const good = planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-02T03:00:00Z' })
-  const s2 = summarize([bad, good], PRICING, PLANS).series[0]
-  assert.equal(s2.latest_run_id, good.run_id)
-  assert.equal(s2.runs.length, 2)
-})
-
-test('summarize: series are keyed by submitter, account, adapter and surface', () => {
-  const base = { usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-01T03:00:00Z', units: 3 }
-  const runs = [
-    planRun({ ...base, submitter: 'alice', account: 'a1' }),
-    planRun({ ...base, submitter: 'bob', account: 'a1' }),
-    planRun({ ...base, submitter: 'alice', account: 'a2' }),
-    planRun({ ...base, submitter: 'alice', account: 'a1', adapter: 'other' }),
-    planRun({ ...base, submitter: 'alice', account: 'a1', surface: 'ide' }),
-    planRun({ ...base, submitter: 'alice', account: 'a1', start: '2026-12-08T03:00:00Z' }),
-  ]
-  const keys = summarize(runs, PRICING, PLANS).series.map(s => s.key).sort()
-  assert.deepEqual(keys, ['alice/a1/other/cli', 'alice/a1/sim/cli', 'alice/a1/sim/ide', 'alice/a2/sim/cli', 'bob/a1/sim/cli'])
-  const s = summarize(runs, PRICING, PLANS).series.find(x => x.key === 'alice/a1/sim/cli')
-  assert.equal(s.runs.length, 2)
-})
-
-test('summarize: pooling uses only the trailing runs on the latest plan', () => {
+test('pooling: runs multiply, and the pooled figure is close to the truth for both cells', () => {
+  const rates = { p1: 0.3, p2: 3 }
+  const rnd = rng(5)
   const runs = []
-  for (let i = 0; i < 4; i++) runs.push(planRun({ usdPerPp: 0.1, plan: 'tv/base', account: 'a1', start: `2026-11-0${i + 1}T03:00:00Z` }))
-  runs.push(planRun({ usdPerPp: 0.5, plan: 'tv/big', account: 'a1', start: '2026-12-01T03:00:00Z' }))
-  runs.push(planRun({ usdPerPp: 0.5, plan: 'tv/big', account: 'a1', start: '2026-12-02T03:00:00Z' }))
-  runs.push(planRun({ usdPerPp: 0.5, plan: 'tv/big', account: 'a1', start: '2026-12-03T03:00:00Z' }))
-  const s = summarize(runs, PRICING, PLANS, { poolSize: 2 }).series[0]
-  assert.equal(s.plan_id, 'tv/big')
-  assert.deepEqual(s.pooled.weekly.run_ids, [runs[5].run_id, runs[6].run_id])
+  for (let w = 0; w < 8; w++) {
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    runs.push(standardRun({ start, offset: rnd(), rates, last: w % 2 ? 'p1' : 'p2', seed: 100 + w }))
+  }
+  const s = summarize(runs, PRICING, PLANS)
+  assert.equal(s.series.length, 1)
+  const ser = s.series[0]
+  assert.equal(ser.pool_run_ids.length, 8)
+  assert.equal(ser.main_window.id, 'weekly')
+  for (const [model, truth] of [['p1', 0.3], ['p2', 3]]) {
+    const c = ser.cells.find(x => x.model === model)
+    const w = c.windows[c.main_window_id]
+    assert.equal(w.status, 'estimate')
+    assert.equal(w.runs_agree, true)
+    assert.equal(w.rate_changed, false)
+    // Every run is either pooled or spare: none disagrees.
+    assert.equal(w.n_runs + w.spare_run_ids.length, 8)
+    assert.deepEqual([...w.spare_run_ids, ...w.run_ids], runs.map(r => r.run_id))
+    // The pool stops at the precision target, or takes all eight runs.
+    assert.ok(w.rel_half_width <= POOL_TARGET || w.n_runs === 8)
+    assert.ok(w.pp_per_suite.lo <= truth && truth <= w.pp_per_suite.hi, `${model}: ${JSON.stringify(w.pp_per_suite)}`)
+    assert.ok(Math.abs(w.pp_per_suite.median / truth - 1) < 0.12, `${model}: median ${w.pp_per_suite.median}`)
+    assert.ok(w.pp_per_suite_max >= truth)
+    // The latest run alone is carried next to the pooled figure.
+    assert.ok(w.latest && w.latest.window_id === 'weekly')
+    // Suites per window and month follow from the points per suite.
+    assert.ok(Math.abs(w.value.suites_per_window.median - 100 / w.pp_per_suite.median) < 1e-9)
+    assert.ok(Math.abs(w.value.suites_per_month.median - (100 / w.pp_per_suite.median) * PERIODS_PER_MONTH.weekly) < 1e-9)
+    assert.ok(Math.abs(w.value.suites_per_plan_usd.median - w.value.suites_per_month.median / 20) < 1e-9)
+    // A low points-per-suite bound is a high suites bound.
+    assert.ok(w.value.suites_per_window.lo < w.value.suites_per_window.median && w.value.suites_per_window.median < w.value.suites_per_window.hi)
+    assert.equal(c.suite.complete, true)
+    assert.ok(c.suite.work_units_se > 0)
+    assert.equal(c.weight_sensitivity, 0, 'input-only usage weighs the same under every weighting')
+  }
+  // Dollar value per cell: list price of a suite over the points it uses.
+  const p1 = ser.cells.find(x => x.model === 'p1')
+  const p2 = ser.cells.find(x => x.model === 'p2')
+  const v1 = p1.windows.weekly.value
+  const v2 = p2.windows.weekly.value
+  assert.ok(Math.abs(v1.usd_per_pp.median - p1.suite.usd / p1.windows.weekly.pp_per_suite.median) < 1e-9)
+  assert.ok(Math.abs(v1.multiple.median - (v1.monthly_usd.median / 20)) < 1e-9)
+  // This meter charges p2 ten times p1 per work unit, and p2 costs ten times as much at
+  // list price, so both cells give about the same dollars per point: 1 / 0.3.
+  assert.ok(Math.abs(v1.usd_per_pp.median / (1 / 0.3) - 1) < 0.12)
+  assert.ok(Math.abs(v2.usd_per_pp.median / (10 / 3) - 1) < 0.12)
+  assert.equal(ser.multiple_range.n_cells, 2)
+  assert.ok(ser.multiple_range.min <= ser.multiple_range.max)
 })
 
-function tierCase(trueRatio, opts = {}) {
-  const baseUsdPerPp = 0.1
-  const runs = [
-    planRun({ usdPerPp: baseUsdPerPp, plan: 'tv/base', start: '2026-12-01T03:00:00Z', ...opts.base }),
-    planRun({ usdPerPp: baseUsdPerPp * trueRatio, plan: 'tv/big', start: '2026-12-02T03:00:00Z', ...opts.big }),
-  ]
-  const out = summarize(runs, PRICING, PLANS)
-  return out.tier_checks.filter(t => t.window_kind === 'weekly')
+test('pooling: a run that disagrees with the others is left out and listed', () => {
+  const rates = { p1: 0.3, p2: 3 }
+  const rnd = rng(9)
+  const mk = (w, over = {}) => standardRun({ start: new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z'), offset: rnd(), rates, last: 'p2', seed: 300 + w, ...over })
+  const good = [0, 1, 2, 4, 5].map(w => mk(w))
+  // Week 3: the same work used four times as much (someone else used the account).
+  const odd = mk(3, { rates: { p1: 0.3, p2: 12 } })
+  const s = summarize([...good, odd], PRICING, PLANS)
+  const w = s.series[0].cells.find(c => c.model === 'p2').windows.weekly
+  assert.equal(w.runs_agree, false)
+  assert.equal(w.rate_changed, false, 'one odd run in the middle is not a change of rate')
+  assert.deepEqual(w.dropped_run_ids, [odd.run_id])
+  assert.equal(w.n_runs + w.spare_run_ids.length, 5)
+  assert.ok(w.pp_per_suite.lo <= 3 && 3 <= w.pp_per_suite.hi)
+  // When the latest run is the odd one, it stands alone and is reported as a change: the
+  // data cannot tell a new allowance from outside usage, and the next run settles it.
+  const odd6 = mk(6, { rates: { p1: 0.3, p2: 12 } })
+  const s2 = summarize([...good, odd6], PRICING, PLANS)
+  const w2 = s2.series[0].cells.find(c => c.model === 'p2').windows.weekly
+  assert.deepEqual(w2.run_ids, [odd6.run_id])
+  assert.equal(w2.rate_changed, true)
+  assert.equal(w2.change.since_run_id, odd6.run_id)
+  assert.deepEqual(w2.change.earlier_run_ids, good.map(r => r.run_id))
+  assert.deepEqual(w2.dropped_run_ids, [])
+  assert.ok(w2.change.ratio.lo <= 4 && 4 <= w2.change.ratio.hi, JSON.stringify(w2.change.ratio))
+  assert.ok(w2.pp_per_suite.lo <= 12 && 12 <= w2.pp_per_suite.hi)
+})
+
+test('pooling: a change of rate too small for one run to show is found by groups of runs', () => {
+  // Six weeks at one rate, then the same work uses 1.4 times as much.
+  const rnd = rng(77)
+  const mk = (w, k) => {
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, rates: { p1: 1 * k, p2: 2.2 * k }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: rnd() }] })
+    sim.read().read()
+    // One run of p2 moves the display by four to six steps: its own range is wider than
+    // the change. p1 has one small suite and shows nothing on its own.
+    sim.suite('p1', 'low', { scale: 0.3 })
+    for (let i = 0; i < 2; i++) sim.suite('p2', 'low', { scale: 0.9 + 0.2 * rnd() })
+    return sim.wait(60_000).read().result()
+  }
+  const before = [0, 1, 2, 3, 4, 5].map(w => mk(w, 1))
+  const after = [6, 7, 8, 9].map(w => mk(w, 1.4))
+  {
+    // The hard bounds of the runs at the new rate still hold the old rate, or come close:
+    // no rule that looks at one run at a time would call this a change.
+    const hard = r => cellOf(analyzeResult(r, PRICING), 'p2').windows.weekly.slope_hard
+    assert.ok(after.some(r => hard(r).lo < 2.2 * Math.exp(RUN_SPREAD)))
+  }
+  const steady = summarize(before, PRICING, PLANS).series[0]
+  for (const c of steady.cells) {
+    assert.equal(c.windows.weekly.rate_changed, false)
+    assert.equal(c.windows.weekly.possible_change, false)
+  }
+  const s = summarize([...before, ...after], PRICING, PLANS).series[0]
+  const p2 = s.cells.find(c => c.model === 'p2').windows.weekly
+  assert.equal(p2.rate_changed, true, JSON.stringify(p2.change))
+  assert.equal(p2.runs_agree, false)
+  assert.equal(p2.change.since_run_id, after[0].run_id)
+  assert.ok(p2.change.odds >= CHANGE_ODDS.clear)
+  assert.ok(p2.change.ratio.lo <= 1.4 && 1.4 <= p2.change.ratio.hi, JSON.stringify(p2.change.ratio))
+  assert.ok(p2.change.ratio.lo > 1, 'the range of the change excludes "no change"')
+  assert.ok(p2.change.earlier_pp_per_suite.lo <= 2.2 && 2.2 <= p2.change.earlier_pp_per_suite.hi)
+  assert.ok(p2.run_ids.every(id => after.some(r => r.run_id === id)), 'only runs since the change are pooled')
+  assert.ok(p2.pp_per_suite.lo <= 3.08 && 3.08 <= p2.pp_per_suite.hi)
+  // p1 cannot show the change on its own. It takes the cut from p2, because a change of
+  // allowance moves every model of the plan.
+  const p1 = s.cells.find(c => c.model === 'p1').windows.weekly
+  assert.equal(p1.rate_changed, false)
+  assert.equal(p1.cut_at, after[0].started_at)
+  assert.ok([...p1.run_ids, ...p1.spare_run_ids].every(id => after.some(r => r.run_id === id)))
+  assert.ok(p1.pp_per_suite_max >= 0.42)
+  if (p1.pp_per_suite) assert.ok(p1.pp_per_suite.lo <= 0.42 && 0.42 <= p1.pp_per_suite.hi)
+  // A cell that has not run since the change keeps its old figure, marked as such.
+  const noP1 = after.map(r => ({ ...r, events: r.events.filter(e => e.type !== 'unit' || e.cell.model !== 'p1') }))
+  const s2 = summarize([...before, ...noP1], PRICING, PLANS).series[0]
+  const old = s2.cells.find(c => c.model === 'p1')
+  assert.equal(old.in_latest_run, false)
+  assert.equal(old.windows.weekly.predates_change, after[0].started_at)
+})
+
+test('pooling: a fine meter needs few runs, and the older ones are spare', () => {
+  const rnd = rng(12)
+  const runs = [0, 1, 2, 3, 4, 5].map(w => {
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, rates: { p1: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: rnd() * 0.1 }] })
+    sim.read().read()
+    for (let i = 0; i < 3; i++) sim.suite('p1')
+    return sim.wait(60_000).read().result()
+  })
+  const w = summarize(runs, PRICING, PLANS).series[0].cells[0].windows.weekly
+  assert.ok(w.rel_half_width <= POOL_TARGET)
+  assert.ok(w.n_runs < 6, `pooled ${w.n_runs} runs`)
+  assert.deepEqual(w.run_ids, runs.slice(-w.n_runs).map(r => r.run_id), 'the newest runs are the ones pooled')
+  assert.deepEqual(w.spare_run_ids, runs.slice(0, 6 - w.n_runs).map(r => r.run_id))
+  assert.equal(w.runs_agree, true)
+  assert.ok(w.pp_per_suite.lo <= 2 && 2 <= w.pp_per_suite.hi)
+})
+
+test('pooling: a run whose own readings fit no rate is left out, and unusable runs never enter', () => {
+  const rates = { p1: 0.3, p2: 3 }
+  const good = [0, 1].map(w => standardRun({ start: `2026-06-${String(4 + 7 * w).padStart(2, '0')}T03:00:00Z`, offset: 0.2 + 0.3 * w, rates, seed: 40 + w }))
+  const sim = new Sim({ start: '2026-06-18T03:00:00Z', rates, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: 0.4 }] })
+  sim.read().read().suite('p1').suite('p2')
+  sim.foreign(5)
+  sim.suite('p2').suite('p2')
+  const bad = sim.result()
+  const errored = { ...standardRun({ start: '2026-06-25T03:00:00Z', offset: 0.1, rates, seed: 50 }), status: 'error' }
+  const s = summarize([...good, bad, errored], PRICING, PLANS)
+  const ser = s.series[0]
+  assert.equal(ser.runs.length, 4)
+  assert.equal(ser.latest_run_id, bad.run_id, 'the errored run is not the latest usable one')
+  assert.equal(ser.pool_run_ids.length, 3)
+  const w = ser.cells.find(c => c.model === 'p2').windows.weekly
+  assert.deepEqual(w.unfit_run_ids, [bad.run_id])
+  assert.equal(w.n_runs, 2)
+  assert.equal(w.latest.status, 'inconsistent')
+})
+
+test('pooling: only runs on the latest plan, protocol and suite are pooled, and only the last eight', () => {
+  const rates = { p1: 0.3, p2: 3 }
+  const mk = (w, over = {}) => standardRun({ start: new Date(Date.parse('2026-03-05T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z'), offset: (w * 0.37) % 1, rates, seed: 60 + w, ...over })
+  const runs = Array.from({ length: 11 }, (_, w) => mk(w))
+  runs[0] = mk(0, { plan: 'tv/big' })
+  assert.equal(summarize(runs, PRICING, PLANS).series[0].pool_run_ids.length, 8)
+  assert.equal(summarize(runs, PRICING, PLANS, { poolSize: 3 }).series[0].pool_run_ids.length, 3)
+  // The plan changed on the latest run: the earlier runs measured another allowance.
+  const moved = [...runs.slice(1, 5), mk(11, { plan: 'tv/big' })]
+  const s = summarize(moved, PRICING, PLANS).series[0]
+  assert.equal(s.plan_id, 'tv/big')
+  assert.equal(s.pool_run_ids.length, 1)
+  // A run under another protocol version or another task list is not pooled.
+  const other = { ...mk(12), protocol_version: '9.9.9' }
+  assert.equal(summarize([...runs.slice(1, 5), other], PRICING, PLANS).series[0].pool_run_ids.length, 1)
+  const otherSuite = { ...mk(13), workload: { suite: ['t1', 't2'] } }
+  assert.equal(summarize([...runs.slice(1, 5), otherSuite], PRICING, PLANS).series[0].pool_run_ids.length, 1)
+})
+
+test('summarize: series are keyed by submitter, account, adapter and surface, and an unknown plan has no price', () => {
+  const rates = { p1: 0.3, p2: 3 }
+  const a = standardRun({ start: '2026-06-04T03:00:00Z', offset: 0.2, rates })
+  const b = standardRun({ start: '2026-06-04T05:00:00Z', offset: 0.6, rates, account: 'acct-b', plan: 'tv/unknown' })
+  const s = summarize([a, b], PRICING, PLANS)
+  assert.equal(s.n_results, 2)
+  assert.equal(s.series.length, 2)
+  const known = s.series.find(x => x.account_id === 'acct-a')
+  const unknown = s.series.find(x => x.account_id === 'acct-b')
+  assert.equal(known.key, 'tester/acct-a/sim/cli')
+  assert.equal(known.plan_known, true)
+  assert.equal(known.price_usd_month, 20)
+  assert.equal(unknown.plan_known, false)
+  assert.equal(unknown.price_usd_month, null)
+  const v = unknown.cells.find(c => c.model === 'p2').windows.weekly.value
+  assert.ok(v.suites_per_month.median > 0)
+  assert.equal(v.suites_per_plan_usd, null)
+  assert.equal(v.multiple, null)
+  assert.ok(v.usd_per_pp.median > 0, 'dollars per point need a price for the model, not for the plan')
+  // A series whose only run is unusable has no cells and no latest run.
+  const dead = { ...standardRun({ start: '2026-06-04T07:00:00Z', offset: 0.6, rates, account: 'acct-c' }), status: 'skipped_not_idle' }
+  const d = summarize([dead], PRICING, PLANS).series[0]
+  assert.equal(d.latest_run_id, null)
+  assert.deepEqual(d.cells, [])
+  assert.equal(d.main_window, null)
+})
+
+test('a display that never moved gives a floor on what the plan holds, never an estimate', () => {
+  const sim = new Sim({ rates: { p1: 0.05 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: 0.1 }] })
+  sim.read().read().suite('p1').suite('p1')
+  const s = summarize([sim.wait(60_000).read().result()], PRICING, PLANS)
+  const w = s.series[0].cells[0].windows.weekly
+  assert.equal(w.status, 'upper_only')
+  assert.equal(w.pp_per_suite, null)
+  // Two suites moved the display by less than one step: one suite uses less than half a point.
+  // (The pooled bound carries the allowance for run-to-run variation, about 10 percent.)
+  assert.ok(w.pp_per_suite_max >= 0.5 && w.pp_per_suite_max < 0.5 * 1.2, String(w.pp_per_suite_max))
+  assert.ok(w.pp_per_suite_max >= 0.05)
+  assert.deepEqual([w.value.suites_per_window.median, w.value.suites_per_window.hi], [null, null])
+  assert.ok(Math.abs(w.value.suites_per_window.lo - 100 / w.pp_per_suite_max) < 1e-9)
+  assert.ok(w.value.usd_per_pp.lo > 0)
+  assert.deepEqual([w.value.usd_per_pp.median, w.value.usd_per_pp.hi], [null, null])
+  assert.equal(w.value.multiple.median, null)
+  assert.equal(s.series[0].multiple_range, null)
+})
+
+test('a window that counts something other than percent gets no share-of-window figures', () => {
+  const sim = new Sim({ rates: { p1: 20 }, meters: [{ id: 'requests', kind: 'other', q: 1, offset: 0, unit: 'count', resetsAt: null }] })
+  sim.read().read().suite('p1').suite('p1')
+  const s = summarize([sim.result()], PRICING, PLANS)
+  const w = s.series[0].cells[0].windows.requests
+  assert.equal(w.unit, 'count')
+  assert.equal(w.status, 'estimate')
+  assert.equal(w.value, null)
+})
+
+test('weight sensitivity: how far the figure moves under other token weightings', () => {
+  // Units with a very uneven token mix: t1 is nearly all cached input, t3 nearly all output.
+  const mix = { t1: { input: 20_000, cache_read: 900_000, output: 2_000 }, t2: { input: 60_000, cache_read: 300_000, output: 30_000 }, t3: { input: 50_000, cache_read: 50_000, output: 90_000 } }
+  const sim = new Sim({ rates: { p1: 3 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  sim.read().read()
+  for (let i = 0; i < 4; i++) {
+    for (const t of SUITE) {
+      const usage = { p1: { ...emptyUsage(), ...mix[t] } }
+      sim.unit({ model: 'p1', task: t, usage, wu: workUnitsOf(usage) }).read()
+    }
+  }
+  const s = summarize([sim.result()], PRICING, PLANS)
+  const c = s.series[0].cells[0]
+  const truth = 3 * SUITE.reduce((t, k) => t + workUnitsOf({ p1: { ...emptyUsage(), ...mix[k] } }), 0)
+  assert.ok(c.windows.weekly.pp_per_suite.lo <= truth && truth <= c.windows.weekly.pp_per_suite.hi)
+  // Over whole suites the weights cancel, so even this mix moves the figure only a little.
+  assert.ok(c.weight_sensitivity >= 0 && c.weight_sensitivity < 0.1, `sensitivity ${c.weight_sensitivity}`)
+})
+
+// Two accounts of one vendor. The big plan's meter moves `ratio` times slower.
+function tierRuns({ ratio, weeks = 4, baseRates = { p1: 1.5, p2: 6 }, bigCells = ['p1', 'p2'], q = 0.1 }) {
+  const rnd = rng(31)
+  const out = []
+  for (let w = 0; w < weeks; w++) {
+    const start = h => new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000 + h * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const one = (account, plan, rates, cells, hour) => {
+      const sim = new Sim({ start: start(hour), account, plan, rates, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q, offset: rnd() * q }] })
+      sim.read().read()
+      for (const model of cells) for (let i = 0; i < 3; i++) sim.suite(model)
+      return sim.wait(60_000).read().result()
+    }
+    out.push(one('acct-base', 'tv/base', baseRates, ['p1', 'p2'], 0))
+    out.push(one('acct-big', 'tv/big', Object.fromEntries(Object.entries(baseRates).map(([k, v]) => [k, v / ratio])), bigCells, 2))
+  }
+  return out
 }
 
-test('tier checks: verdicts from simulated plans whose true ratio is known', () => {
-  const cases = [
-    [5, 'consistent_with_claim'],
-    [2, 'below_claim'],
-    [10, 'above_claim'],
-  ]
-  for (const [ratio, verdict] of cases) {
-    const rows = tierCase(ratio)
-    assert.equal(rows.length, 1)
-    const row = rows[0]
-    assert.equal(row.verdict, verdict, `true ratio ${ratio}`)
-    assert.equal(row.claimed_multiple, 5)
-    assert.equal(row.plan_id, 'tv/big')
-    assert.equal(row.base_plan_id, 'tv/base')
-    assert.ok(row.latest.lo <= ratio * (1 + 1e-9) && row.latest.hi >= ratio * (1 - 1e-9), `ratio ${ratio} in ${row.latest.lo}..${row.latest.hi}`)
-    assert.ok(Math.abs(row.pooled.ratio - ratio) / ratio < 0.1)
-    assert.deepEqual(row.pooled.n_runs, [1, 1])
-    assert.equal(row.days_apart, 1)
+test('tier checks: one row per model and effort that both plans ran, with a verdict from the ratio', () => {
+  const rows = ratio => summarize(tierRuns({ ratio }), PRICING, PLANS).tier_checks
+  const five = rows(5)
+  assert.equal(five.length, 2)
+  for (const r of five) {
+    assert.equal(r.plan_id, 'tv/big')
+    assert.equal(r.base_plan_id, 'tv/base')
+    assert.equal(r.window_kind, 'weekly')
+    assert.equal(r.claimed_multiple, 5)
+    assert.ok(r.ratio.lo <= 5 && 5 <= r.ratio.hi, JSON.stringify(r.ratio))
+    assert.equal(r.verdict, 'consistent_with_claim')
+    assert.ok(r.n_runs.every(n => n >= 1 && n <= 4))
+    assert.equal(r.runs_agree, true)
   }
-})
-
-test('tier checks: a big plan whose meter barely moved is not yet bounded', () => {
-  const rows = tierCase(5, { big: { units: 2, usd: 0.01 } })
-  assert.equal(rows[0].verdict, 'not_yet_bounded')
-  assert.equal(rows[0].latest.hi, null)
-})
-
-test('tier checks: a missing window kind and an inconsistent run are reported as such', () => {
-  const all = summarize(
-    [planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-01T03:00:00Z' }), planRun({ usdPerPp: 0.5, plan: 'tv/big', start: '2026-12-02T03:00:00Z' })],
-    PRICING,
-    PLANS,
-  ).tier_checks
-  assert.equal(all.find(t => t.window_kind === 'session').verdict, 'plan_has_no_such_window')
-  const withSession = summarize(
-    [planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-01T03:00:00Z' }), planRun({ usdPerPp: 0.5, session: 0.05, plan: 'tv/big', start: '2026-12-02T03:00:00Z' })],
-    PRICING,
-    PLANS,
-  ).tier_checks
-  assert.equal(withSession.find(t => t.window_kind === 'session').verdict, 'base_has_no_such_window')
-
-  const base = planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-01T03:00:00Z' })
-  const big = planRun({ usdPerPp: 0.5, plan: 'tv/big', start: '2026-12-02T03:00:00Z' })
-  // The meter moves with no own cost in between: no straight line fits.
-  const last = big.events[big.events.length - 1]
-  big.events.push({ ...structuredClone(last), seq: last.seq + 1 })
-  big.events[big.events.length - 1].windows[0].used_pp += 3
-  const rows = summarize([base, big], PRICING, PLANS).tier_checks.filter(t => t.window_kind === 'weekly')
-  assert.equal(rows[0].verdict, 'inconsistent_run')
-})
-
-test('tier checks compare only like with like (same submitter, adapter and surface)', () => {
-  const runs = [
-    planRun({ usdPerPp: 0.1, plan: 'tv/base', start: '2026-12-01T03:00:00Z', submitter: 'alice' }),
-    planRun({ usdPerPp: 0.5, plan: 'tv/big', start: '2026-12-02T03:00:00Z', submitter: 'bob' }),
-    planRun({ usdPerPp: 0.5, plan: 'tv/big', start: '2026-12-02T03:00:00Z', submitter: 'alice', surface: 'ide' }),
-  ]
-  assert.deepEqual(summarize(runs, PRICING, PLANS).tier_checks, [])
-})
-
-// The runner stops a run as soon as the displayed weekly movement reaches its budget. The
-// last reading is then just past a display step while the first one is at a random place
-// between steps, so first-to-last displayed movement overstates the true movement by about
-// half a step (25% at a 2-point budget). Pooling therefore counts only step to step.
-test('poolRuns is close to unbiased when every run stops at its displayed budget', () => {
-  const r = rng(99)
-  const truth = 0.5 // USD per point
-  const analyses = []
-  for (let i = 0; i < 300; i++) {
-    const sim = new Sim({ meters: [{ id: 'weekly', s: 1 / truth, q: 1, offset: r(), startPp: 10, primary: true }], start: '2026-12-01T00:00:00Z', runSuffix: `-${i}` })
-    sim.meter()
-    const first = sim.events[0].windows[0].used_pp
-    for (let n = 0; n < 200; n++) {
-      sim.unit({ usd: 0.05 }).meter()
-      if (sim.events[sim.events.length - 1].windows[0].used_pp - first >= 2) break
-    }
-    analyses.push(analyzeResult(sim.result(), PRICING))
+  assert.deepEqual(five.map(r => r.model).sort(), ['p1', 'p2'])
+  for (const r of rows(2)) {
+    assert.ok(r.ratio.hi < 5)
+    assert.equal(r.verdict, 'below_claim')
   }
-  const p = poolRuns(analyses, 'weekly')
-  const bias = p.usd_per_pp / truth - 1
-  assert.ok(Math.abs(bias) < 0.05, `pooled ${p.usd_per_pp} vs truth ${truth}: bias ${(bias * 100).toFixed(1)}%`)
+  for (const r of rows(12)) assert.equal(r.verdict, 'above_claim')
 })
 
-// When one window mixes a one-decimal reading (rounded) with a whole-percent reading (cut
-// down), the two displays do not share one offset. With the larger step alone, the true
-// slope could fall outside the interval and the floor could exceed the truth.
-test('a window that mixes 0.1 and 1 point readings keeps the floor at or below the truth', () => {
-  // True cost: 1 USD per point. Reading 1 is one-decimal at 10.96 (shows 11.0); reading 2
-  // is whole-percent at 11.99 (shows 11) after 1.03 USD of own work.
-  const r = {
-    schema_version: SCHEMA_VERSION,
-    protocol_version: PROTOCOL_VERSION,
-    run_id: '20261220T030000Z-mixed',
-    kind: 'scheduled',
-    status: 'ok',
-    submitter: 'tester',
-    account: { id: 'mixed', plan: 'tv/base', vendor: 'tv' },
-    harness: { adapter: 'sim', surface: 'cli', version: '1.0.0', os: 'win32', bench_version: '0.0.0' },
-    started_at: '2026-12-20T03:00:00Z',
-    finished_at: '2026-12-20T03:03:00Z',
-    events: [
-      { seq: 0, type: 'meter', at: '2026-12-20T03:00:00Z', source: 'fine', windows: [{ id: 'weekly', kind: 'weekly', used_pp: 11, step_pp: 0.1 }] },
-      { seq: 1, type: 'unit', at: '2026-12-20T03:01:00Z', role: 'suite', cell: { model: 'p1', effort: null }, task: 't', duration_ms: 1, ok: true, usage_by_model: usageOf('p1', 1.03) },
-      { seq: 2, type: 'meter', at: '2026-12-20T03:02:00Z', source: 'coarse', windows: [{ id: 'weekly', kind: 'weekly', used_pp: 11, step_pp: 1 }] },
-    ],
-    flags: [],
-  }
-  assert.deepEqual(validateResult(r), [])
-  const w = analyzeResult(r, PRICING).windows.weekly
-  assert.ok(w.usd_per_pp.lo <= 1, `floor ${w.usd_per_pp.lo} is above the true 1 USD per point`)
-  assert.ok(analyzeResult(r, PRICING).flags.includes('mixed_displays:weekly'))
+test('tier checks: plans that ran different models are not compared across models', () => {
+  // The big plan ran only p2. A comparison of the whole accounts would mix p1 into the base.
+  const s = summarize(tierRuns({ ratio: 5, bigCells: ['p2'] }), PRICING, PLANS)
+  assert.deepEqual(s.tier_checks.map(r => r.model), ['p2'])
+  assert.equal(s.tier_checks[0].verdict, 'consistent_with_claim')
+  // No model in common at all.
+  const runs = tierRuns({ ratio: 5, bigCells: ['p2'] }).map(r => (r.account.id === 'acct-base' ? { ...r, events: r.events.filter(e => e.type !== 'unit' || e.cell.model === 'p1') } : r))
+  const t = summarize(runs, PRICING, PLANS).tier_checks
+  assert.equal(t.length, 1)
+  assert.equal(t[0].verdict, 'no_common_cell')
+  assert.equal(t[0].ratio, null)
 })
 
-test('random timelines with two display sources: the interval still contains the truth', () => {
-  const g = rng(5)
-  const show = (p, q, mode) => {
-    const k = mode === 'round' ? Math.round(p / q) : mode === 'ceil' ? Math.ceil(p / q) : Math.floor(p / q)
-    return Math.round(k * q * 1e6) / 1e6
+test('tier checks: too little movement is not yet bounded, and wide ranges are not yet resolved', () => {
+  // Whole-percent meters and a big plan that barely moves: no estimate on the big plan.
+  const faint = summarize(tierRuns({ ratio: 40, weeks: 1, q: 1 }), PRICING, PLANS).tier_checks
+  assert.ok(faint.every(r => r.verdict === 'not_yet_bounded' && r.ratio === null))
+  // One week on a whole-percent meter: an estimate on both sides, and a wide range.
+  const wide = summarize(tierRuns({ ratio: 5, weeks: 1, q: 1, baseRates: { p1: 3, p2: 6 } }), PRICING, PLANS).tier_checks
+  assert.ok(wide.some(r => r.verdict === 'not_yet_resolved'))
+  assert.ok(wide.every(r => r.verdict !== 'below_claim' && r.verdict !== 'above_claim'))
+})
+
+test('tier checks: a missing window kind and unlike harnesses', () => {
+  const runs = tierRuns({ ratio: 5, weeks: 1 })
+  const noWeekly = runs.map(r => (r.account.id === 'acct-base' ? { ...r, events: r.events.map(e => (e.type === 'meter' ? { ...e, windows: e.windows.map(w => ({ ...w, id: 'session', kind: 'session' })) } : e)) } : r))
+  const t = summarize(noWeekly, PRICING, PLANS).tier_checks
+  assert.equal(t.length, 1)
+  assert.equal(t[0].verdict, 'base_has_no_such_window')
+  // Another surface on the base plan: nothing to compare with.
+  const other = runs.map(r => (r.account.id === 'acct-base' ? { ...r, harness: { ...r.harness, surface: 'desktop' } } : r))
+  assert.deepEqual(summarize(other, PRICING, PLANS).tier_checks, [])
+})
+
+test('poolCellWindow and poolSeries: empty input', () => {
+  assert.deepEqual(poolSeries([], null), [])
+  assert.equal(poolCellWindow([], { model: 'p1', effort: 'low' }, 'weekly'), null)
+})
+
+test('the published summary holds no raw series', () => {
+  const s = summarize([standardRun({ start: '2026-06-04T03:00:00Z', offset: 0.2, rates: { p1: 0.3, p2: 3 } })], PRICING, PLANS)
+  const text = JSON.stringify(s)
+  assert.ok(!text.includes('"raw"'))
+  assert.ok(!text.includes('"segments":['))
+  // And it survives a round trip through JSON with every number finite or null.
+  const walk = v => {
+    if (typeof v === 'number') assert.ok(Number.isFinite(v))
+    else if (v && typeof v === 'object') Object.values(v).forEach(walk)
   }
-  for (let trial = 0; trial < 300; trial++) {
-    const s = 1 + g() * 10
-    const modes = [['floor', 'round', 'ceil'][trial % 3], ['round', 'ceil', 'floor'][(trial >> 1) % 3]]
-    const sources = [{ name: 'coarse', q: 1, mode: modes[0] }, { name: 'fine', q: 0.1, mode: modes[1] }]
-    const sim = new Sim({ meters: [{ id: 'weekly', s, primary: true }] })
-    const p0 = 10 + g() * 20
-    const events = []
-    let x = 0
-    const read = () => {
-      const src = sources[g() < 0.5 ? 0 : 1]
-      events.push({ type: 'meter', at: sim.stamp(), source: src.name, windows: [{ id: 'weekly', kind: 'weekly', used_pp: show(p0 + s * x, src.q, src.mode), step_pp: src.q }] })
-    }
-    read()
-    for (let i = 0; i < 2 + Math.floor(g() * 15); i++) {
-      const usd = 0.01 + g() * 0.3
-      x += usd
-      events.push({ type: 'unit', at: sim.stamp(), role: 'suite', cell: { model: 'p1', effort: null }, task: 't', duration_ms: 1, ok: true, usage_by_model: usageOf('p1', usd) })
-      read()
-    }
-    sim.events = events
-    const w = analyzeResult(sim.result(), PRICING).windows.weekly
-    assert.ok(w.consistent, `trial ${trial}`)
-    contains(w, 1 / s, `trial ${trial}`)
-  }
+  walk(JSON.parse(text))
 })

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
-import { checkStale, loadResults, renderMarkdown, parseArgs } from '../scripts/check-stale.mjs'
+import { checkStale, loadResults, renderMarkdown, parseArgs, md } from '../scripts/check-stale.mjs'
 
 const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'check-stale.mjs')
 const NOW = '2027-01-20T12:00:00Z'
@@ -168,4 +168,34 @@ test('command line: reads a folder, prints JSON, exit 3 when stale and 0 when fr
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('text from result files cannot mention a user or a team in the issue', () => {
+  const detail = 'npm error 404 @some-org/some-team is not in the registry, ask @someone'
+  const rep = checkStale([run({ account: 'acct-q', at: daysAgo(20), status: 'error', detail })], { now: NOW })
+  const body = renderMarkdown(rep)
+  assert.ok(body.includes('some-org/some-team'), 'the text is still there')
+  assert.ok(!/@[A-Za-z0-9]/.test(body), 'no "@" is followed directly by a name')
+  assert.ok(body.includes('@\u200bsome-org') && body.includes('@\u200bsomeone'))
+  assert.equal(md('@a @b'), '@\u200ba @\u200bb')
+})
+
+test('the cut to 200 characters cannot leave a lone backslash in front of a table border', () => {
+  // The 200th character needs an escape. A cut after the escape would keep the backslash
+  // and drop the character, and the backslash would then escape the border that follows.
+  for (const ch of ['|', '`', '*', '_', '<', '\\', '[']) {
+    const out = md(`${'a'.repeat(199)}${ch}tail`)
+    assert.equal(out, `${'a'.repeat(199)}\\${ch}`, ch)
+  }
+  // Every backslash in the output is the first half of an escape pair.
+  const out = md(`${'\\|'.repeat(150)}`)
+  assert.equal(out.replace(/\\[`|<>*_[\]\\]/g, ''), '')
+  // In a table row: the cells stay six, whatever the account id is.
+  const longId = `${'a'.repeat(199)}|`
+  const rep = checkStale([run({ account: longId, at: daysAgo(20) })], { now: NOW })
+  const row = renderMarkdown(rep).split('\n').find(l => l.startsWith('| aaa'))
+  assert.equal(row.replace(/\\./g, '').split('|').length, 8, 'six cells have seven borders')
+  // Line breaks are removed before the cut, as before.
+  assert.equal(md('one\r\ntwo'), 'one two')
+  assert.equal(md(null), '')
 })

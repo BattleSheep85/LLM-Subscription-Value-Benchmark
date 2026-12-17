@@ -18,7 +18,11 @@ import {
   agyErrorFrom,
   parseOutputJson,
   MIN_VERSION,
+  CONFIG_KEYS,
+  SOURCE,
 } from '../bench/adapters/antigravity.mjs'
+import { ADAPTER_CONFIG_KEYS } from '../bench/adapters/index.mjs'
+import { stepTracker } from '../bench/adapters/common.mjs'
 import { runAccount, unitEvent } from '../bench/runner.mjs'
 import { normalizeConfig } from '../bench/config.mjs'
 import { validateResult, findPrivateData, SCHEMA_VERSION, PROTOCOL_VERSION } from '../shared/schema.mjs'
@@ -136,16 +140,39 @@ test('windows: remaining becomes used, an epoch reset is dropped, count buckets 
       { buckets: [{ id: '3p-5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }, { id: 'img-count', remaining_amount: '40' }] },
     ],
   })
-  const { windows, countOnly } = windowsFromBuckets(buckets, 1)
+  const { windows, countOnly } = windowsFromBuckets(buckets)
   assert.deepEqual(countOnly, ['img-count'])
   const s = windows.find(w => w.id === 'session')
-  assert.equal(s.used_pp, 0.3064)
-  assert.equal(s.step_pp, 1)
+  assert.equal(s.used_pp, 0.3064, 'the value is kept, not rounded to whole percent')
   assert.equal(s.resets_at, '2026-12-17T15:00:00Z')
   assert.equal(windows.find(w => w.id === 'weekly').used_pp, 0.0766)
   const p3 = windows.find(w => w.id === 'session:3p')
   assert.equal(p3.used_pp, 0)
   assert.equal(p3.resets_at, undefined)
+  // The step is not assumed to be 1. It is what the values of the source show.
+  assert.ok(windows.every(w => w.step_pp === 0.01), JSON.stringify(windows.map(w => w.step_pp)))
+})
+
+test('windows: the step belongs to the source for the whole run, unless the account sets it', () => {
+  const b = f => [{ vendorId: 'gemini-5h', window: null, fraction: f, amount: null, resetsAt: null, disabled: false }, { vendorId: 'gemini-weekly', window: null, fraction: 0.98, amount: null, resetsAt: null, disabled: false }]
+  const rule = stepTracker()
+  const steps = f => windowsFromBuckets(b(f), rule).windows.map(w => w.step_pp)
+  assert.deepEqual(steps(0.9), [1, 1], 'whole numbers only: 1')
+  // Float noise is not taken for a finer step: (1 - 0.89) * 100 is 10.999999999999996.
+  assert.deepEqual(steps(0.89), [1, 1])
+  assert.equal(windowsFromBuckets(b(0.89), rule).windows[0].used_pp, 11)
+  assert.deepEqual(steps(0.905), [0.1, 0.1], 'one decimal seen: 0.1, for every window of the source')
+  assert.deepEqual(steps(0.9), [0.1, 0.1], 'a later whole value does not bring the step back to 1')
+  assert.deepEqual(steps(0.90123), [0.01, 0.01])
+  // meter.step_pp of the account replaces the rule.
+  const set = stepTracker({ configured: 1 })
+  assert.deepEqual(windowsFromBuckets(b(0.905), set).windows.map(w => w.step_pp), [1, 1])
+  assert.equal(windowsFromBuckets(b(0.905), set).windows[0].used_pp, 9.5, 'the value is still not rounded')
+  assert.equal(SOURCE, 'agy_usage_json')
+})
+
+test('the key list of the adapter is the one the configuration loader uses', () => {
+  assert.deepEqual(CONFIG_KEYS, ADAPTER_CONFIG_KEYS.antigravity)
 })
 
 test('combineReads: median and spread; a reset that moves and a missing window are noted', () => {
@@ -160,6 +187,16 @@ test('combineReads: median and spread; a reset that moves and a missing window a
   assert.equal(b.windows[0].spread_pp, 1)
   // Even count: mean of the middle two.
   assert.equal(combineReads([[w('session', 1)], [w('session', 2)]]).windows[0].used_pp, 1.5)
+  // The step of a reading is the finest one of its reads, for every window.
+  const fine = (id, used, step) => ({ id, kind: 'session', used_pp: used, step_pp: step })
+  const mixed = combineReads([[fine('session', 10, 1), fine('weekly', 2, 1)], [fine('session', 9.5, 0.1), fine('weekly', 2, 0.1)], [fine('session', 10, 0.1), fine('weekly', 2, 0.1)]])
+  assert.deepEqual(mixed.windows.map(x => x.step_pp), [0.1, 0.1])
+  assert.equal(mixed.windows[0].used_pp, 10)
+  assert.equal(mixed.windows[0].spread_pp, 0.5)
+  // Float noise is removed from the median and the spread.
+  const noisy = combineReads([[fine('session', 10.1, 0.1)], [fine('session', 10.3, 0.1)]])
+  assert.equal(noisy.windows[0].used_pp, 10.2)
+  assert.equal(noisy.windows[0].spread_pp, 0.2)
   const c = combineReads([[w('session', 5, '2026-12-17T15:00:00Z'), w('weekly', 2)], [w('session', 5, '2026-12-17T18:00:00Z')]])
   assert.match(c.notes.join(' '), /reset time changed between reads: session/)
   assert.match(c.notes.join(' '), /missing in some reads: weekly/)
@@ -252,7 +289,7 @@ test('probe: signed-in plan login with credits off is the subscription; nothing 
     assert.ok(!text.includes('/home/someone'))
     const calls = await t.calls()
     assert.ok(calls.every(c => !c.env.GEMINI_API_KEY && !c.env.AGY_ADC_AUTH), 'API key and ADC variables are removed')
-    // The documented form for the read-only slash commands; no prompt goes on argv.
+    // The documented form for the read-only slash commands. No prompt goes on argv.
     assert.ok(calls.some(c => c.argv.join(' ') === '-p /config --output-format json'))
     assert.ok(calls.some(c => c.argv.join(' ') === 'usage --json'))
     assert.deepEqual(t.adapter.flags, [])
@@ -394,7 +431,8 @@ test('readMeter: three free reads, median and spread, neutral ids, valid against
     const s = m.windows.find(w => w.id === 'session')
     assert.equal(s.used_pp, 10)
     assert.equal(s.spread_pp, 1.5)
-    assert.equal(s.step_pp, 1)
+    // One read showed 9.5, so this source has a one-decimal display.
+    assert.ok(m.windows.every(w => w.step_pp === 0.1), JSON.stringify(m.windows.map(w => w.step_pp)))
     const wk = m.windows.find(w => w.id === 'weekly')
     assert.equal(wk.primary, true)
     assert.equal(wk.spread_pp, 0)
@@ -475,6 +513,34 @@ test('readMeter: a changed read is read again; a bounce is rejected and a real s
     assert.equal((await t.calls()).filter(c => c.argv[0] === 'usage').length, 2)
   } finally {
     await t.cleanup()
+  }
+})
+
+test('readMeter: the step is tracked over the readings of a run and never gets coarser', async () => {
+  // First reading (three reads): whole numbers. Second reading: one read shows 10.5.
+  // Third reading: whole numbers again.
+  const t = await setup({ extraEnv: { FAKE_AGY_5H: '0.90,0.90,0.90,0.895,0.89,0.89,0.89' } })
+  try {
+    const a = await t.adapter.readMeter()
+    assert.ok(a.windows.every(w => w.step_pp === 1), 'whole numbers only so far')
+    const b = await t.adapter.readMeter()
+    assert.equal(b.windows.find(w => w.id === 'session').used_pp, 11)
+    assert.ok(b.windows.every(w => w.step_pp === 0.1), 'a read showed one decimal')
+    const c = await t.adapter.readMeter()
+    assert.equal(c.windows.find(w => w.id === 'session').used_pp, 11)
+    assert.ok(c.windows.every(w => w.step_pp === 0.1), 'the step stays')
+    assert.deepEqual(validateEvents([{ kind: 'meter', m: a }, { kind: 'meter', m: b }, { kind: 'meter', m: c }]), [])
+  } finally {
+    await t.cleanup()
+  }
+  // An account that knows its display steps by one point says so.
+  const set = await setup({ meter: { step_pp: 1 }, extraEnv: { FAKE_AGY_5H: '0.905,0.905,0.905' } })
+  try {
+    const m = await set.adapter.readMeter()
+    assert.equal(m.windows.find(w => w.id === 'session').used_pp, 9.5)
+    assert.ok(m.windows.every(w => w.step_pp === 1))
+  } finally {
+    await set.cleanup()
   }
 })
 
@@ -589,6 +655,40 @@ test('readMeter: a falling AI credit figure is reported as overage; credits off 
   }
 })
 
+test('readMeter: overage_enabled is the AI credit setting the login check read', async () => {
+  for (const [scenario, expect] of [
+    ['', false],
+    ['credits_rows', false],
+    ['credits_on', true],
+    ['credits_missing', null],
+  ]) {
+    const t = await setup({ scenario })
+    try {
+      const before = await t.adapter.readMeter()
+      assert.equal(before.overage_enabled, null, `${scenario}: not known before the login check`)
+      const p = await t.adapter.probe()
+      // The probe rule stays: a run does not start while the setting is on.
+      assert.equal(p.ok, scenario !== 'credits_on', scenario)
+      const m = await t.adapter.readMeter()
+      assert.equal(m.ok, true, m.error)
+      assert.equal(m.overage_enabled, expect, scenario)
+      assert.deepEqual(validateEvents([{ kind: 'meter', m }]), [], scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+  // A reading that failed still says what the setting was.
+  const t = await setup({ scenario: 'credits_on,usage_bad' })
+  try {
+    await t.adapter.probe()
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, false)
+    assert.equal(m.overage_enabled, true)
+  } finally {
+    await t.cleanup()
+  }
+})
+
 // ---------------------------------------------------------------------------------------
 // runUnit
 
@@ -690,11 +790,63 @@ test('runUnit: failures are reported with scrubbed text; limits are recognised',
   }
 })
 
-test('runUnit: a model named in the result is used; unsafe names are refused without running', async () => {
+test('runUnit: a unit with no token usage fails, with the words every adapter uses', async () => {
+  for (const scenario of ['no_usage', 'zero_usage']) {
+    const t = await setup({ scenario })
+    try {
+      const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+      assert.equal(r.ok, false, scenario)
+      assert.match(r.error, /^the harness reported no token usage/, scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+})
+
+test('runUnit: a result that names another model fails the unit, with the rule every adapter uses', async () => {
+  for (const [scenario, other] of [
+    ['other_model', 'gemini-4-neon'],
+    // No alias list exists: the effort in the name is another id.
+    ['model_with_effort', 'gemini-4-carbon-high'],
+  ]) {
+    const t = await setup({ scenario })
+    try {
+      const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+      assert.equal(r.ok, false, scenario)
+      assert.equal(r.error, `the unit ran on ${other}, not on gemini-4-carbon`, scenario)
+      assert.deepEqual(Object.keys(r.usage_by_model), [other], 'the tokens are booked on the model that did the work')
+      assert.deepEqual(validateEvents([{ kind: 'unit', r }]), [], scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+  // A name that is not a plain id cannot be compared. The run says so with a flag.
+  const t = await setup({ scenario: 'model_display_name' })
+  try {
+    const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, true, r.error)
+    assert.deepEqual(Object.keys(r.usage_by_model), ['gemini-4-carbon'])
+    assert.deepEqual(t.adapter.flags, ['reported_model_unreadable'])
+  } finally {
+    await t.cleanup()
+  }
+  // No model in the result: nothing to compare, no flag.
+  const plain = await setup()
+  try {
+    const r = await plain.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: plain.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, true, r.error)
+    assert.deepEqual(plain.adapter.flags, [])
+  } finally {
+    await plain.cleanup()
+  }
+})
+
+test('runUnit: the same model under a dated name is used; unsafe names are refused without running', async () => {
   const t = await setup({ scenario: 'reported_model' })
   try {
     const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
-    assert.deepEqual(Object.keys(r.usage_by_model), ['gemini-4-carbon-high'])
+    assert.equal(r.ok, true, r.error)
+    assert.deepEqual(Object.keys(r.usage_by_model), ['gemini-4-carbon-20261201'])
     const before = (await t.calls()).length
     const bad = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: { model: 'a b', effort: null }, cwd: t.work, timeoutMs: 30_000 })
     assert.equal(bad.ok, false)
@@ -787,8 +939,13 @@ test('a full run with the fake harness produces a valid, private-data-free resul
     const units = result.events.filter(e => e.type === 'unit')
     assert.equal(units.length, 3)
     assert.ok(units.every(u => u.billing === 'subscription' && u.overage === false))
+    assert.ok(!result.flags.includes('overage_enabled'))
     const meters = result.events.filter(e => e.type === 'meter')
     assert.ok(meters.every(m => m.free === true))
+    // Every window of a reading carries the step of the source, and it never gets coarser.
+    const steps = meters.map(m => m.windows.map(w => w.step_pp))
+    assert.ok(steps.every(ws => ws.every(x => x === ws[0])), JSON.stringify(steps))
+    for (let i = 1; i < steps.length; i++) assert.ok(steps[i][0] <= steps[i - 1][0], JSON.stringify(steps))
     // The bounce scenario passes the idle check: the median does not move without work.
     assert.equal(result.idle_check.moved, false)
     const first = meters[0].windows.find(w => w.id === 'session').used_pp

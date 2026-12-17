@@ -242,3 +242,61 @@ test('validatePlans rejects each class of bad plan', () => {
   has(m(p => { p.plans[1].claims[0].source_url = 'x' }), /claims\[0\]\.source_url: has an invalid format/)
   assert.deepEqual(m(p => { p.plans[1].claims[0].window_kind = 'unspecified' }), [])
 })
+
+// ---- private data: the forms an adversarial review found, and the id fields ----
+
+test('private data: every form of the shared pattern list is caught in a result', () => {
+  const detail = text => mutate(r => { r.status_detail = text })
+  // Windows homes in the forms that the first list missed.
+  has(detail('ENOENT C:\\\\Users\\\\alice\\\\AppData'), /looks like a Windows home path/)
+  has(detail('open C:/Users/alice/AppData'), /looks like a Windows home path/)
+  has(detail('open "C:\\Users\\Alice Example\\x"'), /looks like a Windows home path/)
+  has(detail('open \\Users\\alice\\x'), /looks like a Windows home path/)
+  // POSIX homes.
+  has(detail('config at /root/.config/tool'), /looks like a home directory path/)
+  has(detail('open /mnt/c/Users/alice/x'), /looks like a home directory path/)
+  // Token shapes.
+  for (const t of ['ghs_abcd1234efgh', 'ghu_abcd1234efgh', 'ghr_abcd1234efgh', 'AKIAIOSFODNN7EXAMPLE', 'xoxb-1234567890-abcdef', '1//0abcdefghIJKLMNOP', 'Bearer abcdefghijklmnop1234']) {
+    has(detail(`token ${t} refused`), /looks like a credential/)
+  }
+  // Long ids.
+  has(detail('session 123e4567-e89b-12d3-a456-426614174000 ended'), /looks like an account or session id/)
+  has(detail('organization org-AbCdEfGhIjKlMnOpQrStUvWx'), /looks like an account or session id/)
+  has(mutate(r => { r.events[1].error = 'thread 123e4567-e89b-12d3-a456-426614174000' }), /\$\.events\[1\]\.error: looks like an account or session id/)
+  has(mutate(r => { r.notes = 'multi.part@mail.example.co.uk' }), /looks like an e-mail address/)
+})
+
+test('private data: an id-shaped value is allowed only in the labels that the owner chooses', () => {
+  const uuid = '123e4567-e89b-12d3-a456-426614174000'
+  // A run id, an account id and a submitter are labels. A label can have the shape of an id.
+  assert.deepEqual(mutate(r => { r.run_id = `20261220T030000Z-${uuid}` }), [])
+  assert.deepEqual(mutate(r => { r.account.id = uuid }), [])
+  assert.deepEqual(findPrivateData({ run_id: uuid, account: { id: uuid }, submitter: 'org-AbCdEfGhIjKlMnOp' }), [])
+  // The other patterns still apply to those fields.
+  assert.notDeepEqual(findPrivateData({ run_id: 'someone@example.com' }), [])
+  assert.notDeepEqual(findPrivateData({ account: { id: 'sk-abcdefgh12345678' } }), [])
+  // The same value in any other field is reported, also in a field with a similar name.
+  for (const [path, value] of [['$.notes', { notes: uuid }], ['$.account.plan', { account: { plan: uuid } }], ['$.harness.version', { harness: { version: uuid } }], ['$.events[0].run_id', { events: [{ run_id: uuid }] }]]) {
+    const hits = findPrivateData(value)
+    assert.ok(hits.some(h => h.startsWith(`${path}:`) && /account or session id/.test(h)), `${path}: ${hits.join(' | ')}`)
+  }
+  // A key is never a label.
+  assert.ok(findPrivateData({ [uuid]: 1 }).some(h => h.includes('<key>')))
+})
+
+test('account.id and submitter must be safe folder names', () => {
+  for (const id of ['acct-a', 'Plan_A.2', 'a', 'x'.repeat(64), '0']) {
+    assert.deepEqual(mutate(r => { r.account.id = id }), [], id)
+  }
+  for (const id of ['a/b', 'a\\b', '../x', '..', 'a..b', 'a/../../etc', 'a:b', 'a@b', 'a+b', 'a b', '.hidden', '-a', '_a', '', 'x'.repeat(65), 'trailing.']) {
+    has(mutate(r => { r.account.id = id }), /\$\.account\.id: /)
+  }
+  // Device names of Windows cannot be folders there, with or without an extension.
+  for (const id of ['nul', 'CON', 'com1', 'lpt9.txt', 'Aux']) {
+    has(mutate(r => { r.account.id = id }), /\$\.account\.id: is a device name on Windows/)
+  }
+  for (const s of ['tester', 'Some-Name', 'a', 'a_b']) assert.deepEqual(mutate(r => { r.submitter = s }), [], s)
+  for (const s of ['a/b', '../x', 'a.b', 'a b', '', '-a', 'x'.repeat(40), 'nul']) {
+    has(mutate(r => { r.submitter = s }), /\$\.submitter: /)
+  }
+})

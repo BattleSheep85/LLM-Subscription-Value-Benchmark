@@ -168,11 +168,15 @@ export function checkStale(results, opts = {}) {
 }
 
 // Text from result files goes into a GitHub issue. Keep it on one line and inert.
-function md(text) {
+// The text is cut first and escaped after that. A cut after the escape could leave a lone
+// backslash at the end, and that backslash would escape the next table border.
+// An "@" gets a zero-width space after it, so the text cannot mention a user or a team.
+export function md(text) {
   return String(text ?? '')
     .replace(/[\r\n]+/g, ' ')
-    .replace(/[`|<>*_[\]\\]/g, c => `\\${c}`)
     .slice(0, 200)
+    .replace(/[`|<>*_[\]\\]/g, c => `\\${c}`)
+    .replace(/@/g, '@\u200b')
 }
 
 const STATUS_HINTS = {

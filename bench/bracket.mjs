@@ -11,6 +11,12 @@
 // The result is a run of kind "desktop_bracket" with one unit of role "desktop". Where the
 // app writes session transcripts that the harness's adapter can read, the unit carries
 // token counts. Where it does not, the unit records meter movement only.
+//
+// Before the task starts, the same gates apply as for a command-line run (bench/runner.mjs,
+// steps 1 and 2): the billing rule, paid overage in use or switched on, the idle check with
+// local activity, and the "stop at this much used" limit. The statuses, texts and flags
+// are the same. A bracket has no points budget: it measures one task, and budget.max_pp
+// does not apply to it.
 
 import os from 'node:os'
 import path from 'node:path'
@@ -80,6 +86,7 @@ export async function runBracket(account, deps) {
   const push = e => events.push({ seq: seq++, ...e })
   const idleInfo = { wait_seconds: account.idle.wait_seconds, moved: false, other_processes: 0, attempts: 0 }
   let version = null
+  const isPercent = w => (w.unit ?? 'percent') === 'percent'
 
   const finish = (status, detail) => {
     const result = {
@@ -100,7 +107,13 @@ export async function runBracket(account, deps) {
     }
     if (detail) result.status_detail = clip(scrub(detail))
     const problems = validateResult(result)
-    if (problems.length) throw new Error(`internal error: the result did not validate:\n  - ${problems.slice(0, 10).join('\n  - ')}`)
+    if (problems.length) {
+      // Never hand out a result that fails validation. The caller keeps it outside the
+      // results folder, because the measurement may have used plan allowance.
+      const err = new Error(`internal error: the result did not validate:\n  - ${problems.slice(0, 10).join('\n  - ')}`)
+      err.result = result
+      throw err
+    }
     return result
   }
 
@@ -111,40 +124,85 @@ export async function runBracket(account, deps) {
     if (m.ok) {
       const e = { type: 'meter', at, windows: m.windows, source: m.source }
       if (m.free) e.free = true
-      if (note ?? m.note) e.note = clip(note ?? m.note)
+      if (note ?? m.note) e.note = clip(scrub(note ?? m.note))
       push(e)
     }
+    // Paid overage that comes into use is recorded whenever a reading shows it.
+    if (m.overage === true) flags.add('overage_in_use')
     return m
   }
 
+  // 1. Login and billing, as for a command-line run.
   const pr = await adapter.probe()
+  version = pr.version ?? null
+  if (adapter.envScrubbed === false) flags.add('env_not_scrubbed')
+  // Flags an adapter set for the whole run. Names that are not plain ids are dropped.
+  for (const f of adapter.flags ?? []) if (typeof f === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(f)) flags.add(f)
   if (!pr.ok) return finish('skipped_auth', pr.problems[0] ?? 'the harness is not ready')
-  // Same rule as a command-line run: stop when the login is shown to bill something else.
   if (pr.billing && pr.billing !== 'subscription' && pr.billing !== 'unknown') return finish('skipped_auth', `billing mode is ${pr.billing}, not the subscription`)
+  if (pr.billing !== 'subscription') {
+    // The harness could not say what this login bills to. The owner of the account has to
+    // accept the unknown, as for a command-line run.
+    if (account.allow_billing_unknown !== true) {
+      return finish('skipped_auth', 'the harness could not confirm that this login bills to the subscription: check the login, or set "allow_billing_unknown": true on the account')
+    }
+    flags.add('billing_unconfirmed')
+  }
 
   const t = workload.getTask(task)
   const dir = path.join(deps.workDir ?? path.join(os.homedir(), '.llm-sub-bench'), 'desktop', account.id, task)
   const fx = await workload.prepareFixture(task, dir)
   const preparedAt = await newestChange(dir)
 
-  // Idle gate, as for a command-line run.
+  // 2. Idle gate, as for a command-line run.
   let first = await read('idle check')
-  if (!first.ok) return finish('error', first.error ?? 'could not read the plan meter')
+  if (!first.ok) {
+    const apiKey = first.billing === 'api_key' || first.probeUnit?.billing === 'api_key'
+    return finish(apiKey ? 'skipped_auth' : 'error', first.error ?? 'could not read the plan meter')
+  }
+  if (first.overage === true) return finish('skipped_near_limit', 'paid overage is in use on this account')
+  // Paid overage that is switched on can bill money the moment a limit is reached. The
+  // desktop task starts only if the owner of the account accepts that in the configuration.
+  if (first.overage_enabled === true) {
+    flags.add('overage_enabled')
+    if (account.allow_overage_enabled !== true) {
+      return finish('skipped_near_limit', 'paid overage is switched on for this account: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account')
+    }
+  }
+  // One quiet wait is enough when nothing moved. After any movement two are needed.
   let idle = false
-  while (idleInfo.attempts < account.idle.attempts) {
+  let quiet = 0
+  let quietNeeded = 1
+  let last = first
+  while (!idle && idleInfo.attempts < account.idle.attempts) {
     idleInfo.attempts++
     log(`idle check ${idleInfo.attempts}: waiting ${account.idle.wait_seconds} s`)
     await sleep(account.idle.wait_seconds * 1000)
     const second = await read('idle check')
     if (!second.ok) return finish('error', second.error ?? 'could not read the plan meter')
-    if (!windowMoved(first.windows, second.windows)) {
-      idle = true
-      break
+    const meterMoved = windowMoved(first.windows, second.windows)
+    const local = adapter.localActivity ? await adapter.localActivity(account.idle.recent_activity_minutes) : null
+    if (!meterMoved && !(local && local.active)) {
+      quiet++
+      if (quiet >= quietNeeded) idle = true
+    } else {
+      quiet = 0
+      quietNeeded = 2
+      idleInfo.moved = idleInfo.moved || meterMoved
+      if (local && local.active) flags.add('local_activity_seen')
     }
-    idleInfo.moved = true
     first = second
+    last = second
   }
-  if (!idle) return finish('skipped_not_idle', 'the plan meter moved while nothing was running')
+  if (!idle) return finish('skipped_not_idle', idleInfo.moved ? 'the plan meter moved while nothing was running' : 'another session on this machine used the same login recently')
+  if (quietNeeded > 1) flags.add('idle_gate_saw_movement')
+  // Never start when a window is close to its limit. Windows that count something other
+  // than percent, and windows the account ignores, are left out, as in the runner.
+  {
+    const ignored = account.budget.ignore_windows ?? []
+    const near = last.windows.find(w => !ignored.includes(w.id) && isPercent(w) && w.used_pp >= account.budget.stop_at_used_pp)
+    if (near) return finish('skipped_near_limit', `window ${near.id} shows ${near.used_pp}% used`)
+  }
 
   const t0 = now().getTime()
   log(`Ready. Run this task in the desktop app's agent mode, in the folder:\n    ${dir}\n  Prompt:\n    ${t.prompt}`)

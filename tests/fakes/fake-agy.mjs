@@ -212,7 +212,14 @@ async function main() {
     }
     if (has('finished_timeout')) result.finished_reason = 'print_timeout'
     if (has('no_usage')) delete result.usage
-    if (has('reported_model')) result.model = 'gemini-4-carbon-high'
+    // A `model` field in the result is not verified to exist. These switches add one: the
+    // requested model under a dated name, another model, the requested model with the
+    // effort in the name, and a display name that is not a plain id.
+    const asked = argv[argv.indexOf('--model') + 1]
+    if (has('reported_model')) result.model = `${asked}-20261201`
+    if (has('other_model')) result.model = 'gemini-4-neon'
+    if (has('model_with_effort')) result.model = `${asked}-high`
+    if (has('model_display_name')) result.model = 'Gemini 4 Carbon (High)'
     out(`${JSON.stringify(result)}\n`)
     return 0
   }

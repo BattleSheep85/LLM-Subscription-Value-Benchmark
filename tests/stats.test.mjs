@@ -1,156 +1,316 @@
-import { test } from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
-import { slopeInterval, intersectIntervals, costPerPoint, segmentByWindow, estimateWindow, ratioInterval } from '../shared/stats.mjs'
+import { slopeBounds, offsetLength, slopePosterior, poolPosterior, sameRateFactor, ratioQuantiles, segmentByWindow, sameReset, isRollingReset } from '../shared/stats.mjs'
 
-// Small deterministic generator so the tests do not depend on Math.random.
+const near = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps
+
+// A seeded generator, so that every simulation in this file gives the same numbers.
 function rng(seed) {
   let s = seed >>> 0
   return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
-    return s / 4294967296
+    s = (s * 1664525 + 1013904223) >>> 0
+    return s / 2 ** 32
   }
 }
 
-function simulate({ s, a, q, costs, offset = 0, mode = 'floor' }) {
+// Readings of a meter that shows q * floor((start + s * x + offset) / q).
+function readings(s, q, works, start, offset) {
   let x = 0
-  const pts = []
-  const show = p => {
-    const v = (p + offset) / q
-    const k = mode === 'round' ? Math.round(v) : mode === 'ceil' ? Math.ceil(v) : Math.floor(v)
-    return k * q
-  }
-  pts.push({ x, d: show(a) })
-  for (const c of costs) {
-    x += c
-    pts.push({ x, d: show(a + s * x) })
+  const show = v => q * Math.floor((v + offset) / q + 1e-12)
+  const pts = [{ x: 0, d: show(start) }]
+  for (const w of works) {
+    x += w
+    pts.push({ x, d: show(start + s * x) })
   }
   return pts
 }
 
-test('the true slope always lies inside the interval (floor, round and ceil displays)', () => {
-  const r = rng(42)
-  for (let trial = 0; trial < 400; trial++) {
-    const s = 0.05 + r() * 5
-    const a = r() * 60
-    const q = [1, 0.1, 0.5, 5][Math.floor(r() * 4)]
-    const n = 2 + Math.floor(r() * 30)
-    const costs = Array.from({ length: n }, () => 0.01 + r() * 2)
-    const mode = ['floor', 'round', 'ceil'][trial % 3]
-    const pts = simulate({ s, a, q, costs, mode, offset: r() * q })
-    const it = slopeInterval(pts, q)
-    assert.ok(it.consistent, `trial ${trial} should be consistent`)
-    assert.ok(it.sLo <= s + 1e-9, `trial ${trial}: sLo ${it.sLo} > s ${s}`)
-    assert.ok(it.sHi >= s - 1e-9, `trial ${trial}: sHi ${it.sHi} < s ${s}`)
+test('hard bounds: a gap that holds two steps keeps both steps', () => {
+  // Displays 0, 1, 3 after 0, 1.5 and 3.0 of work. The pair of end points gives 2/3 to 4/3.
+  const b = slopeBounds([{ x: 0, d: 0 }, { x: 1.5, d: 1 }, { x: 3, d: 3 }], 1)
+  assert.ok(b.feasible)
+  assert.ok(near(b.sLo, 2 / 3))
+  assert.ok(near(b.sHi, 4 / 3))
+  const p = slopePosterior([{ points: [{ x: 0, d: 0 }, { x: 1.5, d: 1 }, { x: 3, d: 3 }], q: 1 }])
+  assert.equal(p.status, 'estimate')
+  // The estimate lies inside its own hard bounds. The old pooled figure could fall below them.
+  assert.ok(p.lo >= b.sLo && p.hi <= b.sHi)
+  assert.ok(p.lo < p.median && p.median < p.hi)
+  assert.ok(p.median > 0.85 && p.median < 1.15)
+})
+
+test('hard bounds: float noise in a one-step difference sets no lower bound', () => {
+  // 16.1 - 16.0 is a hair more than 0.1 in floating point. One step proves no minimum rate.
+  const b = slopeBounds([{ x: 0, d: 16.0 }, { x: 2, d: 16.1 }], 0.1)
+  assert.equal(b.sLo, 0)
+  assert.ok(near(b.sHi, 0.1, 1e-9))
+  // Two steps do.
+  const c = slopeBounds([{ x: 0, d: 16.0 }, { x: 2, d: 16.2 }], 0.1)
+  assert.ok(near(c.sLo, 0.05, 1e-9))
+})
+
+test('no movement gives an upper bound and no estimate', () => {
+  const p = slopePosterior([{ points: [{ x: 0, d: 7 }, { x: 1, d: 7 }, { x: 4, d: 7 }], q: 1 }])
+  assert.equal(p.status, 'upper_only')
+  assert.equal(p.median, null)
+  assert.ok(near(p.sHi, 0.25))
+})
+
+test('a display that moves with no work between two readings fits no rate', () => {
+  const b = slopeBounds([{ x: 0, d: 0 }, { x: 1, d: 1 }, { x: 1, d: 3 }], 1)
+  assert.equal(b.movedWithoutWork, true)
+  assert.equal(b.feasible, false)
+  assert.equal(slopePosterior([{ points: [{ x: 0, d: 0 }, { x: 1, d: 1 }, { x: 1, d: 3 }], q: 1 }]).status, 'inconsistent')
+})
+
+test('readings that fit no single rate are inconsistent, and too few readings give nothing', () => {
+  // Fast, then flat for a long time: no line passes within one step of all three.
+  const pts = [{ x: 0, d: 0 }, { x: 1, d: 5 }, { x: 10, d: 5 }]
+  assert.equal(slopeBounds(pts, 1).feasible, false)
+  assert.equal(slopePosterior([{ points: pts, q: 1 }]).status, 'inconsistent')
+  assert.equal(slopePosterior([{ points: [{ x: 0, d: 0 }], q: 1 }]).status, 'none')
+  assert.equal(slopePosterior([]).status, 'none')
+  assert.throws(() => slopeBounds([{ x: 1, d: 0 }, { x: 0, d: 0 }], 1), /must not decrease/)
+  assert.throws(() => slopeBounds([], 0), /q must be/)
+})
+
+test('the likelihood is the length of the offsets that fit', () => {
+  const pts = [{ x: 0, d: 0 }, { x: 1, d: 1 }]
+  // At s = 1 every offset fits. At s = 0.5 half of them do. At s = 2.5 none does.
+  assert.ok(near(offsetLength(pts, 1, 1), 1))
+  assert.ok(near(offsetLength(pts, 1, 0.5), 0.5))
+  assert.equal(offsetLength(pts, 1, 2.5), 0)
+})
+
+test('usage from outside can only raise the estimate, never the upper bound of a clean run', () => {
+  const clean = [{ x: 0, d: 10 }, { x: 5, d: 12 }]
+  const dirty = [{ x: 0, d: 10 }, { x: 5, d: 15 }]
+  assert.ok(slopeBounds(dirty, 1).sHi >= slopeBounds(clean, 1).sHi)
+})
+
+test('a lag allowance widens the bounds and never narrows them', () => {
+  const plain = [{ x: 0, d: 0 }, { x: 2, d: 1 }, { x: 4, d: 4 }]
+  const lagged = [{ x: 0, d: 0 }, { x: 2, d: 1, lag: 2 }, { x: 4, d: 4 }]
+  const a = slopeBounds(plain, 1)
+  const b = slopeBounds(lagged, 1)
+  assert.ok(b.sLo <= a.sLo && b.sHi >= a.sHi)
+  // The middle reading may still show the meter as it was at x = 0, so the pair
+  // (middle, last) no longer proves a high rate.
+  assert.ok(b.sLo < a.sLo)
+  // A first reading with an unbounded lag sets no lower bound from its pairs.
+  const open = slopeBounds([{ x: 0, d: 0, lag: Infinity }, { x: 2, d: 3 }], 1)
+  assert.equal(open.sLo, 0)
+  assert.ok(near(open.sHi, 2))
+  // With that reading the display did not step between two readings that count.
+  assert.equal(slopePosterior([{ points: [{ x: 0, d: 0, lag: Infinity }, { x: 2, d: 3 }], q: 1 }]).status, 'upper_only')
+})
+
+test('a work tolerance widens the bounds and rescues readings that a small mismatch would reject', () => {
+  // The meter steps every 1.0 of true work. The counted work is 4 percent short on one unit.
+  const exact = [{ x: 0, d: 0 }, { x: 0.99, d: 0 }, { x: 1.0, d: 1 }, { x: 1.99, d: 1 }, { x: 2.0, d: 2 }]
+  const off = exact.map((p, i) => ({ ...p, x: i >= 3 ? p.x - 0.04 : p.x }))
+  assert.equal(slopeBounds(off, 1).feasible, false)
+  const tolerant = off.map(p => ({ ...p, tol: 0.03 }))
+  const b = slopeBounds(tolerant, 1)
+  assert.ok(b.feasible)
+  assert.ok(b.sLo < 1 && b.sHi > 1)
+  const a = slopeBounds(exact.map(p => ({ ...p, tol: 0.03 })), 1)
+  const plain = slopeBounds(exact, 1)
+  assert.ok(a.sLo <= plain.sLo && a.sHi >= plain.sHi)
+})
+
+test('segments multiply: two runs narrow the estimate and a conflict is inconsistent', () => {
+  const one = slopePosterior([{ points: [{ x: 0, d: 0 }, { x: 3, d: 3 }], q: 1 }])
+  const two = slopePosterior([
+    { points: [{ x: 0, d: 0 }, { x: 3, d: 3 }], q: 1 },
+    { points: [{ x: 0, d: 20 }, { x: 3, d: 23 }], q: 1 },
+  ])
+  assert.ok(two.hi - two.lo < one.hi - one.lo)
+  const clash = slopePosterior([
+    { points: [{ x: 0, d: 0 }, { x: 3, d: 3 }], q: 1 },
+    { points: [{ x: 0, d: 0 }, { x: 3, d: 9 }], q: 1 },
+  ])
+  assert.equal(clash.status, 'inconsistent')
+  // A segment with a finer step counts for more than a coarse one.
+  const fine = slopePosterior([{ points: [{ x: 0, d: 0 }, { x: 3, d: 3 }], q: 0.1 }])
+  assert.ok(fine.relHalfWidth < one.relHalfWidth / 5)
+})
+
+test('simulation: the median is close to the truth and the 95 percent range covers it', () => {
+  const rnd = rng(20261217)
+  const cases = [
+    { s: 1, q: 1, units: 6, size: 0.5, runs: 8 },
+    { s: 1, q: 1, units: 6, size: 2.5, runs: 1 },
+    { s: 0.03, q: 0.1, units: 4, size: 10, runs: 4 },
+    { s: 4, q: 1, units: 12, size: 0.1, runs: 8 },
+  ]
+  for (const c of cases) {
+    let n = 0
+    let cover = 0
+    let logSum = 0
+    for (let t = 0; t < 200; t++) {
+      const segs = []
+      for (let r = 0; r < c.runs; r++) {
+        const works = Array.from({ length: c.units }, () => c.size * (0.8 + 0.4 * rnd()))
+        segs.push({ points: readings(c.s, c.q, works, rnd() * 50, rnd() * c.q), q: c.q })
+      }
+      const p = slopePosterior(segs)
+      assert.notEqual(p.status, 'inconsistent')
+      if (p.status !== 'estimate') continue
+      n++
+      logSum += Math.log(p.median / c.s)
+      if (p.lo <= c.s && c.s <= p.hi) cover++
+    }
+    assert.ok(n >= 190, `enough estimates: ${n}`)
+    const geo = Math.exp(logSum / n)
+    assert.ok(Math.abs(geo - 1) < 0.02, `geometric mean of median over truth is ${geo.toFixed(4)} for ${JSON.stringify(c)}`)
+    assert.ok(cover / n >= 0.9, `coverage ${(cover / n).toFixed(3)} for ${JSON.stringify(c)}`)
   }
 })
 
-test('the interval tightens as the meter spans more steps', () => {
-  const few = simulate({ s: 1, a: 0.3, q: 1, costs: Array(3).fill(0.5) })
-  const many = simulate({ s: 1, a: 0.3, q: 1, costs: Array(40).fill(0.5) })
-  const a = costPerPoint(slopeInterval(few, 1))
-  const b = costPerPoint(slopeInterval(many, 1))
-  assert.equal(a.bounded, false, 'one step of movement cannot bound the plan from above')
-  assert.equal(b.bounded, true)
-  assert.ok(b.relHalfWidth < 0.06, `expected a tight interval, got ${b.relHalfWidth}`)
-  assert.ok(b.cLo <= 1 && b.cHi >= 1)
-})
-
-test('no meter movement gives a floor on cost per point and no ceiling', () => {
-  const pts = [{ x: 0, d: 10 }, { x: 2, d: 10 }, { x: 5, d: 10 }]
-  const it = slopeInterval(pts, 1)
-  const c = costPerPoint(it)
-  assert.equal(it.sLo, 0)
-  assert.equal(it.sHi, 1 / 5)
-  assert.equal(c.cLo, 5)
-  assert.equal(c.cHi, Infinity)
-  assert.equal(c.bounded, false)
-})
-
-test('usage from outside the benchmark makes the run inconsistent, and never loosens the floor', () => {
-  const clean = simulate({ s: 1, a: 0.5, q: 1, costs: Array(12).fill(0.4) })
-  const dirty = clean.map((p, i) => (i >= 6 ? { ...p, d: p.d + 4 } : p)) // a foreign 4-point jump
-  const itClean = slopeInterval(clean, 1)
-  const itDirty = slopeInterval(dirty, 1)
-  assert.equal(itClean.consistent, true)
-  assert.equal(itDirty.consistent, false)
-  // sHi from the dirty run is still >= the true slope: the floor 1/sHi stays valid.
-  assert.ok(itDirty.sHi >= 1 - 1e-9)
-})
-
-test('a display change with no own cost in between is flagged', () => {
-  const it = slopeInterval([{ x: 0, d: 3 }, { x: 0, d: 5 }, { x: 1, d: 6 }], 1)
-  assert.equal(it.movedWithoutCost, true)
-  assert.equal(it.consistent, false)
-})
-
-test('lag allowance widens the interval and keeps the true slope inside', () => {
-  // Readings that each miss the last 0.3 of own cost.
-  const s = 2
-  const q = 1
-  const lag = 0.3
-  let x = 0
-  const pts = [{ x: 0, d: Math.floor(0.2) }]
-  for (let i = 0; i < 20; i++) {
-    x += 0.5
-    pts.push({ x, d: Math.floor(0.2 + s * Math.max(0, x - lag)) })
+test('simulation: stopping at a display step does not tilt the estimate of one block', () => {
+  // The block ends at the second step it sees, as a run that stops on its budget does.
+  const rnd = rng(77)
+  let above = 0
+  let cover = 0
+  const n = 300
+  for (let t = 0; t < n; t++) {
+    const offset = rnd()
+    const pts = [{ x: 0, d: Math.floor(offset) }]
+    let x = 0
+    while (pts[pts.length - 1].d - pts[0].d < 2) {
+      x += 0.04 + 0.04 * rnd()
+      pts.push({ x, d: Math.floor(x + offset) })
+    }
+    const p = slopePosterior([{ points: pts, q: 1 }])
+    assert.equal(p.status, 'estimate')
+    if (p.median > 1) above++
+    if (p.lo <= 1 && 1 <= p.hi) cover++
   }
-  const withLag = slopeInterval(pts, q, { lagX: lag })
-  assert.ok(withLag.consistent)
-  assert.ok(withLag.sLo <= s && withLag.sHi >= s)
-  const noLag = slopeInterval(pts, q)
-  assert.ok(withLag.sHi - withLag.sLo >= noLag.sHi - noLag.sLo - 1e-12)
+  assert.ok(above / n > 0.4 && above / n < 0.6, `share of medians above the truth: ${above / n}`)
+  assert.ok(cover / n >= 0.92, `coverage ${cover / n}`)
 })
 
-test('segments split on reset time change and on a falling display', () => {
-  const readings = [
-    { x: 0, d: 90, resetsAt: 1000 },
-    { x: 1, d: 95, resetsAt: 1000 },
-    { x: 2, d: 2, resetsAt: 19000 },
-    { x: 3, d: 7, resetsAt: 19000 },
-    { x: 4, d: 1 },
-  ]
-  const segs = segmentByWindow(readings)
-  assert.deepEqual(segs.map(s => s.length), [2, 2, 1])
+// One run: a block of `n` units of 0.1 work on a meter with step q and a random offset.
+function runOf(s, q, n, rnd) {
+  const works = Array.from({ length: n }, () => 0.07 + 0.06 * rnd())
+  return [{ q, points: readings(s, q, works, Math.floor(rnd() * 50) * q, rnd() * q) }]
+}
+
+test('poolPosterior: one run with no spread is the run\'s own posterior', () => {
+  const rnd = rng(4)
+  const run = runOf(12, 1, 30, rnd)
+  const own = slopePosterior(run)
+  const pooled = poolPosterior([run])
+  assert.equal(pooled.status, 'estimate')
+  for (const k of ['median', 'lo', 'hi']) assert.ok(Math.abs(pooled[k] / own[k] - 1) < 0.01, `${k}: ${pooled[k]} against ${own[k]}`)
+  assert.ok(near(pooled.sLo, own.sLo) && near(pooled.sHi, own.sHi))
+  assert.equal(pooled.q.length, 200)
+  // Statuses match those of one run.
+  assert.equal(poolPosterior([]).status, 'none')
+  assert.equal(poolPosterior([[{ q: 1, points: [{ x: 0, d: 3 }, { x: 1, d: 3 }] }]]).status, 'upper_only')
+  assert.equal(poolPosterior([[{ q: 1, points: [{ x: 0, d: 0 }, { x: 1, d: 1 }, { x: 2, d: 9 }, { x: 3, d: 9 }] }]]).status, 'inconsistent')
 })
 
-test('reset times that drift by seconds stay in one segment', () => {
-  const readings = [
-    { x: 0, d: 10, resetsAt: '2026-12-20T10:00:00Z' },
-    { x: 1, d: 12, resetsAt: '2026-12-20T10:00:07Z' },
-  ]
-  assert.equal(segmentByWindow(readings).length, 1)
+test('poolPosterior: runs that disagree a little pool into a range that holds them, not into a sliver', () => {
+  // Two runs on a fine meter: one at 10 points per unit of work, one at 10.8.
+  const rnd = rng(8)
+  const a = runOf(10, 0.1, 40, rnd)
+  const b = runOf(10.8, 0.1, 40, rnd)
+  // Each run alone is known to a few percent, and the two ranges do not overlap.
+  const pa = slopePosterior(a)
+  const pb = slopePosterior(b)
+  assert.ok(pa.hi < pb.lo)
+  // With no allowance the two fit no common rate.
+  assert.equal(poolPosterior([a, b]).status, 'inconsistent')
+  // With the allowance the common rate lies between them, and its range is not narrower
+  // than the disagreement.
+  const p = poolPosterior([a, b], { spread: 0.1 })
+  assert.equal(p.status, 'estimate')
+  assert.ok(p.lo < 10.4 && 10.4 < p.hi)
+  assert.ok(p.hi - p.lo > 0.5, `range ${p.lo} to ${p.hi}`)
+  // The allowance has an end: runs 40 percent apart still fit no common rate.
+  assert.equal(poolPosterior([a, runOf(14, 0.1, 40, rnd)], { spread: 0.1 }).status, 'inconsistent')
 })
 
-test('estimateWindow intersects segments of the same window type', () => {
-  const s = 1.5
-  const segA = simulate({ s, a: 80.4, q: 1, costs: Array(10).fill(0.7) }).map(p => ({ ...p, resetsAt: 100 }))
-  const lastX = segA[segA.length - 1].x
-  const segB = simulate({ s, a: 0.1, q: 1, costs: Array(10).fill(0.7) }).map(p => ({ x: p.x + lastX, d: p.d, resetsAt: 20000 }))
-  const est = estimateWindow([...segA, ...segB], 1)
-  assert.equal(est.segments, 2)
-  assert.ok(est.consistent)
-  assert.ok(est.sLo <= s && est.sHi >= s)
-  const single = slopeInterval(segA, 1)
-  assert.ok(est.sHi - est.sLo <= single.sHi - single.sLo + 1e-12)
+test('poolPosterior: simulation with rates that differ from run to run', () => {
+  const rnd = rng(21)
+  let covered = 0
+  let sum = 0
+  const N = 120
+  for (let t = 0; t < N; t++) {
+    const common = 2 + 6 * rnd()
+    // Each run's own rate is within 8 percent of the common one. Whole-percent meter.
+    const runs = Array.from({ length: 6 }, () => runOf(common * Math.exp((rnd() - 0.5) * 0.16), 1, 8, rnd))
+    const p = poolPosterior(runs, { spread: 0.1 })
+    assert.equal(p.status, 'estimate')
+    if (p.lo <= common && common <= p.hi) covered++
+    sum += p.median / common
+  }
+  assert.ok(covered / N >= 0.9, `coverage ${covered / N}`)
+  assert.ok(Math.abs(sum / N - 1) < 0.03, `mean ratio ${sum / N}`)
 })
 
-test('intersectIntervals reports inconsistency when segments disagree', () => {
-  const a = slopeInterval(simulate({ s: 1, a: 0, q: 1, costs: Array(20).fill(1) }), 1)
-  const b = slopeInterval(simulate({ s: 3, a: 0, q: 1, costs: Array(20).fill(1) }), 1)
-  assert.equal(intersectIntervals([a, b]).consistent, false)
+test('sameRateFactor: one rate, a change, and ranges that do not meet', () => {
+  const rnd = rng(15)
+  const group = (s, n) => Array.from({ length: n }, () => runOf(s, 1, 8, rnd))
+  // Same rate in both groups: the readings favour one rate.
+  let above = 0
+  for (let t = 0; t < 40; t++) if (sameRateFactor(group(5, 3), group(5, 3), { spread: 0.1 }) > 1) above++
+  assert.ok(above >= 34, `one rate favoured in ${above} of 40`)
+  // A rate 1.6 times as high in the newer group: the readings favour a change.
+  let below = 0
+  for (let t = 0; t < 40; t++) if (sameRateFactor(group(8, 3), group(5, 3), { spread: 0.1 }) < 1 / 3) below++
+  assert.ok(below >= 34, `change found in ${below} of 40`)
+  // Far apart: no common rate at all.
+  assert.equal(sameRateFactor(group(20, 2), group(5, 2), { spread: 0.1 }), 0)
+  // A group that says nothing, and an empty group.
+  const quiet = [[{ q: 1, points: [{ x: 0, d: 3 }, { x: 0.01, d: 3 }] }]]
+  const f = sameRateFactor(group(5, 3), quiet, { spread: 0.1 })
+  assert.ok(f > 0.5 && f < 2, `a group with no information leaves the factor near 1: ${f}`)
+  assert.equal(sameRateFactor([], group(5, 1)), null)
 })
 
-test('ratioInterval propagates bounds', () => {
-  const r = ratioInterval({ cLo: 18, cHi: 22, cMid: 20 }, { cLo: 0.9, cHi: 1.1, cMid: 1 })
-  assert.ok(Math.abs(r.lo - 18 / 1.1) < 1e-12)
-  assert.ok(Math.abs(r.hi - 22 / 0.9) < 1e-12)
-  assert.equal(r.mid, 20)
-  const open = ratioInterval({ cLo: 5, cHi: Infinity, cMid: null }, { cLo: 1, cHi: 2, cMid: 1.5 })
-  assert.equal(open.hi, Infinity)
-  assert.equal(open.mid, null)
+test('ratioQuantiles: the ratio of two estimates', () => {
+  const a = slopePosterior([{ points: readings(5, 1, Array(10).fill(1), 3, 0.3), q: 1 }])
+  const b = slopePosterior([{ points: readings(1, 1, Array(10).fill(1), 3, 0.7), q: 1 }])
+  const r = ratioQuantiles(a.q, b.q)
+  assert.ok(r.lo < 5 && 5 < r.hi)
+  assert.ok(r.lo < r.median && r.median < r.hi)
+  assert.equal(ratioQuantiles(null, b.q), null)
 })
 
-test('bad arguments throw', () => {
-  assert.throws(() => slopeInterval([], 0), RangeError)
-  assert.throws(() => slopeInterval([{ x: 1, d: 0 }, { x: 0, d: 0 }], 1), RangeError)
+test('segmentByWindow splits on a new reset time and on a display that went down', () => {
+  const r = t => ({ x: t, d: t, resetsAt: '2030-01-07T00:00:00Z' })
+  assert.equal(segmentByWindow([r(0), r(1), r(2)]).length, 1)
+  const reset = [r(0), r(1), { x: 2, d: 0, resetsAt: '2030-01-14T00:00:00Z' }, { x: 3, d: 1, resetsAt: '2030-01-14T00:00:00Z' }]
+  assert.deepEqual(segmentByWindow(reset).map(s => s.length), [2, 2])
+  // No reset time: only a drop splits.
+  assert.deepEqual(segmentByWindow([{ x: 0, d: 5 }, { x: 1, d: 6 }, { x: 2, d: 1 }]).map(s => s.length), [2, 1])
+  // Float noise is not a drop.
+  assert.equal(segmentByWindow([{ x: 0, d: 0.30000000000000004 }, { x: 1, d: 0.3 }], { q: 0.1 }).length, 1)
+  // A reset time that appears later does not split.
+  assert.equal(segmentByWindow([{ x: 0, d: 0 }, { x: 1, d: 1, resetsAt: '2030-01-07T00:00:00Z' }]).length, 1)
+})
+
+test('segmentByWindow compares with the first reading, so a slow drift is seen', () => {
+  // Each reading is 100 s later than the one before: inside the tolerance pair by pair,
+  // and 300 s away from the first reading by the fourth.
+  const at = n => ({ x: n, d: n, resetsAt: new Date(Date.parse('2030-01-07T00:00:00Z') + n * 100_000).toISOString() })
+  const segs = segmentByWindow([at(0), at(1), at(2), at(3)])
+  assert.ok(segs.length > 1)
+  assert.equal(sameReset('2030-01-07T00:00:00Z', '2030-01-07T00:01:30Z'), true)
+  assert.equal(sameReset('2030-01-07T00:00:00Z', '2030-01-07T00:03:00Z'), false)
+  assert.equal(sameReset(1_900_000_000, 1_900_000_060), true)
+  // With the reset time ignored (a rolling window) only a drop splits.
+  assert.equal(segmentByWindow([at(0), at(1), at(2), at(3)], { ignoreResetTime: true }).length, 1)
+})
+
+test('isRollingReset: a reset time that moves with the clock', () => {
+  const t0 = Date.parse('2026-12-20T03:00:00Z')
+  const rolling = [0, 5, 10, 15, 20].map(m => ({ at: t0 + m * 60_000, resetsAt: new Date(t0 + m * 60_000 + 5 * 3_600_000).toISOString() }))
+  const fixed = [0, 5, 10, 15, 20].map(m => ({ at: t0 + m * 60_000, resetsAt: '2026-12-20T08:00:00Z' }))
+  assert.equal(isRollingReset(rolling), true)
+  assert.equal(isRollingReset(fixed), false)
+  assert.equal(isRollingReset(rolling.slice(0, 2)), false)
 })

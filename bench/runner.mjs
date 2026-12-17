@@ -3,22 +3,29 @@
 // Order of work:
 //   1. Check the login and the billing mode. Stop if the run would not use the plan.
 //   2. Idle gate: read the plan meter, wait, read it again. Start only if it did not move
-//      and nothing on this machine used the same login recently.
+//      and nothing on this machine used the same login recently. After any movement, two
+//      quiet waits in a row are needed.
 //   3. Standard suites: every configured (model, effort) cell runs the same three tasks,
 //      each in a fresh folder and a fresh session. The cell order rotates by week.
-//   4. Filler: one cell repeats the tasks until the budget is used or the main window's
-//      cost per point is known to the target precision.
+//   4. Filler: one cell repeats the tasks until the budget is used or that cell's rate on
+//      the main window is known to the target precision. Its suite runs last, so that the
+//      suite and the repeated tasks form one unbroken block of readings. The budget of
+//      that block counts from the block's own first reading. Two display steps inside one
+//      block fix the rate far better than the same two steps spread over two blocks, and
+//      a stop rule that looks only at the block's own readings does not tilt its estimate.
 //   5. Final meter readings, then the result file.
 //
-// The meter is read after every unit. The run stops as soon as a budget is reached, a
-// window nears its limit, or the harness reports paid overage.
+// The meter is read after every unit, and always where one cell ends and the next begins.
+// The run stops as soon as a budget is reached, a window nears its limit, the harness
+// reports paid overage, or the meter stops following the work.
 //
 // This file contains no vendor names. Everything vendor-specific is behind the adapter.
 
 import os from 'node:os'
 import path from 'node:path'
 import { mkdir, rm } from 'node:fs/promises'
-import { analyzeResult, bindingKind, primaryWindow } from '../shared/analyze.mjs'
+import { analyzeResult, mainEstimate, poolSeries, usable, sameCell, workUnitsOf } from '../shared/analyze.mjs'
+import { addUsage, emptyUsage } from '../shared/cost.mjs'
 import { SCHEMA_VERSION, PROTOCOL_VERSION, validateResult } from '../shared/schema.mjs'
 import { listProcessNames, sleep as realSleep } from './proc.mjs'
 import { HARNESS_PROCESS_NAMES } from './adapters/index.mjs'
@@ -52,7 +59,31 @@ function windowMoved(a, b) {
   return false
 }
 
-function unitEvent(at, role, cell, task, r, taskOk) {
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,95}$/
+const FLAG_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/
+
+/**
+ * Make every model id in a usage report fit the result format. A harness can print an id
+ * the format does not allow (a bracketed suffix, a space). The tokens are kept under a
+ * cleaned id, so that a finished run never fails validation over a name.
+ */
+export function cleanUsage(usageByModel) {
+  if (!usageByModel || typeof usageByModel !== 'object') return { usage: usageByModel, changed: false }
+  const out = {}
+  let changed = false
+  for (const [model, u] of Object.entries(usageByModel)) {
+    let id = model
+    if (!MODEL_ID_RE.test(id)) {
+      id = String(model).replace(/[^A-Za-z0-9_.:/@+-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').replace(/-+$/, '').slice(0, 96) || 'unnamed-model'
+      changed = true
+    }
+    if (out[id]) addUsage(out[id], u)
+    else out[id] = addUsage(emptyUsage(), u)
+  }
+  return { usage: changed ? out : usageByModel, changed }
+}
+
+function unitEvent(at, role, cell, task, r, taskOk, extra = {}) {
   const e = {
     type: 'unit',
     at,
@@ -61,9 +92,12 @@ function unitEvent(at, role, cell, task, r, taskOk) {
     task,
     duration_ms: Math.max(0, Math.round(r.duration_ms ?? 0)),
     ok: r.ok === true,
-    usage_by_model: r.usage_by_model ?? (role === 'desktop' ? null : {}),
+    usage_by_model: r.usage_by_model == null ? (role === 'desktop' ? null : {}) : cleanUsage(r.usage_by_model).usage,
   }
   if (taskOk != null) e.task_ok = taskOk
+  // Files that were not in the work folder before the task. Some harnesses keep their own
+  // state there, so the count is recorded and does not fail a task.
+  if (Number.isInteger(extra.files_created)) e.files_created = extra.files_created
   if (Number.isInteger(r.turns)) e.turns = r.turns
   if (Number.isFinite(r.reported_cost_usd)) e.reported_cost_usd = r.reported_cost_usd
   if (r.billing) e.billing = r.billing
@@ -89,9 +123,12 @@ function unitEvent(at, role, cell, task, r, taskOk) {
  * @param {(msg:string)=>void} [deps.log]
  * @param {object} [deps.workload]     { SUITE, getTask, prepareFixture, checkTask }
  * @param {()=>string[]|null} [deps.processNames]
+ * @param {object[]} [deps.history]    earlier results of this account, for the stale-meter check
  * @returns {Promise<object>} a result object (already validated)
  */
 export { unitEvent, windowMoved, iso }
+
+const isPercent = w => (w.unit ?? 'percent') === 'percent'
 
 export async function runAccount(account, deps) {
   const { adapter, pricing, submitter, benchVersion, kind = 'scheduled' } = deps
@@ -120,6 +157,7 @@ export async function runAccount(account, deps) {
   let harnessVersion = null
   let lastWindows = null
   const moved = new Map() // window id -> upward movement seen during this run
+  let movedBefore = new Map() // the same, as it stood when the budget count last restarted
   let baseline = null
 
   const build = (status, detail) => {
@@ -141,6 +179,9 @@ export async function runAccount(account, deps) {
         stop_at_used_pp: account.budget.stop_at_used_pp,
         max_units: account.budget.max_units,
       },
+      // The task list of one suite. The analysis needs it to tell a whole suite from a
+      // cell that was cut short.
+      workload: { suite: [...workload.SUITE] },
       events,
       flags: [...flags].sort(),
     }
@@ -148,20 +189,36 @@ export async function runAccount(account, deps) {
     return result
   }
 
+  // Flags an adapter set for the whole run (for example that billing was assumed, or that
+  // the harness reports no tokens). Names that are not plain ids are dropped.
+  const copyAdapterFlags = () => {
+    for (const f of adapter.flags ?? []) if (typeof f === 'string' && FLAG_RE.test(f)) flags.add(f)
+  }
+
   const finish = async (status, detail) => {
     await rm(workDir, { recursive: true, force: true }).catch(() => {})
-    // Flags an adapter set for the whole run (for example that billing was assumed, or
-    // that the harness reports no tokens). Names that are not plain ids are dropped.
-    for (const f of adapter.flags ?? []) if (typeof f === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(f)) flags.add(f)
-    const result = build(status, detail)
-    const problems = validateResult(result)
+    copyAdapterFlags()
+    let result = build(status, detail)
+    let problems = validateResult(result)
     if (problems.length) {
-      // Never write a file that fails validation. Report what was wrong instead.
+      // Never write a file that fails validation. The allowance is already spent, so keep
+      // what does validate: drop the events that fail on their own, and say so.
+      const first = problems[0]
+      const keep = events.filter(e => validateResult({ ...result, status: 'error', events: [{ ...e, seq: 0 }] }).length === 0)
+      if (keep.length < events.length) {
+        events.length = 0
+        events.push(...keep)
+        flags.add('result_sanitized')
+        result = build('error', `internal error: part of the result did not validate and was left out (${first})`)
+        problems = validateResult(result)
+      }
+    }
+    if (problems.length) {
       const err = new Error(`internal error: the result did not validate:\n  - ${problems.slice(0, 10).join('\n  - ')}`)
       err.result = result
       throw err
     }
-    log(`finished: ${status}${detail ? ` (${detail})` : ''}`)
+    log(`finished: ${result.status}${result.status_detail ? ` (${result.status_detail})` : ''}`)
     return result
   }
 
@@ -175,8 +232,9 @@ export async function runAccount(account, deps) {
     if (m.ok) {
       const e = { type: 'meter', at, windows: m.windows, source: m.source }
       if (m.free) e.free = true
-      const n = note ?? m.note
-      if (n) e.note = clip(n)
+      // The runner's own note and the adapter's note are both kept.
+      const n = [note, m.note].filter(Boolean).join('; ')
+      if (n) e.note = clip(scrub(n))
       push(e)
       if (lastWindows && baseline) {
         for (const w of m.windows) {
@@ -194,11 +252,62 @@ export async function runAccount(account, deps) {
     if (!lastWindows) return null
     const ignored = account.budget.ignore_windows ?? []
     for (const w of lastWindows) {
-      if (ignored.includes(w.id)) continue
+      // The limits are in percentage points. A window that counts something else (requests
+      // left, for example) is recorded and has no percent budget.
+      if (ignored.includes(w.id) || !isPercent(w)) continue
       if (w.used_pp >= account.budget.stop_at_used_pp) return { status: 'near_limit', detail: `window ${w.id} shows ${w.used_pp}% used` }
       const cap = account.budget.max_pp[w.kind]
-      if (cap != null && (moved.get(w.id) ?? 0) >= cap - 1e-9) return { status: 'budget', detail: `budget reached on window ${w.id}` }
+      if (cap != null && (moved.get(w.id) ?? 0) - (movedBefore.get(w.id) ?? 0) >= cap - 1e-9) return { status: 'budget', detail: `budget reached on window ${w.id}` }
     }
+    return null
+  }
+
+  // What earlier runs say one unit of work costs on each window, per cell. Used only to
+  // notice a meter that has stopped following the work.
+  let past = null
+  try {
+    const hs = (deps.history ?? [])
+      .map(r => analyzeResult(r, pricing))
+      .filter(a => usable(a) && a.account.plan === account.plan)
+      .sort((a, b) => (a.started_at < b.started_at ? -1 : 1))
+      .slice(-8)
+    if (hs.length) past = poolSeries(hs, null)
+  } catch {
+    past = null
+  }
+  const workByCell = new Map() // cell key -> { cell, work, units }
+  const suiteLength = Math.max(1, workload.SUITE.length)
+
+  // The meter has stopped following the work when, by the rate of earlier runs, this run
+  // has done several times the work that should have used the budget, and the display
+  // still says the budget is not used.
+  function staleReason() {
+    if (!lastWindows || !baseline) return null
+    const factor = account.budget.stale_meter_factor ?? 3
+    const ignored = account.budget.ignore_windows ?? []
+    if (past && factor > 0) {
+      for (const w of lastWindows) {
+        if (ignored.includes(w.id) || !isPercent(w)) continue
+        const cap = account.budget.max_pp[w.kind]
+        if (cap == null) continue
+        let expected = 0
+        for (const rec of workByCell.values()) {
+          const row = past.find(x => sameCell(x, rec.cell))
+          const e = row ? row.windows[w.id] : null
+          if (!e || !e.slope) continue
+          expected += e.slope.median * (e.axis === 'suites' ? rec.units / suiteLength : rec.work)
+        }
+        // The budget counts twice at most: once before the filler block and once inside it.
+        if (expected >= factor * (2 * cap + 2 * w.step_pp) && (moved.get(w.id) ?? 0) < cap) {
+          return { status: 'stale', detail: `window ${w.id} moved ${moved.get(w.id) ?? 0} points where earlier runs put this work at about ${expected.toFixed(1)}` }
+        }
+      }
+    }
+    // A display that has not moved on any window after many tasks ends the run.
+    const limit = account.budget.max_units_without_movement ?? 30
+    // That is a cap, not a fault: on a large plan a cheap model can run that many tasks
+    // below one display step. What the run learned is an upper bound.
+    if (unitsRun >= limit && ![...moved.values()].some(v => v > 0)) return { status: 'cap', flag: 'no_meter_movement', detail: `no window moved after ${unitsRun} tasks` }
     return null
   }
 
@@ -208,13 +317,17 @@ export async function runAccount(account, deps) {
   const pr = await adapter.probe()
   harnessVersion = pr.version ?? null
   if (adapter.envScrubbed === false) flags.add('env_not_scrubbed')
-  // Flags an adapter sets for the whole run (for example that billing was assumed).
-  const copyAdapterFlags = () => {
-    for (const f of adapter.flags ?? []) if (typeof f === 'string') flags.add(f)
-  }
   copyAdapterFlags()
   if (!pr.ok) return finish('skipped_auth', pr.problems[0] ?? 'the harness is not ready')
   if (pr.billing && pr.billing !== 'subscription' && pr.billing !== 'unknown') return finish('skipped_auth', `billing mode is ${pr.billing}, not the subscription`)
+  if (pr.billing !== 'subscription') {
+    // The harness could not say what this login bills to. A run on an API key would spend
+    // money and measure nothing, so the owner of the account has to accept the unknown.
+    if (account.allow_billing_unknown !== true) {
+      return finish('skipped_auth', 'the harness could not confirm that this login bills to the subscription: check the login, or set "allow_billing_unknown": true on the account')
+    }
+    flags.add('billing_unconfirmed')
+  }
 
   // 2. Idle gate.
   const names = processNames()
@@ -243,6 +356,10 @@ export async function runAccount(account, deps) {
     flags.add('idle_check_skipped')
     idle = true
   }
+  // One quiet wait is enough when nothing moved. After any movement, something used the
+  // account a moment ago, and one quiet wait can be a pause in that use: two are needed.
+  let quiet = 0
+  let quietNeeded = 1
   while (!idle && idleInfo.attempts < account.idle.attempts) {
     idleInfo.attempts++
     log(`idle check ${idleInfo.attempts}: waiting ${account.idle.wait_seconds} s`)
@@ -252,26 +369,40 @@ export async function runAccount(account, deps) {
     const meterMoved = windowMoved(first.windows, second.windows)
     const local = adapter.localActivity ? await adapter.localActivity(account.idle.recent_activity_minutes) : null
     if (!meterMoved && !(local && local.active)) {
-      idle = true
-      break
+      quiet++
+      if (quiet >= quietNeeded) idle = true
+    } else {
+      quiet = 0
+      quietNeeded = 2
+      idleInfo.moved = idleInfo.moved || meterMoved
+      if (local && local.active) flags.add('local_activity_seen')
     }
-    idleInfo.moved = idleInfo.moved || meterMoved
-    if (local && local.active) flags.add('local_activity_seen')
     first = second
   }
   if (!idle) return finish('skipped_not_idle', idleInfo.moved ? 'the plan meter moved while nothing was running' : 'another session on this machine used the same login recently')
+  if (quietNeeded > 1) flags.add('idle_gate_saw_movement')
   baseline = lastWindows
   const early = stopReason()
   if (early) return finish('skipped_near_limit', early.detail)
+  {
+    const ignored = account.budget.ignore_windows ?? []
+    const counted = baseline.filter(w => !ignored.includes(w.id) && isPercent(w))
+    // Without a percent window the only limits left are the task count and the clock.
+    if (!counted.length) flags.add('no_percent_window')
+    // A budget below two display steps cannot bracket the rate from both sides.
+    if (counted.some(w => account.budget.max_pp[w.kind] != null && account.budget.max_pp[w.kind] < 2 * w.step_pp - 1e-9)) flags.add('budget_below_two_steps')
+  }
 
   // 3 and 4. Units.
   const week = weekIndex(started)
-  const cells = rotate(account.cells, week)
-  const planned = []
-  for (let s = 0; s < account.suites_per_cell; s++) for (const cell of cells) for (const task of workload.SUITE) planned.push({ role: 'suite', cell, task })
+  const rotated = rotate(account.cells, week)
   let fillerCell = null
-  if (account.filler === 'rotate') fillerCell = cells[0]
+  if (account.filler === 'rotate') fillerCell = rotated[rotated.length - 1]
   else if (account.filler && typeof account.filler === 'object') fillerCell = { model: account.filler.model, effort: account.filler.effort ?? null }
+  // The filler cell runs its suite last: its suite and the repeated tasks are then one block.
+  const cells = fillerCell ? [...rotated.filter(c => !sameCell(c, fillerCell)), ...rotated.filter(c => sameCell(c, fillerCell))] : rotated
+  const planned = []
+  for (const cell of cells) for (let s = 0; s < account.suites_per_cell; s++) for (const task of workload.SUITE) planned.push({ role: 'suite', cell, task })
 
   const deadline = started.getTime() + account.budget.max_minutes * 60_000
   let unitsRun = 0
@@ -279,7 +410,7 @@ export async function runAccount(account, deps) {
   let stop = null
   let suiteUnitsDone = 0
 
-  async function runOne({ role, cell, task }) {
+  async function runOne({ role, cell, task, boundary = false }) {
     const t = workload.getTask(task)
     const dir = path.join(workDir, `u${unitsRun}`)
     let fx
@@ -292,10 +423,23 @@ export async function runAccount(account, deps) {
     log(`unit ${unitsRun + 1}: ${cell.model}/${cell.effort ?? 'default'} ${task} (${role})`)
     const r = await adapter.runUnit({ prompt: t.prompt, profile: t.profile, cell, cwd: fx.dir, timeoutMs: account.unit_timeout_seconds * 1000 })
     let taskOk = null
-    if (r.ok) taskOk = (await workload.checkTask(task, fx.dir, fx.before)).task_ok
-    push(unitEvent(stamp(), role, cell, task, r, taskOk))
+    let filesCreated = null
+    if (r.ok) {
+      const chk = await workload.checkTask(task, fx.dir, fx.before)
+      taskOk = chk.task_ok
+      filesCreated = chk.files_created
+    }
+    if (cleanUsage(r.usage_by_model).changed) flags.add('model_id_cleaned')
+    push(unitEvent(stamp(), role, cell, task, r, taskOk, { files_created: filesCreated }))
     await rm(dir, { recursive: true, force: true }).catch(() => {})
     unitsRun++
+    {
+      const key = `${cell.model}|${cell.effort ?? ''}`
+      const rec = workByCell.get(key) ?? { cell, work: 0, units: 0 }
+      rec.work += workUnitsOf(r.usage_by_model)
+      rec.units += 1
+      workByCell.set(key, rec)
+    }
     failuresInARow = r.ok ? 0 : failuresInARow + 1
     if (r.billing && r.billing !== 'subscription' && r.billing !== 'unknown') {
       flags.add('not_subscription_billing')
@@ -309,9 +453,11 @@ export async function runAccount(account, deps) {
       stop = { status: 'error', detail: `three units failed in a row: ${r.error ?? 'unknown error'}` }
     }
     // Read the meter after this unit, or after every Nth unit where the account asks for
-    // fewer meter requests. A unit that raised a stop condition is always followed by a reading.
+    // fewer meter requests. A unit that raised a stop condition is always followed by a
+    // reading, and so is the last unit of a cell: without a reading there, the work of two
+    // cells could not be told apart.
     const every = Math.max(1, account.meter.every_units ?? 1)
-    if (stop || unitsRun % every === 0) {
+    if (stop || boundary || unitsRun % every === 0) {
       await sleep(account.meter.settle_seconds * 1000)
       const m = await read()
       if (!m.ok && !stop) stop = { status: 'error', detail: m.error ?? 'could not read the plan meter' }
@@ -321,13 +467,19 @@ export async function runAccount(account, deps) {
       }
     }
     if (!stop) stop = stopReason()
+    if (!stop) stop = staleReason()
+    if (stop && stop.status === 'stale') flags.add('meter_stale')
+    if (stop && stop.flag) flags.add(stop.flag)
     if (!stop && unitsRun >= account.budget.max_units) stop = { status: 'cap', detail: 'unit cap reached' }
     if (!stop && now().getTime() >= deadline) stop = { status: 'cap', detail: 'time cap reached' }
   }
 
-  for (const u of planned) {
+  for (const [i, u] of planned.entries()) {
+    const next = planned[i + 1] ?? (fillerCell ? { cell: fillerCell } : null)
+    // The filler cell's block starts here: its budget counts from this point.
+    if (fillerCell && sameCell(u.cell, fillerCell) && (i === 0 || !sameCell(planned[i - 1].cell, fillerCell))) movedBefore = new Map(moved)
     const before = unitsRun
-    await runOne(u)
+    await runOne({ ...u, boundary: !next || !sameCell(next.cell, u.cell) })
     suiteUnitsDone += unitsRun - before
     if (stop) break
   }
@@ -335,13 +487,21 @@ export async function runAccount(account, deps) {
   const suitesComplete = suiteUnitsDone >= planned.length
 
   if (!stop && fillerCell) {
+    // With no suite of its own before it, the filler block starts here.
+    if (!planned.some(u => sameCell(u.cell, fillerCell))) movedBefore = new Map(moved)
     let i = 0
     while (!stop) {
-      const a = analyzeResult(build('partial'), pricing)
-      const kindNow = bindingKind(a)
-      const w = kindNow ? primaryWindow(a, kindNow) : null
-      if (w && w.bounded && w.rel_half_width != null && w.rel_half_width <= account.budget.target_rel_half_width) {
+      // The rate of the filler cell on the main window, from this run alone. No price is
+      // read, so the rule is the same for every vendor.
+      const e = mainEstimate(analyzeResult(build('partial'), pricing), fillerCell)
+      if (e && e.status === 'estimate' && e.rel_half_width <= account.budget.target_rel_half_width) {
         stop = { status: 'target', detail: 'precision target reached' }
+        break
+      }
+      if (e && e.status === 'inconsistent') {
+        // Something other than this run moved the meter, or the meter trails by more than
+        // the waits allow. More work would spend allowance on readings that fit no rate.
+        stop = { status: 'inconsistent', detail: `the readings of window ${e.window_id} fit no single rate` }
         break
       }
       await runOne({ role: 'filler', cell: fillerCell, task: workload.SUITE[i % workload.SUITE.length] })
@@ -363,5 +523,5 @@ export async function runAccount(account, deps) {
   const detail = stop ? stop.detail : 'all planned units ran'
   if (stop && stop.status === 'error') return finish(meters >= 2 && units >= 1 ? 'partial' : 'error', detail)
   if (meters < 2 || units < 1) return finish('error', detail)
-  return finish(suitesComplete ? 'ok' : 'partial', detail)
+  return finish(suitesComplete && !(stop && stop.status === 'stale') ? 'ok' : 'partial', detail)
 }

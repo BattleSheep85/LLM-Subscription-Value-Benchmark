@@ -8,6 +8,17 @@
 // Event shapes follow a stream captured from Claude Code 2.1.351 with `-p --output-format
 // stream-json --verbose`, and the SDK type definitions for `usage_report` and `get_usage`.
 // All ids here are made up.
+//
+// Scenario keys for the model of a workload unit. They are test inputs. They are not
+// recordings of a live harness:
+//   resolve             { "<name given to --model>": "<full id>" }. The init event and the
+//                       usage then carry the full id, as for a short family name.
+//   unit.sessionModel   the init event names this model (the session started on another one)
+//   unit.usageModel     the work and its usage are reported under this model
+//   unit.usageSuffix    text added to the usage key, for example "[1m]"
+//   unit.noUsage        the result event has no per-model usage
+//   unit.zeroUsage      the per-model usage is all zero
+//   unit.subagentModel  a second model with a little usage (unit.subagentOutput tokens)
 
 import { readFileSync, appendFileSync } from 'node:fs'
 
@@ -192,17 +203,24 @@ if (args.includes('--input-format')) {
     process.exit(0)
   }
   // A workload unit: two model requests, the first one printed twice (two content blocks).
-  out(init(model))
   const u = scenario.unit ?? {}
+  const sessionModel = u.sessionModel ?? scenario.resolve?.[model] ?? model
+  const workModel = u.usageModel ?? sessionModel
+  out(init(sessionModel))
   const m1 = id('msg')
   const first = apiUsage({ input: 10, cacheRead: 5000, w5: 0, w1: 2000, output: 300 })
-  out(assistant(model, m1, first, 'Looking at the code.'))
-  out(assistant(model, m1, first, 'Reading src/inventory.mjs.'))
-  out(assistant(model, id('msg'), apiUsage({ input: 20, cacheRead: 12000, w5: 100, w1: 400, output: 700 }), 'Done.'))
-  if (u.subagentModel) out(assistant(u.subagentModel, id('msg'), apiUsage({ input: 5, output: 50 }), 'Sub-task done.'))
+  out(assistant(workModel, m1, first, 'Looking at the code.'))
+  out(assistant(workModel, m1, first, 'Reading src/inventory.mjs.'))
+  out(assistant(workModel, id('msg'), apiUsage({ input: 20, cacheRead: 12000, w5: 100, w1: 400, output: 700 }), 'Done.'))
+  const subOutput = u.subagentOutput ?? 50
+  if (u.subagentModel) out(assistant(u.subagentModel, id('msg'), apiUsage({ input: 5, output: subOutput }), 'Sub-task done.'))
   rateLimitEvent()
-  const mu = { [model]: modelUsageEntry({ input: 30, cacheRead: 17000, w5: 100, w1: 2400, output: 1000, thinking: u.thinking ?? 600, split: u.split ?? true }) }
-  if (u.subagentModel) mu[u.subagentModel] = modelUsageEntry({ input: 5, output: 50 })
+  const mu = {}
+  if (!u.noUsage) {
+    const main = u.zeroUsage ? {} : { input: 30, cacheRead: 17000, w5: 100, w1: 2400, output: 1000, thinking: u.thinking ?? 600, split: u.split ?? true }
+    mu[`${workModel}${u.usageSuffix ?? ''}`] = modelUsageEntry(main)
+    if (u.subagentModel) mu[u.subagentModel] = modelUsageEntry({ input: 5, output: subOutput })
+  }
   out(result(mu, { isError: !!u.isError, subtype: u.isError ? 'error_during_execution' : 'success', turns: 3 }))
   if (u.stderr) process.stderr.write(u.stderr)
   process.exit(u.exitCode ?? 0)

@@ -9,6 +9,9 @@
 //                            --prompt-file, and prints a JSON or JSON-lines report
 //   counter                  prints {"used": <units run so far>, "limit": 1000} from the
 //                            state file, for runner tests
+//   series                   prints the next entry of FAKE_SERIES (entries split by "|"),
+//                            one per call, and repeats the last one. The position is
+//                            kept in the state file.
 //
 //   FAKE_EXIT                exit code (default 0)
 //   FAKE_STDERR              text written to stderr
@@ -63,6 +66,13 @@ if (mode === 'version') {
   const s = loadState()
   record({})
   process.stdout.write(`${JSON.stringify({ used: s.units * 7, limit: 1000, reset: 1_900_000_000 })}\n`)
+} else if (mode === 'series') {
+  const s = loadState()
+  const entries = (env.FAKE_SERIES ?? '').split('|')
+  const at = s.reads ?? 0
+  record({})
+  process.stdout.write(`${entries[Math.min(at, entries.length - 1)]}\n`)
+  writeFileSync(env.FAKE_STATE, JSON.stringify({ ...s, reads: at + 1 }))
 } else if (mode === 'run') {
   const file = argAfter('--prompt-file')
   const prompt = file ? readFileSync(file, 'utf8') : readStdin()

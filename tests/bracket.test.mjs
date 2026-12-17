@@ -9,10 +9,10 @@ import { analyzeResult } from '../shared/analyze.mjs'
 import { emptyUsage } from '../shared/cost.mjs'
 import { createSimAdapter, simWorkload, fakeClock, SIM_PRICING } from './fakes/sim-adapter.mjs'
 
-function account() {
+function account(over = {}) {
   const { config, problems } = normalizeConfig({
     submitter: 'tester',
-    accounts: [{ id: 'sim-a', adapter: 'sim', plan: 'simvendor/base', cells: [{ model: 'sim-small', effort: 'low' }] }],
+    accounts: [{ id: 'sim-a', adapter: 'sim', plan: 'simvendor/base', cells: [{ model: 'sim-small', effort: 'low' }], ...over }],
   })
   assert.deepEqual(problems, [])
   return config.accounts[0]
@@ -20,7 +20,9 @@ function account() {
 
 async function go(adapter, extra = {}) {
   const clock = extra.clock ?? fakeClock()
-  const result = await runBracket(account(), {
+  const { account: accountOver, ...deps } = extra
+  extra = deps
+  const result = await runBracket(account(accountOver), {
     adapter,
     submitter: 'tester',
     benchVersion: '0.0.0+test',
@@ -43,6 +45,9 @@ async function go(adapter, extra = {}) {
 
 const desktopUnits = r => r.events.filter(e => e.type === 'unit' && e.role === 'desktop')
 
+// The desktop app uses the plan: the simulated meter shows that many more points at once.
+const appWork = (adapter, points) => adapter.state.visible.push({ at: 0, pp: points })
+
 test('ok path with a transcript: the desktop unit carries token usage', async () => {
   const adapter = createSimAdapter({ usdPerPp: 0.05 })
   const clock = fakeClock()
@@ -51,7 +56,7 @@ test('ok path with a transcript: the desktop unit carries token usage', async ()
   adapter.desktopSessions = async (dir, sinceMs) => {
     calls++
     since = sinceMs
-    if (calls === 1) adapter.state.usd += 0.5 // the app does its work
+    if (calls === 1) appWork(adapter, 10) // the app does its work
     const u = emptyUsage()
     u.input = 100_000
     u.output = 80_000
@@ -87,7 +92,7 @@ test('ok path without a token report: interactive, meter movement only', async (
     interactive: true,
     waitForEnter: async () => {
       waited++
-      adapter.state.usd += 0.3
+      appWork(adapter, 6)
     },
   })
   assert.equal(waited, 1)
@@ -127,4 +132,199 @@ test('skipped_auth when the login is not ready or is billed to an API key', asyn
   r = await go(createSimAdapter({ billing: 'api_key' }))
   assert.equal(r.status, 'skipped_auth')
   assert.equal(r.events.length, 0)
+})
+
+// ---- the gates of a command-line run apply to a desktop run too ----
+
+// The owner "runs the task": the usage shows up on the meter, and the call is counted.
+function interactive(adapter) {
+  const seen = { waited: 0 }
+  return {
+    seen,
+    deps: {
+      interactive: true,
+      waitForEnter: async () => {
+        seen.waited++
+        appWork(adapter, 2)
+      },
+    },
+  }
+}
+
+test('the harness version of the probe is recorded', async () => {
+  const adapter = createSimAdapter()
+  const i = interactive(adapter)
+  const r = await go(adapter, i.deps)
+  assert.equal(r.status, 'ok')
+  assert.equal(r.harness.version, '1.2.3')
+})
+
+test('billing that the harness cannot confirm stops the run before any reading, unless the account accepts it', async () => {
+  let adapter = createSimAdapter({ billing: 'unknown' })
+  let i = interactive(adapter)
+  let r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_auth')
+  assert.match(r.status_detail, /could not confirm that this login bills to the subscription.*"allow_billing_unknown": true/)
+  assert.equal(r.events.length, 0)
+  assert.equal(adapter.state.reads, 0)
+  assert.equal(i.seen.waited, 0, 'the desktop task was not started')
+  assert.ok(!r.flags.includes('billing_unconfirmed'))
+
+  adapter = createSimAdapter({ billing: 'unknown' })
+  i = interactive(adapter)
+  r = await go(adapter, { ...i.deps, account: { allow_billing_unknown: true } })
+  assert.equal(r.status, 'ok')
+  assert.ok(r.flags.includes('billing_unconfirmed'))
+  assert.equal(i.seen.waited, 1)
+
+  // A confirmed subscription login carries no such flag.
+  adapter = createSimAdapter()
+  r = await go(adapter, interactive(adapter).deps)
+  assert.ok(!r.flags.includes('billing_unconfirmed'))
+})
+
+test('paid overage in use stops the run before the desktop task', async () => {
+  const adapter = createSimAdapter()
+  const read = adapter.readMeter
+  adapter.readMeter = async () => ({ ...(await read()), overage: true })
+  const i = interactive(adapter)
+  const r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.equal(r.status_detail, 'paid overage is in use on this account')
+  assert.ok(r.flags.includes('overage_in_use'))
+  assert.equal(i.seen.waited, 0)
+  assert.equal(desktopUnits(r).length, 0)
+  assert.equal(adapter.state.reads, 1, 'no idle wait after that reading')
+})
+
+test('paid overage that is switched on stops the run, unless the account accepts it', async () => {
+  let adapter = createSimAdapter({ overageEnabled: true })
+  let i = interactive(adapter)
+  let r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.match(r.status_detail, /paid overage is switched on for this account.*"allow_overage_enabled": true/)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(i.seen.waited, 0)
+
+  adapter = createSimAdapter({ overageEnabled: true })
+  i = interactive(adapter)
+  r = await go(adapter, { ...i.deps, account: { allow_overage_enabled: true } })
+  assert.equal(r.status, 'ok')
+  assert.ok(r.flags.includes('overage_enabled'), 'the result still says that overage was on')
+  assert.equal(i.seen.waited, 1)
+
+  // Off, or not reported: no flag and no stop.
+  for (const overageEnabled of [false, null]) {
+    adapter = createSimAdapter({ overageEnabled })
+    r = await go(adapter, interactive(adapter).deps)
+    assert.equal(r.status, 'ok')
+    assert.ok(!r.flags.includes('overage_enabled'))
+  }
+})
+
+test('a window at the "stop at" limit stops the run before the desktop task', async () => {
+  let adapter = createSimAdapter({ startPp: 90 })
+  let i = interactive(adapter)
+  let r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.equal(r.status_detail, 'window weekly shows 90% used')
+  assert.equal(i.seen.waited, 0)
+  assert.equal(desktopUnits(r).length, 0)
+
+  // The limit of the account decides, not a fixed number.
+  adapter = createSimAdapter({ startPp: 90 })
+  r = await go(adapter, { ...interactive(adapter).deps, account: { budget: { stop_at_used_pp: 95 } } })
+  assert.equal(r.status, 'ok')
+  adapter = createSimAdapter({ startPp: 40 })
+  r = await go(adapter, { ...interactive(adapter).deps, account: { budget: { stop_at_used_pp: 30 } } })
+  assert.equal(r.status, 'skipped_near_limit')
+
+  // A window that the account ignores does not stop the run.
+  adapter = createSimAdapter({ startPp: 90 })
+  r = await go(adapter, { ...interactive(adapter).deps, account: { budget: { ignore_windows: ['weekly'] } } })
+  assert.equal(r.status, 'ok')
+
+  // A window that counts something other than percent has no percent limit.
+  adapter = createSimAdapter({ startPp: 90, windows: 'count' })
+  r = await go(adapter, interactive(adapter).deps)
+  assert.equal(r.status, 'ok')
+})
+
+test('a session on this machine that used the login recently keeps the run from starting', async () => {
+  const adapter = createSimAdapter({ localActive: true })
+  let asked = null
+  const local = adapter.localActivity
+  adapter.localActivity = async minutes => {
+    asked = minutes
+    return local()
+  }
+  const i = interactive(adapter)
+  const r = await go(adapter, { ...i.deps, account: { idle: { recent_activity_minutes: 7 } } })
+  assert.equal(r.status, 'skipped_not_idle')
+  assert.equal(r.status_detail, 'another session on this machine used the same login recently')
+  assert.ok(r.flags.includes('local_activity_seen'))
+  assert.equal(r.idle_check.moved, false)
+  assert.equal(asked, 7)
+  assert.equal(i.seen.waited, 0)
+})
+
+test('after meter movement in the idle check, two quiet waits are needed', async () => {
+  // Something else moves the meter once, between the first and the second reading.
+  const adapter = createSimAdapter({ foreignAtRead: { read: 2, pp: 1.2 } })
+  const i = interactive(adapter)
+  const r = await go(adapter, i.deps)
+  assert.equal(r.status, 'ok')
+  assert.equal(r.idle_check.moved, true)
+  assert.equal(r.idle_check.attempts, 3)
+  assert.ok(r.flags.includes('idle_gate_saw_movement'))
+  // With one attempt left after the movement, the run does not start.
+  const b = createSimAdapter({ foreignAtRead: { read: 2, pp: 1.2 } })
+  const r2 = await go(b, { ...interactive(b).deps, account: { idle: { attempts: 2 } } })
+  assert.equal(r2.status, 'skipped_not_idle')
+})
+
+test('a first reading that fails: API key billing is skipped_auth, anything else is an error', async () => {
+  let adapter = createSimAdapter()
+  adapter.readMeter = async () => ({ ok: false, billing: 'api_key', error: 'the harness uses an API key' })
+  let r = await go(adapter, interactive(adapter).deps)
+  assert.equal(r.status, 'skipped_auth')
+  adapter = createSimAdapter()
+  adapter.readMeter = async () => ({ ok: false, error: 'no usage data' })
+  r = await go(adapter, interactive(adapter).deps)
+  assert.equal(r.status, 'error')
+  assert.equal(r.status_detail, 'no usage data')
+})
+
+test('a note of the meter is scrubbed before it is stored', async () => {
+  const adapter = createSimAdapter()
+  const read = adapter.readMeter
+  adapter.readMeter = async () => ({ ...(await read()), note: 'read from /home/someone/.tool/usage.json for someone@example.com' })
+  const i = interactive(adapter)
+  // The first idle reading carries the harness note only when no other note is given, so
+  // the reading after the unit is the one to look at.
+  const r = await go(adapter, i.deps)
+  assert.equal(r.status, 'ok')
+  const notes = r.events.filter(e => e.type === 'meter' && e.note).map(e => e.note)
+  assert.ok(notes.some(n => n.includes('<home>') && n.includes('<email>')), notes.join(' | '))
+  assert.ok(!JSON.stringify(r).includes('someone'))
+})
+
+test('flags of the adapter are copied when they are plain ids, and an unscrubbed environment is flagged', async () => {
+  const adapter = createSimAdapter()
+  adapter.flags = ['adapter_flag:one', 'not a flag!', 42]
+  adapter.envScrubbed = false
+  const r = await go(adapter, interactive(adapter).deps)
+  assert.equal(r.status, 'ok')
+  assert.ok(r.flags.includes('adapter_flag:one'))
+  assert.ok(r.flags.includes('env_not_scrubbed'))
+  assert.ok(!r.flags.includes('not a flag!'))
+})
+
+test('a result that fails the checks is handed to the caller with the error', async () => {
+  const adapter = createSimAdapter({ probeOk: false })
+  adapter.vendor = 'not a vendor id'
+  await assert.rejects(
+    runBracket(account(), { adapter, submitter: 'tester', benchVersion: '0.0.0+test', task: 'explain', surfaceAdapter: 'sim-desktop', model: 'sim-small', effort: 'low', workload: simWorkload }),
+    e => /the result did not validate/.test(e.message) && e.result?.status === 'skipped_auth' && e.result.account.id === 'sim-a',
+  )
 })

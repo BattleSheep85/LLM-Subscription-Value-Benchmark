@@ -29,11 +29,20 @@
 // that the login is not the subscription. The runner then ends the run as "skipped_auth".
 // `turns` is whatever the harness counts as a turn. It is not comparable across harnesses.
 //
+// Rules that every adapter follows in the same way:
+//   - The harness runs with its default tool set. Rights are limited with the permission
+//     mechanism of the harness only. A meter probe request may switch tools off.
+//   - A unit fails when substitutedModel() names another model than the cell asked for.
+//   - A meter value is passed on as the harness gave it (meterValue), never rounded to whole
+//     percent, and its step comes from stepTracker().
+//
 // `overage` is true when paid overage is in use. `overage_enabled` is true when the harness
 // shows that paid overage is switched on and could start. The runner then skips the run
 // unless the account sets "allow_overage_enabled": true. Null means the harness does not say.
 
+import os from 'node:os'
 import path from 'node:path'
+import { scrub as scrubPrivate } from '../../shared/privacy.mjs'
 
 /** Convert epoch seconds, epoch milliseconds or an ISO string to a UTC ISO string. */
 export function toIso(x) {
@@ -59,7 +68,7 @@ export function slug(s, max = 40) {
 }
 
 export function makeWindow({ id, kind, used_pp, step_pp, resets_at = null, scope = null, primary = null, unit = null }) {
-  const w = { id, kind, used_pp: round(used_pp, 6), step_pp }
+  const w = { id, kind, used_pp: round(used_pp, 6), step_pp: round(step_pp, 6) }
   if (resets_at) w.resets_at = resets_at
   if (scope) w.scope = scope
   if (primary != null) w.primary = primary
@@ -70,6 +79,86 @@ export function makeWindow({ id, kind, used_pp, step_pp, resets_at = null, scope
 export function round(x, digits) {
   const f = 10 ** digits
   return Math.round(x * f) / f
+}
+
+/**
+ * Display step of each meter source, kept for one run. Same rule for every vendor.
+ *
+ * The step is a property of the source, not of one value. A source that showed 13.2 once
+ * is a one-decimal source, also when a later value is exactly 13. So the tracker keeps the
+ * finest decimal place it has seen per source: whole numbers only give 1, one decimal gives
+ * 0.1, two or more give 0.01. A step that the vendor documents, or that the account sets,
+ * replaces the rule. The analysis uses the smallest step a source declared in a run.
+ *
+ * @param {{documented?: number|null, configured?: number|null}} [fixed]
+ * @returns {(source: string, value: number) => number}  the step to declare for this reading
+ */
+export function stepTracker({ documented = null, configured = null } = {}) {
+  const finest = new Map()
+  const usable = x => typeof x === 'number' && Number.isFinite(x) && x > 0
+  return function stepFor(source, value) {
+    if (usable(configured)) return configured
+    if (usable(documented)) return documented
+    const v = round(Number(value), 4)
+    let step = 0.01
+    if (Number.isInteger(v)) step = 1
+    else if (Number.isInteger(round(v * 10, 3))) step = 0.1
+    const prev = finest.get(source)
+    const next = prev == null ? step : Math.min(prev, step)
+    finest.set(source, next)
+    return next
+  }
+}
+
+/** A meter value as the harness gave it, with float noise removed (at most 4 decimals). */
+export function meterValue(x) {
+  return round(Number(x), 4)
+}
+
+// A reported model id may carry a date stamp, a version tag or a bracket suffix that the
+// requested id does not have ("name-20260101", "name-2026-01-01", "name@3", "name[1m]").
+// Nothing else counts as the same model: "name-mini" is another model.
+const MODEL_SUFFIX = /^(-\d{4}-\d{2}-\d{2}|-\d{6,8}|@[A-Za-z0-9._-]+|\[[^\]]*\])+$/
+
+export function sameModel(a, b) {
+  const x = String(a ?? '').toLowerCase()
+  const y = String(b ?? '').toLowerCase()
+  if (!x || !y) return false
+  if (x === y) return true
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x]
+  return long.startsWith(short) && MODEL_SUFFIX.test(long.slice(short.length))
+}
+
+/** The model that produced most of the output tokens of a unit, or null. */
+export function mainModel(usageByModel) {
+  let best = null
+  let most = -1
+  for (const [model, u] of Object.entries(usageByModel ?? {})) {
+    const out = Number(u?.output) || 0
+    if (out > most) {
+      most = out
+      best = model
+    }
+  }
+  return best
+}
+
+/**
+ * Model substitution check, the same for every adapter. A unit must fail when the model
+ * that did most of the work is not the model the cell asked for.
+ *
+ * @param {string} requested  the model id of the cell
+ * @param {object} usageByModel  normalized usage of the unit
+ * @param {string[]} [aliases]  other names the harness itself gave for the requested model
+ *                              (for example the resolved id in its start-up event)
+ * @returns {string|null}  the id of the other model, or null when the unit ran as asked
+ *                         or reports no model at all
+ */
+export function substitutedModel(requested, usageByModel, aliases = []) {
+  const main = mainModel(usageByModel)
+  if (!main) return null
+  const names = [requested, ...aliases].filter(n => typeof n === 'string' && n)
+  return names.some(n => sameModel(n, main)) ? null : main
 }
 
 /**
@@ -95,13 +184,17 @@ export function describeFailure(r, extra = '') {
 }
 
 /** Remove things that must not reach a published file from free text. */
+// The patterns live in shared/privacy.mjs, in one list that the result validator uses too.
+// The home folder of the user who runs the benchmark is removed first and as a whole, so a
+// home outside the usual places leaves no name behind.
 export function scrub(s) {
-  return String(s)
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/g, '<email>')
-    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+/gi, '<home>')
-    .replace(/\/(home|Users)\/[^/\s"']+/g, '<home>')
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]+|gho_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|ya29\.[A-Za-z0-9_.-]+|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+)/g, '<secret>')
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>')
+  let home = null
+  try {
+    home = os.homedir()
+  } catch {
+    /* no home folder is known: the patterns still apply */
+  }
+  return scrubPrivate(s, { homes: home ? [home] : [] })
 }
 
 export function clip(s, max = 280) {

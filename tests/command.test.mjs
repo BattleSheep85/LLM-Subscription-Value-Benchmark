@@ -4,7 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises'
-import { createAdapter, checkCommandConfig, parsePath, selectPath, toNumber, convertReading, usageFromOutput, buildUnitArgs } from '../bench/adapters/command.mjs'
+import { createAdapter, checkCommandConfig, parsePath, selectPath, toNumber, convertReading, usageFromOutput, buildUnitArgs, inlineCodeProblem, CONFIG_KEYS } from '../bench/adapters/command.mjs'
+import { ADAPTER_CONFIG_KEYS } from '../bench/adapters/index.mjs'
+import { stepTracker } from '../bench/adapters/common.mjs'
 import { runAccount } from '../bench/runner.mjs'
 import { normalizeConfig } from '../bench/config.mjs'
 import { validateResult } from '../shared/schema.mjs'
@@ -126,13 +128,55 @@ test('every scale converts to percentage points', () => {
   near(convertReading('fraction_remaining', 0.75, null, null).used_pp, 25)
   near(convertReading('count_used', 50, 200, null).used_pp, 25)
   near(convertReading('count_remaining', 150, 200, null).used_pp, 25)
-  assert.equal(convertReading('percent_used', 1, null, null).step_pp, 1, 'percent meters default to a whole-percent step')
-  assert.equal(convertReading('count_used', 1, 200, null).step_pp, 0.5, 'count meters default to one count over the limit')
+  assert.equal(convertReading('percent_used', 1, null, null).step_pp, 1, 'a whole number shows a whole-percent step')
+  assert.equal(convertReading('count_used', 1, 200, null).step_pp, 0.5, 'a whole count shows a step of one count over the limit')
   assert.equal(convertReading('count_used', 1, 200, null).unit, 'count')
   assert.equal(convertReading('percent_used', 1, null, 0.1).step_pp, 0.1)
   assert.match(convertReading('count_used', 1, 0, null).error, /limit/)
   assert.match(convertReading('count_used', 1, -1, null).error, /limit/, 'an "unlimited" marker is not a limit')
   assert.match(convertReading('fraction_used', 42, null, null).error, /outside/, 'a percent read as a fraction is caught')
+})
+
+test('a meter value is kept as given, and the step is what the display shows unless the owner states it', () => {
+  // Not rounded to whole percent, and float noise is removed.
+  assert.equal(convertReading('percent_used', 42.5, null, null).used_pp, 42.5)
+  assert.equal(convertReading('fraction_remaining', 0.89, null, null).used_pp, 11, '(1 - 0.89) * 100 is 10.999999999999996')
+  assert.equal(convertReading('fraction_used', 0.123456, null, null).used_pp, 12.3456)
+  // One value alone: the finest decimal place it shows.
+  assert.equal(convertReading('percent_used', 42.5, null, null).step_pp, 0.1)
+  assert.equal(convertReading('percent_used', 42.25, null, null).step_pp, 0.01)
+  assert.equal(convertReading('fraction_remaining', 0.905, null, null).step_pp, 0.1)
+  // A count window: the decimal place of the count, over the limit.
+  assert.ok(Math.abs(convertReading('count_used', 18.98, 1889, null).step_pp - (0.01 / 1889) * 100) < 1e-12)
+  assert.equal(convertReading('count_remaining', 150.5, 200, null).step_pp, 0.05)
+  // With the rule of a run, the step of a window stays at the finest value it has shown.
+  const rule = stepTracker()
+  const track = v => rule('weekly', v)
+  assert.equal(convertReading('percent_used', 12, null, null, null, track).step_pp, 1)
+  assert.equal(convertReading('percent_used', 12.5, null, null, null, track).step_pp, 0.1)
+  assert.equal(convertReading('percent_used', 13, null, null, null, track).step_pp, 0.1, 'a later whole value does not bring the step back to 1')
+  // What the owner states replaces the rule.
+  assert.equal(convertReading('percent_used', 12.5, null, 1, null, track).step_pp, 1)
+  assert.equal(convertReading('count_used', 18.98, 1000, null, 5, track).step_pp, 0.5)
+  // A step is never smaller than the 6 decimals a window keeps.
+  assert.equal(convertReading('count_used', 1, 1e12, null).step_pp, 1e-6)
+})
+
+test('the step of each window is tracked over the readings of one run', async () => {
+  const state = path.join(tmpRoot, `series-${Math.random().toString(36).slice(2, 8)}.json`)
+  const windows = [
+    { id: 'weekly', kind: 'weekly', value: 'w', scale: 'percent_used' },
+    { id: 'session', kind: 'session', value: 's', scale: 'percent_used' },
+    { id: 'monthly', kind: 'monthly', value: 'c', limit: 1000, scale: 'count_used' },
+    { id: 'fixed', kind: 'daily', value: 'w', scale: 'percent_used', step_pp: 1 },
+  ]
+  const series = ['{"w":12,"s":3,"c":40}', '{"w":12.5,"s":4,"c":40.25}', '{"w":13,"s":5,"c":41}'].join('|')
+  const ad = make({ meter: { command: [NODE, FAKE, 'series'], windows } }, { FAKE_SERIES: series, FAKE_STATE: state })
+  const steps = async () => Object.fromEntries((await ad.readMeter()).windows.map(w => [w.id, w.step_pp]))
+  assert.deepEqual(await steps(), { weekly: 1, session: 1, monthly: 0.1, fixed: 1 })
+  // The weekly window shows one decimal, the count shows two. The session window does not.
+  assert.deepEqual(await steps(), { weekly: 0.1, session: 1, monthly: 0.001, fixed: 1 })
+  assert.deepEqual(await steps(), { weekly: 0.1, session: 1, monthly: 0.001, fixed: 1 }, 'the step stays when a later value is whole')
 })
 
 test('a JSON meter is read with every scale, limits from paths and reset times', async () => {
@@ -151,13 +195,16 @@ test('a JSON meter is read with every scale, limits from paths and reset times',
   assert.equal(m.source, 'command')
   assert.equal(m.free, false, 'a meter command is not assumed to be free')
   const w = Object.fromEntries(m.windows.map(x => [x.id, x]))
-  assert.deepEqual(w.pu, { id: 'pu', kind: 'weekly', used_pp: 42.5, step_pp: 1, resets_at: '2026-12-21T00:00:00Z', unit: 'percent' })
+  // 42.5 shows one decimal, so the step is 0.1 and not an assumed whole percent.
+  assert.deepEqual(w.pu, { id: 'pu', kind: 'weekly', used_pp: 42.5, step_pp: 0.1, resets_at: '2026-12-21T00:00:00Z', unit: 'percent' })
   assert.equal(w.pr.used_pp, 42.5)
   assert.equal(w.pr.step_pp, 0.1)
   assert.equal(w.fu.used_pp, 30)
+  assert.equal(w.fu.step_pp, 1)
   assert.equal(w.fr.used_pp, 25)
   assert.ok(Math.abs(w.cu.used_pp - (18.98 / 1889) * 100) < 1e-5)
-  assert.ok(Math.abs(w.cu.step_pp - 100 / 1889) < 1e-12)
+  // 18.98 credits shows two decimals: the step is 0.01 credits over the limit.
+  assert.ok(Math.abs(w.cu.step_pp - (0.01 / 1889) * 100) < 1e-6)
   assert.equal(w.cu.unit, 'count')
   assert.equal(w.cu.scope, 'credits')
   assert.equal(w.cr.used_pp, 75)
@@ -339,7 +386,7 @@ test('token fields are mapped with explicit inclusion switches', async () => {
   const ad = make()
   const r = await ad.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
   assert.equal(r.ok, true, r.error)
-  // 1200 input includes 200 cached; 300 output excludes 100 reasoning.
+  // 1200 input includes 200 cached. 300 output excludes 100 reasoning.
   assert.deepEqual(r.usage_by_model, { 'm-small': { input: 1000, cache_read: 200, cache_write_5m: 0, cache_write_1h: 0, output: 400, reasoning: 100, requests: null, max_prompt_tokens: null } })
   assert.equal(r.turns, 3)
   assert.equal(r.reported_cost_usd, 0.0123)
@@ -371,7 +418,13 @@ test('token counts that contradict the switches, or are missing, fail the unit',
   const none = make({}, { FAKE_USAGE: '{}' })
   const r2 = await none.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
   assert.equal(r2.ok, false)
-  assert.match(r2.error, /no token counts/)
+  assert.match(r2.error, /^the harness reported no token usage \(no token counts/)
+
+  // Token fields that are there and all zero are no token report either.
+  const zero = make({}, { FAKE_USAGE: JSON.stringify({ input_tokens: 0, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0 }) })
+  const r4 = await zero.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
+  assert.equal(r4.ok, false)
+  assert.match(r4.error, /^the harness reported no token usage \(the token counts in the output are zero\)/)
 
   const partial = make({}, { FAKE_USAGE: JSON.stringify({ input_tokens: 50, output_tokens: 5 }) })
   const r3 = await partial.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
@@ -392,14 +445,61 @@ test('JSON lines output is summed with wildcards and filters', async () => {
         cost_usd: undefined,
       },
     },
-    { FAKE_FORMAT: 'jsonl', FAKE_MODEL: 'reported-model-1' },
+    { FAKE_FORMAT: 'jsonl', FAKE_MODEL: 'm-small-20261201' },
   )
   const r = await ad.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
   assert.equal(r.ok, true, r.error)
-  const u = r.usage_by_model['reported-model-1']
+  // The model of the cell under a dated name: the same model, booked under the reported id.
+  const u = r.usage_by_model['m-small-20261201']
   assert.equal(u.input, 1000)
   assert.equal(u.output, 150)
   assert.equal(r.turns, 2)
+})
+
+test('a unit whose output names another model fails, with the rule every adapter uses', async () => {
+  const cwd = await freshDir('unit')
+  const ad = make({}, { FAKE_MODEL: 'm-large' })
+  const r = await ad.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
+  assert.equal(r.ok, false)
+  assert.equal(r.error, 'the unit ran on m-large, not on m-small')
+  assert.deepEqual(Object.keys(r.usage_by_model), ['m-large'], 'the tokens are booked on the model that did the work')
+  assert.deepEqual(ad.flags, ['billing_unchecked'])
+
+  // "m-small-mini" is another model. A date stamp or a tag is not.
+  const mini = make({}, { FAKE_MODEL: 'm-small-mini' })
+  assert.equal((await mini.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })).ok, false)
+  const tagged = make({}, { FAKE_MODEL: 'm-small@3' })
+  assert.equal((await tagged.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })).ok, true)
+
+  // Another failure of the unit is reported first.
+  const failed = make({}, { FAKE_MODEL: 'm-large', FAKE_IS_ERROR: '1' })
+  assert.match((await failed.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })).error, /reported that the run failed/)
+
+  // A literal model id is the statement of the owner. It is not compared with the cell.
+  const literal = make({ unit: { ...account().unit, usage: { ...USAGE, model_id: { literal: 'priced-model' } } } }, { FAKE_MODEL: 'm-large' })
+  const rl = await literal.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
+  assert.equal(rl.ok, true, rl.error)
+  assert.deepEqual(Object.keys(rl.usage_by_model), ['priced-model'])
+
+  // No model_id at all: the model of the cell, nothing to compare.
+  const { model_id, ...noModel } = USAGE
+  const silent = make({ unit: { ...account().unit, usage: noModel } }, { FAKE_MODEL: 'm-large' })
+  const rs = await silent.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
+  assert.equal(rs.ok, true, rs.error)
+  assert.deepEqual(Object.keys(rs.usage_by_model), ['m-small'])
+  assert.deepEqual(silent.flags, ['billing_unchecked'])
+})
+
+test('a model selector that finds no model id flags the run', async () => {
+  const cwd = await freshDir('unit')
+  const ad = make({ unit: { ...account().unit, usage: { ...USAGE, model_id: 'no.such.field' } } })
+  const r = await ad.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd, timeoutMs: 30_000 })
+  assert.equal(r.ok, true, r.error)
+  assert.deepEqual(Object.keys(r.usage_by_model), ['m-small'])
+  assert.ok(ad.flags.includes('reported_model_unreadable'))
+  assert.equal(usageFromOutput({ u: { i: 10, o: 5 } }, { input: 'u.i', output: 'u.o', model_id: 'm' }, 'json', 'cell-model').named, 'missing')
+  assert.equal(usageFromOutput({ m: 'x-1', u: { i: 10, o: 5 } }, { input: 'u.i', output: 'u.o', model_id: 'm' }, 'json', 'cell-model').named, 'output')
+  assert.equal(usageFromOutput({ u: { i: 10, o: 5 } }, { input: 'u.i', output: 'u.o' }, 'json', 'cell-model').named, 'config')
 })
 
 test('a unit that names two models fails instead of pricing all tokens as one', () => {
@@ -480,6 +580,21 @@ test('API-key billing stops the probe; an unlisted value stays unknown', async (
   assert.equal((await broken.probe()).ok, false)
 })
 
+test('the probe names the problem that stops a run first', async () => {
+  // The runner gives the first problem as the reason when it does not start.
+  const api = make({ billing: BILLING, env: {} }, { FAKE_OUT: JSON.stringify({ auth: { method: 'api-key' } }) })
+  const p = await api.probe()
+  assert.equal(p.ok, false)
+  assert.match(p.problems[0], /the billing check reports API-key billing, not the plan/)
+  assert.match(p.problems[1], /no variables are removed/)
+
+  const manual = make({ billing: BILLING, meter: { manual: true, windows: [{ id: 'weekly', kind: 'weekly', scale: 'percent_used' }] } }, { FAKE_OUT: JSON.stringify({ auth: { method: 'something-new' } }) }, { isTTY: false })
+  const pm = await manual.probe()
+  assert.equal(pm.ok, false)
+  assert.match(pm.problems[0], /there is no terminal/)
+  assert.match(pm.problems[1], /no value listed/)
+})
+
 test('per-unit billing is read from the unit output when configured', async () => {
   const cwd = await freshDir('unit')
   const ad = make({ unit: { ...account().unit, billing: { value: 'plan', subscription: ['pro'] } } })
@@ -530,6 +645,192 @@ test('the configuration check names each problem', () => {
   assert.throws(() => createAdapter({ ...account(), meter: { settle_seconds: 1 } }), /meter.command is required/)
 })
 
+test('the key list of the adapter is the one the configuration loader uses', () => {
+  assert.deepEqual(CONFIG_KEYS, ADAPTER_CONFIG_KEYS.command)
+})
+
+// A shell or an interpreter that gets its program on the command line or on stdin.
+const REFUSED = [
+  ['cmd', '/c', 'tool usage'],
+  ['cmd.exe', '/d', '/s', '/c', 'tool'],
+  ['C:\\Windows\\System32\\cmd.exe', '/c', 'tool'],
+  ['cmd'],
+  ['powershell', '-Command', 'Invoke-RestMethod https://example.invalid/usage'],
+  ['powershell.exe', '-NoProfile', '-c', 'x'],
+  ['pwsh', '-EncodedCommand', 'AAAA'],
+  ['pwsh', '-enc', 'AAAA'],
+  ['pwsh', '-e', 'AAAA'],
+  ['pwsh', '-ec', 'AAAA'],
+  ['powershell', '/Command', 'x'],
+  ['pwsh', '-CommandWithArgs', 'x'],
+  ['pwsh', '-cwa', 'x'],
+  ['powershell', 'Get-Content usage.json'],
+  ['pwsh', 'meter.ps1'],
+  ['pwsh'],
+  ['pwsh', '-File'],
+  ['pwsh', '-File', '-'],
+  ['pwsh', '-ExecutionPolicy', '-Command', 'x'],
+  ['bash', '-c', 'curl https://example.invalid/usage'],
+  ['sh', '-c', 'x'],
+  ['zsh', '-c', 'x'],
+  ['/bin/bash', '-lc', 'x'],
+  ['bash', '-o', 'pipefail', '-c', 'x'],
+  ['bash', '--norc', '-ec', 'x'],
+  ['bash', '--rcfile', '-c', 'x'],
+  ['dash', '-c', 'x'],
+  ['fish', '--command', 'x'],
+  ['fish', '--command=x'],
+  ['fish', '-C', 'x', 'meter.fish'],
+  ['bash'],
+  ['bash', '-s'],
+  ['sh', '-'],
+  ['node', '-e', 'fetch("https://example.invalid/usage")'],
+  ['node', '--eval', 'x'],
+  ['node', '--eval=x'],
+  ['node', '-p', '1'],
+  ['node', '--print', '1'],
+  ['node', '-pe', '1'],
+  ['nodejs', '-e', 'x'],
+  ['C:\\Program Files\\nodejs\\node.exe', '-e', 'x'],
+  ['node', '-r', './setup.js', '-e', 'x'],
+  ['node', '--title', '-e', 'x'],
+  ['node'],
+  ['node', '-'],
+  ['bun', '-e', 'x'],
+  ['bun', 'run', '-'],
+  ['deno', 'eval', 'x'],
+  ['deno'],
+  ['deno', 'repl'],
+  ['deno', 'run', '-'],
+  ['python', '-c', 'x'],
+  ['python3', '-c', 'x'],
+  ['python3.12', '-uc', 'x'],
+  ['python', '-Bc', 'x'],
+  ['py', '-3', '-c', 'x'],
+  ['pypy3', '-c', 'x'],
+  ['python', '-W', 'ignore', '-c', 'x'],
+  ['python', '-W', '-c', 'x'],
+  ['python'],
+  ['python', '-'],
+  ['python', '-m'],
+  ['perl', '-e', 'x'],
+  ['perl', '-E', 'x'],
+  ['perl', '-ne', 'x'],
+  ['perl', '-lane', 'x'],
+  ['perl', '-MData::Dumper', '-e', 'x'],
+  ['perl', '-0777', '-pe', 'x'],
+  ['perl', '-l012e', 'x'],
+  ['perl'],
+  ['ruby', '-e', 'x'],
+  ['ruby', '-ne', 'x'],
+  ['ruby', '-rjson', '-e', 'x'],
+  ['ruby', '-r', '-e', 'x'],
+  ['ruby'],
+  // A placeholder could turn the prompt file, or a file of the task, into the program.
+  ['node', '{prompt_file}'],
+  ['bash', '{cwd}/run.sh'],
+  ['python3', '-X', '{effort}', 'tool.py'],
+]
+
+// A script file, a module, or a program that is no shell and no interpreter.
+const ALLOWED = [
+  [NODE, FAKE, 'print'],
+  ['node', 'cli.js', '-p', 'x', '-e', 'y', '-c'],
+  ['node', '--no-warnings', '-r', './setup.js', 'cli.js'],
+  ['node', '--max-old-space-size=4096', 'cli.js'],
+  ['node.cmd', 'cli.js'],
+  ['bun', 'run', 'cli.ts'],
+  ['bun', 'cli.ts', '-e'],
+  ['deno', 'run', '--allow-read', 'cli.ts'],
+  ['deno', 'run', '-c', 'deno.json', 'cli.ts', 'eval'],
+  ['python3', 'tool.py', '-c', 'config.toml'],
+  ['python3', '-u', 'tool.py'],
+  ['python', '-m', 'vendortool', '-c', 'x'],
+  ['python', '-mvendortool'],
+  ['python3', '-Wignore::DeprecationWarning', 'tool.py'],
+  ['python3', '-X', 'utf8', 'tool.py'],
+  ['py', '-3', 'tool.py'],
+  ['perl', 'tool.pl', '-e'],
+  ['perl', '-Ilib', 'tool.pl'],
+  ['perl', '-I', 'lib', 'tool.pl'],
+  ['perl', '-MData::Dumper', 'tool.pl'],
+  ['perl', '-w', 'tool.pl'],
+  ['ruby', 'tool.rb', '-e'],
+  ['ruby', '-Ilib', '-rjson', 'tool.rb'],
+  ['ruby', '-W0', 'tool.rb'],
+  ['bash', 'meter.sh'],
+  ['bash', '-eu', 'meter.sh'],
+  ['bash', '-euo', 'pipefail', 'meter.sh'],
+  ['sh', './meter.sh', '-c'],
+  ['bash', '--', 'meter.sh'],
+  ['bash', '--norc', 'meter.sh'],
+  ['zsh', '+x', 'meter.zsh'],
+  ['pwsh', '-File', 'meter.ps1', '-Command', 'x'],
+  ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\tools\\meter.ps1'],
+  ['pwsh', '-nop', '-noni', '-f', 'meter.ps1'],
+  ['vendortool', '-c', 'x', '-e', 'y'],
+  ['vendortool', 'eval', '{model}'],
+  ['bashful', '-c', 'x'],
+  ['nodemon', '-e', 'x'],
+  ['python-tool', '-c', 'x'],
+  ['tool.cmd', '/c'],
+]
+
+test('a shell or an interpreter that gets its program on the command line or on stdin is refused', () => {
+  for (const c of REFUSED) assert.equal(typeof inlineCodeProblem(c), 'string', `should be refused: ${JSON.stringify(c)}`)
+  for (const c of ALLOWED) assert.equal(inlineCodeProblem(c), null, `should be allowed: ${JSON.stringify(c)}`)
+  // The reason names the form.
+  assert.match(inlineCodeProblem(['bash', '-lc', 'x']), /program text on the command line \(-c\)/)
+  assert.match(inlineCodeProblem(['node', '--eval=x']), /program text on the command line \(--eval\)/)
+  assert.match(inlineCodeProblem(['deno', 'eval', 'x']), /program text on the command line \(eval\)/)
+  assert.match(inlineCodeProblem(['python3']), /names no script file/)
+  assert.match(inlineCodeProblem(['pwsh', 'meter.ps1']), /must name its script with -File/)
+  assert.match(inlineCodeProblem(['cmd', '/c', 'x']), /runs command text/)
+  assert.match(inlineCodeProblem(['node', '{prompt_file}']), /placeholder/)
+})
+
+test('the refusal applies to every command of the adapter: version, billing, meter and unit', () => {
+  const inline = ['bash', '-c', 'tool usage']
+  const cases = {
+    'version.command': account({ version: { command: inline } }),
+    'billing.command': account({ billing: { ...BILLING, command: ['node', '-e', 'x'] } }),
+    'meter.command': account({ meter: { ...account().meter, command: ['powershell', '-Command', 'Invoke-RestMethod https://example.invalid'] } }),
+    'unit.command': account({ unit: { ...account().unit, command: ['python3', '-c', 'x', '{model}'] } }),
+  }
+  for (const [where, acct] of Object.entries(cases)) {
+    const problems = checkCommandConfig(acct)
+    assert.equal(problems.length, 1, `${where}: ${problems.join(' | ')}`)
+    assert.ok(problems[0].startsWith(`${where}: `), problems[0])
+    assert.match(problems[0], /refuses a shell or an interpreter that does not run a script file/)
+    assert.throws(() => createAdapter(acct, { env: process.env }), /refuses a shell or an interpreter/, where)
+  }
+  // Program text that comes in through the profile or the effort arguments is seen too.
+  const viaProfile = checkCommandConfig(account({ unit: { ...account().unit, command: ['bash'], profile_args: { read: ['tool.sh'], edit: ['-c', 'tool --write'] } } }))
+  assert.match(viaProfile.join(' | '), /unit\.command: "bash" gets its program text on the command line \(-c\)/)
+  const viaEffort = checkCommandConfig(account({ unit: { ...account().unit, command: ['node', '{effort_args}', 'cli.js'], effort_args: ['-e', 'x'] } }))
+  assert.match(viaEffort.join(' | '), /unit\.command: "node" gets its program text on the command line \(-e\)/)
+  const viaMarker = checkCommandConfig(account({ unit: { ...account().unit, command: ['bash', '{profile_args}'], profile_args: { read: ['-c', 'x'], edit: ['-c', 'y'] } } }))
+  assert.equal(viaMarker.length, 1, 'one problem for the same reason in both profiles')
+  // The script of a unit must not be the prompt file.
+  const promptAsScript = checkCommandConfig(account({ unit: { ...account().unit, command: ['node', '{prompt_file}'], prompt_via: 'file' } }))
+  assert.match(promptAsScript.join(' | '), /placeholder before or in the name of its script file/)
+  // An interpreter that runs a script file stays allowed, in every place.
+  assert.deepEqual(checkCommandConfig(account({ billing: BILLING })), [])
+  assert.deepEqual(checkCommandConfig(account({ unit: { ...account().unit, command: ['python3', 'tool.py', '-c', 'cfg.toml', '--model', '{model}'] } })), [])
+})
+
+test('generic HTTP clients are refused by the name of the program, on every system', () => {
+  for (const prog of ['curl', 'curl.exe', '/usr/bin/wget', 'C:\\tools\\curl.exe', 'C:\\tools\\CURL.EXE', 'xh', 'http', 'httpie']) {
+    const problems = checkCommandConfig(account({ meter: { ...account().meter, command: [prog, 'https://example.invalid/usage'] } }))
+    assert.match(problems.join(' | '), /generic HTTP client/, prog)
+  }
+  // A cmdlet is not a program. The shell that would run it is what the check refuses.
+  const cmdlet = checkCommandConfig(account({ meter: { ...account().meter, command: ['pwsh', '-Command', 'Invoke-WebRequest https://example.invalid/usage'] } }))
+  assert.match(cmdlet.join(' | '), /gets its program text on the command line \(-Command\)/)
+  // A program whose name only contains such a name is not refused.
+  assert.deepEqual(checkCommandConfig(account({ meter: { ...account().meter, command: ['curly-tool', 'usage'] } })), [])
+})
+
 test('a count window can state its display step in counts', () => {
   assert.ok(Math.abs(convertReading('count_used', 18.98, 1889, null, 0.01).step_pp - (0.01 / 1889) * 100) < 1e-15)
   const problems = checkCommandConfig(account({ meter: { command: [NODE, FAKE, 'print'], windows: [{ id: 'w', kind: 'weekly', value: 'a', scale: 'percent_used', step_count: 1 }] } }))
@@ -561,6 +862,8 @@ test('a run through the runner with a count meter produces a valid result', asyn
       account({
         cells: [{ model: 'ex-model', effort: 'low' }],
         billing: 'assume_subscription',
+        // The statement of the owner is no proof, so the owner must accept that in the open.
+        allow_billing_unknown: true,
         meter: { command: [NODE, FAKE, 'counter'], windows: [{ id: 'monthly', kind: 'monthly', value: 'used', limit: 'limit', scale: 'count_used', resets_at: 'reset', primary: true }] },
         budget: { max_pp: { monthly: 2 } },
         filler: 'none',
@@ -588,7 +891,56 @@ test('a run through the runner with a count meter produces a valid result', asyn
   assert.ok(meters.length >= 2)
   assert.equal(meters[0].windows[0].unit, 'count')
   assert.equal(meters[meters.length - 1].windows[0].used_pp, 2.1, 'three units at 7 counts of 1000 each')
+  assert.ok(meters.every(m => m.windows[0].step_pp === 0.1), 'whole counts of 1000: a step of one count')
+  assert.ok(result.flags.includes('billing_assumed'), result.flags.join(','))
+  assert.ok(result.flags.includes('billing_unconfirmed'), result.flags.join(','))
   const a = analyzeResult(result, pricing)
   assert.equal(a.windows.monthly.unit, 'count')
   assert.ok(a.windows.monthly.delta_pp > 0)
+})
+
+/** One run of the fake program through the runner. Returns the result. */
+async function runThroughRunner(over, env = {}) {
+  const state = path.join(tmpRoot, `runner-state-${Math.random().toString(36).slice(2, 8)}.json`)
+  const { config, problems } = normalizeConfig({
+    submitter: 'tester',
+    accounts: [
+      account({
+        cells: [{ model: 'ex-model', effort: 'low' }],
+        billing: 'assume_subscription',
+        allow_billing_unknown: true,
+        meter: { command: [NODE, FAKE, 'counter'], windows: [{ id: 'monthly', kind: 'monthly', value: 'used', limit: 'limit', scale: 'count_used', primary: true }] },
+        budget: { max_pp: { monthly: 2 } },
+        filler: 'none',
+        ...over,
+      }),
+    ],
+  })
+  assert.deepEqual(problems, [])
+  const acct = config.accounts[0]
+  const adapter = createAdapter(acct, { env: { ...process.env, FAKE_STATE: state, ...env }, scratchDir: tmpRoot })
+  const pricing = { schema_version: 1, currency: 'USD', unit: 'per_million_tokens', models: [] }
+  const workRoot = await freshDir('runner')
+  const workload = { ...simWorkload, prepareFixture: async (id, dir) => (await mkdir(dir, { recursive: true }), { dir, before: {} }) }
+  const clock = fakeClock()
+  const result = await runAccount(acct, { adapter, pricing, submitter: 'tester', benchVersion: '0.0.0+test', kind: 'manual', workRoot, sleep: clock.sleep, now: clock.now, workload, processNames: () => [], skipIdleCheck: true })
+  assert.deepEqual(validateResult(result), [])
+  return result
+}
+
+test('through the runner: a program with no token report flags the result', async () => {
+  const result = await runThroughRunner({ unit: { ...account().unit, output: 'text', usage: null, success: undefined, turns: undefined, cost_usd: undefined } })
+  assert.ok(result.flags.includes('usage_not_reported'), result.flags.join(','))
+  const units = result.events.filter(e => e.type === 'unit')
+  assert.ok(units.length >= 1)
+  assert.ok(units.every(u => u.ok === true && Object.keys(u.usage_by_model).length === 0))
+})
+
+test('through the runner: a unit on another model is a failed unit, and a flag set by a unit reaches the result', async () => {
+  const other = await runThroughRunner({}, { FAKE_MODEL: 'ex-model-large' })
+  const units = other.events.filter(e => e.type === 'unit')
+  assert.ok(units.length >= 1)
+  assert.ok(units.every(u => u.ok === false && u.error === 'the unit ran on ex-model-large, not on ex-model'), JSON.stringify(units.map(u => u.error)))
+  const unreadable = await runThroughRunner({ unit: { ...account().unit, usage: { ...USAGE, model_id: 'no.such.field' } } })
+  assert.ok(unreadable.flags.includes('reported_model_unreadable'), unreadable.flags.join(','))
 })

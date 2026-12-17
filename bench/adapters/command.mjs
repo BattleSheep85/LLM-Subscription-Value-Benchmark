@@ -11,10 +11,23 @@
 //                     goes through a shell. The prompt goes on stdin or in a temporary file
 //                     outside the work folder, never as an argument. Placeholders {model},
 //                     {effort}, {cwd} and {prompt_file} are replaced inside single arguments.
-//                     Generic HTTP clients (curl, wget and similar) are refused as the program
-//                     of any command, because the meter must come from the vendor's own
-//                     program. The adapter cannot check that a configured program is the
+//                     Two kinds of program are refused in every command (version, billing,
+//                     meter and unit), because the meter and the work must come from the
+//                     vendor's own program:
+//                     - generic HTTP clients (curl, wget and similar),
+//                     - a shell or an interpreter that gets its program text on the command
+//                       line or on standard input: `cmd` in every form, PowerShell without
+//                       `-File <script>`, a POSIX shell with `-c` or `-s`, a JavaScript
+//                       runtime with `-e`, `--eval`, `-p` or `--print` (or its `eval`
+//                       subcommand), Python with `-c`, Perl with `-e` or `-E`, Ruby with
+//                       `-e`, and each of them with no script file at all.
+//                     An interpreter that runs a script FILE is allowed. This check is a
+//                     guard against mistakes. It is not a sandbox: it reads the name of the
+//                     program and its arguments only. It does not see a program under
+//                     another name, a wrapper program that starts a shell, or what a script
+//                     file does. The adapter cannot check that a configured program is the
 //                     vendor's own: the configuration states it and the owner is responsible.
+//                     The Windows forms of this check did not run on Windows.
 //   Billing           Fail closed. "subscription" is reported only when a configured check
 //                     command prints a value listed under billing.subscription. With no check
 //                     the billing is "unknown" and the run carries the flag
@@ -22,14 +35,21 @@
 //                     reported as "unknown" (the owner's statement is not evidence) and the
 //                     run carries the flag "billing_assumed".
 //   Meter             Values are read with a small JSON path or a regular expression and
-//                     converted to percentage points. Counts (requests, credits, dollars)
-//                     become pp of the stated limit, the window gets unit "count", and the
-//                     display step is one count over the limit unless step_count (the step in
-//                     counts, for example 0.01 credits) or step_pp is given.
-//                     Percent and fraction meters default to a step of 1 pp, the coarsest
-//                     usual display, unless step_pp is given: a step that is too large only
-//                     widens the published range, a step that is too small would narrow it
-//                     without reason.
+//                     converted to percentage points. A percent or fraction value is passed
+//                     on as the program gave it, with float noise removed (at most 4
+//                     decimals). It is never rounded to whole percent. Counts (requests,
+//                     credits, dollars) become pp of the stated limit, and the window gets
+//                     unit "count".
+//   Meter step        The owner states the display step with step_pp, or for counts with
+//                     step_count (the step in counts, for example 0.01 credits). Without
+//                     either, the step is not assumed. It belongs to the window for the whole
+//                     run (stepTracker in common.mjs, the same rule as in every adapter):
+//                     the finest decimal place the window has shown so far, which gives 1,
+//                     0.1 or 0.01. For a percent or fraction window that is in percentage
+//                     points. For a count window it is in counts, and is then divided by the
+//                     limit. The rule cannot see a display that moves in larger steps than
+//                     its last decimal place (5 % steps, thousands of tokens). State step_pp
+//                     or step_count for such a meter, or the published range is too narrow.
 //   Manual meter      For plans whose meter exists only in a web page or a desktop app. The
 //                     person at the terminal types each window's value. Refused without a
 //                     terminal, so a scheduled run cannot record made-up readings.
@@ -38,7 +58,18 @@
 //                     writes, output and reasoning), the configuration must say whether the
 //                     total includes the part. There is no default, so double counting
 //                     cannot happen silently. All tokens of a unit are attributed to one
-//                     model id; a unit whose output names more than one model fails.
+//                     model id. A unit whose output names more than one model fails.
+//                     A unit with a token mapping and no tokens at all fails.
+//   Model check       When usage.model_id is a selector, the output names the model. The
+//                     unit fails when that model is not the model of the cell
+//                     (substitutedModel in common.mjs, the same code as in every adapter). A
+//                     date stamp or a tag after the id counts as the same model. No alias
+//                     list exists: the cell must hold the id the program reports. A selector
+//                     that finds no model id in a successful unit cannot be checked: the
+//                     tokens go to the cell's model and the run carries the flag
+//                     "reported_model_unreadable". A `literal` model id is the statement of
+//                     the owner, not a report of the program, and is not checked. With no
+//                     model_id at all, a substitution cannot be seen.
 //   No token report   A unit command with usage: null is allowed. Such units carry an
 //                     empty usage map and the run carries the flag "usage_not_reported".
 //                     The result schema allows a null usage map only for desktop units, so
@@ -57,17 +88,44 @@ import { createInterface } from 'node:readline'
 import { runCommand, buildEnv, parseJsonLines } from '../proc.mjs'
 import { emptyUsage } from '../../shared/cost.mjs'
 import { WINDOW_KINDS, SURFACES } from '../../shared/schema.mjs'
-import { toIso, makeWindow, describeFailure, clip, scrub } from './common.mjs'
+import { toIso, makeWindow, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel } from './common.mjs'
 
 export const ID = 'command'
+
+// Account keys and meter keys that only this adapter reads. The configuration loader
+// refuses a key it does not know. The loader reads its copy of this list from
+// ADAPTER_CONFIG_KEYS in index.mjs. The two lists must be the same (a test compares them).
+// The inside of each block is checked here, in checkCommandConfig.
+export const CONFIG_KEYS = {
+  account: ['vendor', 'surface', 'version', 'billing', 'unit', 'env'],
+  meter: ['manual', 'command', 'format', 'timeout_seconds', 'free', 'source', 'windows'],
+}
 
 export const SCALES = ['percent_used', 'percent_remaining', 'fraction_used', 'fraction_remaining', 'count_used', 'count_remaining']
 const FORMATS = ['json', 'jsonl', 'text']
 const PLACEHOLDERS = ['model', 'effort', 'cwd', 'prompt_file']
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,95}$/
 const USAGE_FIELDS = ['input', 'cache_read', 'cache_write_5m', 'cache_write_1h', 'output', 'reasoning', 'requests']
-// Programs that would read a meter by calling an HTTP endpoint directly.
-const HTTP_CLIENTS = ['curl', 'wget', 'http', 'https', 'httpie', 'xh', 'invoke-webrequest', 'invoke-restmethod', 'iwr', 'irm']
+// Programs that would read a meter by calling an HTTP endpoint directly. Only names that
+// can be the name of a program are listed.
+const HTTP_CLIENTS = ['curl', 'wget', 'http', 'https', 'httpie', 'xh']
+// Shells and interpreters that can take their program text on the command line. See
+// "Programs" in the header and inlineCodeProblem below.
+const POSIX_SHELLS = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']
+const POWERSHELLS = ['powershell', 'pwsh']
+// Options of each one that take the next argument as their value. An option that is not
+// listed is read as a plain flag.
+const SHELL_VALUE_OPTIONS = ['--rcfile', '--init-file']
+const JS_VALUE_OPTIONS = {
+  node: ['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--title'],
+  bun: ['-r', '--require', '--preload', '--cwd', '-c', '--config', '--conditions', '--env-file'],
+  deno: ['-c', '--config', '--import-map', '--lock', '-L', '--log-level', '--cert', '--seed', '--location'],
+}
+const JS_INLINE = ['-e', '--eval', '-p', '--print', '-pe', '-ep']
+// PowerShell switches that may stand before -File. Lower case, without the leading "-".
+const PS_FLAGS = ['noprofile', 'nop', 'nologo', 'nol', 'noninteractive', 'noni', 'sta', 'mta', 'noprofileloadtime']
+const PS_VALUE_OPTIONS = ['executionpolicy', 'ex', 'ep', 'windowstyle', 'w', 'workingdirectory', 'wd', 'inputformat', 'outputformat']
+const PS_FILE = ['file', 'f']
 
 // ---------------------------------------------------------------------------------------
 // A small JSON path. No eval, no access to inherited properties.
@@ -78,7 +136,7 @@ const HTTP_CLIENTS = ['curl', 'wget', 'http', 'https', 'httpie', 'xh', 'invoke-w
 //   [0], [-1]         array element (negative counts from the end)
 //   [*]               every element of an array, or every value of an object
 //   [?type=result]    array elements whose key "type" equals the value
-//                     (also != ; the value may be quoted, a number, true, false or null)
+//                     (also !=. The value may be quoted, a number, true, false or null)
 //   $keys             the keys of an object (to read a model id that is a key)
 //
 // A path that selects several numbers yields their sum.
@@ -259,9 +317,16 @@ export function parseOutput(text, format) {
 
 /**
  * Convert one reading to percentage points used.
+ *
+ * The step is step_pp when the window states it, else step_count over the limit when the
+ * window states that. With neither, `track` gives it: a function that takes the value as
+ * the display shows it (percentage points, or counts for a count scale) and returns the
+ * step of that display in the same unit. See "Meter step" in the header. Without `track`
+ * the step comes from this one value.
+ *
  * @returns {{ used_pp: number, step_pp: number, unit: 'percent'|'count' } | { error: string }}
  */
-export function convertReading(scale, value, limit, stepPp, stepCount = null) {
+export function convertReading(scale, value, limit, stepPp, stepCount = null, track = null) {
   const count = scale.startsWith('count_')
   if (count && !(Number.isFinite(limit) && limit > 0)) return { error: `the limit must be a number above 0 (got ${limit})` }
   let used
@@ -275,13 +340,24 @@ export function convertReading(scale, value, limit, stepPp, stepCount = null) {
   // The schema accepts -1 to 1000 (a meter may read a little over 100). Anything outside
   // is a wrong scale or path in the configuration, not a reading.
   if (!(used >= -1 && used <= 1000)) return { error: `the reading converts to ${used} pp, outside -1 to 1000: check the scale` }
-  let step = stepPp ?? (count ? ((stepCount ?? 1) / limit) * 100 : 1)
-  step = Math.min(100, Math.max(1e-9, step))
+  // A percent or fraction value is the value of the program, with float noise removed.
+  if (!count) used = meterValue(used)
+  let step
+  if (stepPp != null) step = stepPp
+  else if (count && stepCount != null) step = (stepCount / limit) * 100
+  else {
+    const seen = track ?? (v => stepTracker()('window', v))
+    step = count ? (seen(value) / limit) * 100 : seen(used)
+  }
+  // The window keeps 6 decimals of a step, so a smaller step would become 0.
+  step = Math.min(100, Math.max(1e-6, step))
   return { used_pp: used, step_pp: step, unit: count ? 'count' : 'percent' }
 }
 
-function windowFromSpec(spec, value, limit, resetsAt) {
-  const c = convertReading(spec.scale, value, limit, spec.step_pp ?? null, spec.step_count ?? null)
+// `stepFor` is the step rule of the run (stepTracker), keyed here by the window id.
+function windowFromSpec(spec, value, limit, resetsAt, stepFor = null) {
+  const track = stepFor ? v => stepFor(spec.id, v) : null
+  const c = convertReading(spec.scale, value, limit, spec.step_pp ?? null, spec.step_count ?? null, track)
   if (c.error) return { error: `window ${spec.id}: ${c.error}` }
   return {
     window: makeWindow({
@@ -297,8 +373,11 @@ function windowFromSpec(spec, value, limit, resetsAt) {
   }
 }
 
-/** Windows from a parsed meter output. Returns { windows, errors }. */
-export function windowsFromOutput(doc, meter) {
+/**
+ * Windows from a parsed meter output. Returns { windows, errors }.
+ * @param {Function} [stepFor]  the step rule of the run (stepTracker in common.mjs)
+ */
+export function windowsFromOutput(doc, meter, stepFor = null) {
   const windows = []
   const errors = []
   for (const spec of meter.windows) {
@@ -325,7 +404,7 @@ export function windowsFromOutput(doc, meter) {
       const n = toNumber(raw)
       resetsAt = toIso(n ?? raw ?? null)
     }
-    const w = windowFromSpec(spec, v.value, limit, resetsAt)
+    const w = windowFromSpec(spec, v.value, limit, resetsAt, stepFor)
     if (w.error) errors.push(w.error)
     else windows.push(w.window)
   }
@@ -335,9 +414,165 @@ export function windowsFromOutput(doc, meter) {
 // ---------------------------------------------------------------------------------------
 // Configuration check
 
+// The base name of a program in lower case, without a Windows program extension. Both
+// path separators are split, so a Windows path reads the same on every system.
 function programName(p) {
-  return path.basename(String(p)).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
+  return String(p).split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/, '')
 }
+
+const PLACEHOLDER_RE = new RegExp(`\\{(${PLACEHOLDERS.join('|')})\\}`)
+
+function interpreterKind(name) {
+  if (name === 'cmd') return 'cmd'
+  if (POWERSHELLS.includes(name)) return 'powershell'
+  if (POSIX_SHELLS.includes(name)) return 'shell'
+  if (/^node(js)?\d*$/.test(name) || name === 'bun' || name === 'deno') return 'js'
+  if (/^(python|pypy)\d*(\.\d+)*$/.test(name) || name === 'py') return 'python'
+  if (/^perl\d*(\.\d+)*$/.test(name)) return 'perl'
+  if (/^ruby\d*(\.\d+)*$/.test(name)) return 'ruby'
+  return null
+}
+
+/**
+ * Read the options of a shell or an interpreter up to its script file.
+ * @returns {{problem: string}|{script: number}}  `script` is the index in `args` of the
+ *   script file (or of the module or subcommand that ends the options), -1 when there is none
+ */
+function scanInterpreter(kind, name, args) {
+  const text = flag => ({ problem: `gets its program text on the command line (${flag})` })
+  const stdin = how => ({ problem: `reads its program from standard input (${how})` })
+  if (kind === 'cmd') return { problem: 'runs command text. Name the program itself. A .cmd or .bat file can be named as the program' }
+  const runtime = kind !== 'js' ? null : name === 'bun' || name === 'deno' ? name : 'node'
+  let ranSeen = false
+  let i = 0
+  // Step over the value of an option. A next argument that is itself an option is not a
+  // value, so an option cannot hide the one after it.
+  const skipValue = () => {
+    if (i + 1 < args.length && !args[i + 1].startsWith('-')) i++
+  }
+  for (; i < args.length; i++) {
+    const a = args[i]
+    if (kind === 'powershell') {
+      const m = /^[-/]([A-Za-z]+)$/.exec(a)
+      const opt = m ? m[1].toLowerCase() : null
+      if (opt && PS_FILE.includes(opt)) return { script: i + 1 < args.length ? i + 1 : -1 }
+      if (opt && PS_FLAGS.includes(opt)) continue
+      if (opt && PS_VALUE_OPTIONS.includes(opt)) {
+        skipValue()
+        continue
+      }
+      const isText = opt && (opt === 'ec' || opt === 'cwa' || 'command'.startsWith(opt) || 'encodedcommand'.startsWith(opt) || (opt.length > 7 && 'commandwithargs'.startsWith(opt)))
+      if (isText) return text(a)
+      const what = opt ? `the option ${a}` : 'an argument that is not an option'
+      return { problem: `must name its script with -File, and ${what} comes before it. Only -NoProfile, -NoLogo, -NonInteractive, -Sta, -Mta, -ExecutionPolicy, -WindowStyle, -WorkingDirectory, -InputFormat and -OutputFormat may stand before -File` }
+    }
+    if (a === '-') return stdin('"-"')
+    if (a === '--') return { script: i + 1 < args.length ? i + 1 : -1 }
+    const option = a.startsWith('-') || (kind === 'shell' && a.startsWith('+'))
+    if (!option) {
+      if ((runtime === 'bun' || runtime === 'deno') && !ranSeen) {
+        // The first word can be a subcommand here. "run" is followed by the script.
+        if (runtime === 'deno' && a === 'eval') return text('eval')
+        if (a === 'repl') return stdin('repl')
+        if (a === 'run') {
+          ranSeen = true
+          continue
+        }
+      }
+      return { script: i }
+    }
+    if (kind === 'shell') {
+      if (a.startsWith('--')) {
+        if (/^--(init-)?command(=|$)/.test(a)) return text(a.split('=')[0])
+        if (SHELL_VALUE_OPTIONS.includes(a)) skipValue()
+        continue
+      }
+      const letters = a.slice(1)
+      if (a.startsWith('-')) {
+        if (letters.includes('c')) return text('-c')
+        if (name === 'fish' && letters.includes('C')) return text('-C')
+        if (letters.includes('s')) return stdin('-s')
+      }
+      if (/[oO]$/.test(letters)) skipValue()
+    } else if (kind === 'js') {
+      const flag = a.split('=')[0]
+      if (runtime !== 'deno' && JS_INLINE.includes(flag)) return text(flag)
+      if (JS_VALUE_OPTIONS[runtime].includes(a)) skipValue()
+    } else if (kind === 'python') {
+      if (a.startsWith('--')) {
+        if (a === '--check-hash-based-pycs') skipValue()
+        continue
+      }
+      const letters = a.slice(1)
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k]
+        if (ch === 'c') return text('-c')
+        // A module is a program file of the installation: it ends the options.
+        if (ch === 'm') return { script: k + 1 < letters.length ? i : i + 1 < args.length ? i + 1 : -1 }
+        if (ch === 'W' || ch === 'X') {
+          // The rest of the argument, or the next argument, is the value.
+          if (k + 1 === letters.length) skipValue()
+          break
+        }
+      }
+    } else if (kind === 'perl') {
+      if (a.startsWith('--')) continue
+      const letters = a.slice(1)
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k]
+        if (ch === 'e' || ch === 'E') return text(`-${ch}`)
+        // -l and -0 may be followed by digits. Other letters follow after them.
+        if (ch === 'l' || ch === '0') {
+          while (k + 1 < letters.length && /[0-9]/.test(letters[k + 1])) k++
+          continue
+        }
+        if ('IMmxiFCdDV'.includes(ch)) {
+          // The rest of the argument is the value. -I may have it in the next argument.
+          if (ch === 'I' && k + 1 === letters.length) skipValue()
+          break
+        }
+      }
+    } else if (kind === 'ruby') {
+      if (a.startsWith('--')) continue
+      const letters = a.slice(1)
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k]
+        if (ch === 'e') return text('-e')
+        if ('IrCEFKTWx0i'.includes(ch)) {
+          // The rest of the argument is the value. Four options may have it in the next one.
+          if ('IrCE'.includes(ch) && k + 1 === letters.length) skipValue()
+          break
+        }
+      }
+    }
+  }
+  return { script: -1 }
+}
+
+/**
+ * Why a command is refused because a shell or an interpreter would get its program text
+ * on the command line or on standard input. Null when the command is allowed: the program
+ * is no shell and no interpreter, or it runs a script file.
+ *
+ * This is a guard against mistakes, not a sandbox. See "Programs" in the header.
+ * `argv` is the program and its arguments. Unit commands are checked before their
+ * placeholders are replaced.
+ */
+export function inlineCodeProblem(argv) {
+  const name = programName(argv[0])
+  const kind = interpreterKind(name)
+  if (!kind) return null
+  const args = argv.slice(1)
+  const r = scanInterpreter(kind, name, args)
+  if (r.problem) return r.problem
+  if (r.script < 0 || r.script >= args.length) return 'names no script file, so it would read its program from standard input'
+  if (args[r.script] === '-') return 'reads its program from standard input ("-")'
+  // A placeholder there could turn the prompt file, or a file of the task, into the program.
+  if (args.slice(0, r.script + 1).some(a => PLACEHOLDER_RE.test(a))) return 'has a placeholder before or in the name of its script file'
+  return null
+}
+
+const INLINE_ADVICE = 'The adapter refuses a shell or an interpreter that does not run a script file. Name the program of the vendor, or put the code in a script file and name that file'
 
 function checkCommand(c, where, problems, { allowPlaceholders = false } = {}) {
   if (!Array.isArray(c) || !c.length || c.some(x => typeof x !== 'string')) {
@@ -350,7 +585,10 @@ function checkCommand(c, where, problems, { allowPlaceholders = false } = {}) {
     problems.push(`${where}: "${c[0]}" is a generic HTTP client. Read the meter and run work only through the vendor's own program`)
   }
   if (!allowPlaceholders) {
-    for (const a of c.slice(1)) if (new RegExp(`\\{(${PLACEHOLDERS.join('|')})\\}`).test(a)) problems.push(`${where}: placeholders are allowed only in unit commands`)
+    for (const a of c.slice(1)) if (PLACEHOLDER_RE.test(a)) problems.push(`${where}: placeholders are allowed only in unit commands`)
+    // A unit command is checked by its caller, with its profile and effort arguments put in.
+    const why = inlineCodeProblem(c)
+    if (why) problems.push(`${where}: "${c[0]}" ${why}. ${INLINE_ADVICE}`)
   }
 }
 
@@ -484,6 +722,18 @@ export function checkCommandConfig(a) {
       for (const k of ['read', 'edit']) if (u.profile_args[k].some(x => typeof x !== 'string')) problems.push(`unit.profile_args.${k} must be a list of strings`)
     }
     if (u.effort_args != null && (!Array.isArray(u.effort_args) || u.effort_args.some(x => typeof x !== 'string'))) problems.push('unit.effort_args must be a list of strings')
+    // The shell and interpreter check, on every argument list a unit can get.
+    const strings = x => Array.isArray(x) && x.every(y => typeof y === 'string')
+    if (strings(u.command) && u.command.length && isObj(u.profile_args) && strings(u.profile_args.read) && strings(u.profile_args.edit) && (u.effort_args == null || strings(u.effort_args))) {
+      const reasons = new Set()
+      for (const profile of ['read', 'edit']) {
+        for (const withEffort of [false, true]) {
+          const why = inlineCodeProblem([u.command[0], ...unitTemplate(u, profile, withEffort)])
+          if (why) reasons.add(why)
+        }
+      }
+      for (const why of reasons) problems.push(`unit.command: "${u.command[0]}" ${why}. ${INLINE_ADVICE}`)
+    }
     const fmt = u.output ?? 'text'
     if (!FORMATS.includes(fmt)) problems.push(`unit.output must be one of ${FORMATS.join(', ')}`)
     if (u.success != null) {
@@ -563,12 +813,13 @@ function substitute(arg, values) {
   })
 }
 
-/** The argument list of one unit, with placeholders replaced. Exported for tests. */
-export function buildUnitArgs(unit, { model, effort, cwd, promptFile, profile }) {
-  const values = { model, effort, cwd, prompt_file: promptFile }
+// The arguments of one unit before the placeholders are replaced: the arguments of the
+// command, with the profile arguments and (when the cell sets an effort) the effort
+// arguments put in.
+function unitTemplate(unit, profile, withEffort) {
   const profileArgs = unit.profile_args?.[profile]
   if (!Array.isArray(profileArgs)) throw new Error(`no profile_args for the task profile "${profile}"`)
-  const effortArgs = effort != null ? unit.effort_args ?? [] : []
+  const effortArgs = withEffort ? unit.effort_args ?? [] : []
   const out = []
   let placedProfile = false
   let placedEffort = false
@@ -583,7 +834,13 @@ export function buildUnitArgs(unit, { model, effort, cwd, promptFile, profile })
   }
   if (!placedProfile) out.push(...profileArgs)
   if (!placedEffort) out.push(...effortArgs)
-  return out.map(a => substitute(a, values))
+  return out
+}
+
+/** The argument list of one unit, with placeholders replaced. Exported for tests. */
+export function buildUnitArgs(unit, { model, effort, cwd, promptFile, profile }) {
+  const values = { model, effort, cwd, prompt_file: promptFile }
+  return unitTemplate(unit, profile, effort != null).map(a => substitute(a, values))
 }
 
 function cleanModelId(s) {
@@ -600,13 +857,18 @@ function cacheTtl(u) {
 
 /**
  * Normalized usage from a unit's parsed output.
- * @returns {{ byModel: object, error: string|null }}
+ *
+ * `named` says where the model id comes from: "output" when the output named it, "missing"
+ * when usage.model_id is a selector and the output holds no model id there, "config" when
+ * the configuration states it or names no model_id (the model of the cell is used).
+ *
+ * @returns {{ byModel: object, error: string|null, named?: 'output'|'missing'|'config' }}
  */
 export function usageFromOutput(doc, usage, format, cellModel) {
   const get = k => (usage[k] == null ? { found: false, value: 0 } : readNumber(doc, usage[k], format))
   const f = {}
   for (const k of USAGE_FIELDS) f[k] = get(k)
-  if (!f.input.found && !f.output.found) return { byModel: {}, error: 'no token counts found in the output' }
+  if (!f.input.found && !f.output.found) return { byModel: {}, error: 'the harness reported no token usage (no token counts found in the output)' }
   const int = x => Math.max(0, Math.round(x))
   const n = emptyUsage()
   const cacheRead = int(f.cache_read.value)
@@ -632,15 +894,21 @@ export function usageFromOutput(doc, usage, format, cellModel) {
   if (f.requests.found) n.requests = int(f.requests.value)
 
   let model = cellModel
+  let named = 'config'
   if (usage.model_id != null) {
     if (isObj(usage.model_id)) model = usage.model_id.literal
     else {
       const ids = [...new Set(readRaw(doc, usage.model_id, format).filter(v => typeof v === 'string').map(cleanModelId).filter(Boolean))]
       if (ids.length > 1) return { byModel: {}, error: `the output names ${ids.length} models; this adapter attributes a unit's tokens to one model` }
+      named = ids.length === 1 ? 'output' : 'missing'
       if (ids.length === 1) model = ids[0]
     }
   }
-  return { byModel: { [model]: n }, error: null }
+  // The same rule as in every adapter: a unit with no tokens at all is not a measurement.
+  if (n.input + n.cache_read + n.cache_write_5m + n.cache_write_1h + n.output === 0) {
+    return { byModel: { [model]: n }, error: 'the harness reported no token usage (the token counts in the output are zero)', named }
+  }
+  return { byModel: { [model]: n }, error: null, named }
 }
 
 function matchBilling(value, b) {
@@ -706,6 +974,8 @@ export function createAdapter(account, ctx = {}) {
   else if (billingCfg === 'unknown') flags.add('billing_unchecked')
   if (unit.usage === null) flags.add('usage_not_reported')
   if (manual) flags.add('meter_manual')
+  // One step rule for the whole run, keyed by window id. See "Meter step" in the header.
+  const stepFor = stepTracker()
 
   let probeBilling = 'unknown'
 
@@ -753,9 +1023,13 @@ export function createAdapter(account, ctx = {}) {
     if (billingCfg === 'assume_subscription') info.note = 'billing is assumed by the configuration and reported as unknown'
     if (manual && !isTTY()) problems.push('the meter is typed in by hand (meter.manual), and there is no terminal: run this account by hand, not from the scheduler')
     if (!envScrubbed) problems.push('env.remove and env.remove_prefixes are empty: no variables are removed (results are flagged)')
+    if (probeBilling === 'api_key' && !b.problem) problems.push('the billing check reports API-key billing, not the plan')
     // Blocking problems: no terminal for a manual meter, or a billing mode that is not the plan.
-    const blocking = problems.filter(p => p.startsWith('the meter is typed') || p.startsWith('variables that select'))
-    return { ok: blocking.length === 0 && probeBilling !== 'api_key', version, billing: probeBilling, problems, info }
+    // They come first, because the runner gives the first problem as the reason when it
+    // does not start.
+    const stops = p => p.startsWith('the meter is typed') || p.startsWith('variables that select') || p.startsWith('the billing check reports API-key')
+    const blocking = problems.filter(stops)
+    return { ok: blocking.length === 0, version, billing: probeBilling, problems: [...blocking, ...problems.filter(p => !stops(p))], info }
   }
 
   async function readManual() {
@@ -786,7 +1060,7 @@ export function createAdapter(account, ctx = {}) {
         if (spec.optional) continue
         return { ok: false, windows: [], source, free: true, error: `no valid value was typed for window ${spec.id}` }
       }
-      const w = windowFromSpec(spec, value, spec.limit ?? null, null)
+      const w = windowFromSpec(spec, value, spec.limit ?? null, null, stepFor)
       windows.push(w.window)
     }
     return { ok: true, windows, source, free: true, note: 'typed in by the person at the terminal' }
@@ -800,7 +1074,7 @@ export function createAdapter(account, ctx = {}) {
     if (r.spawnError || r.timedOut || r.code !== 0) return { ok: false, windows: [], source, free, error: `the meter command failed (${describeFailure(r)})` }
     const doc = parseOutput(r.stdout, meter.format)
     if (doc == null) return { ok: false, windows: [], source, free, error: `the meter output is not ${meter.format === 'text' ? 'text' : 'JSON'}` }
-    const { windows, errors } = windowsFromOutput(doc, meter)
+    const { windows, errors } = windowsFromOutput(doc, meter, stepFor)
     if (errors.length) return { ok: false, windows: [], source, free, error: clip(errors.join('; ')) }
     if (!windows.length) return { ok: false, windows: [], source, free, error: 'no meter window could be read' }
     return { ok: true, windows, source, free, overage: null }
@@ -847,10 +1121,12 @@ export function createAdapter(account, ctx = {}) {
       const doc = parseOutput(r.stdout, unit.output)
       const out = { ...base, duration_ms: r.durationMs }
 
+      let named = 'config'
       if (unit.usage) {
         const u = usageFromOutput(doc, unit.usage, unit.output, cell.model)
         out.usage_by_model = u.byModel
         if (u.error) out.error = clip(scrub(u.error))
+        named = u.named ?? 'config'
         const only = Object.values(u.byModel)[0]
         if (only) out.cache_ttl = cacheTtl(only)
       }
@@ -879,6 +1155,13 @@ export function createAdapter(account, ctx = {}) {
       if (!error && unit.output !== 'text' && doc == null) error = `the output is not ${unit.output === 'jsonl' ? 'JSON lines' : 'JSON'}`
       if (!error && out.limited) error = 'the harness reported that a limit was reached'
       if (error) out.error = clip(scrub(error))
+      // The same rule as in every adapter: the unit fails when the output names another
+      // model than the cell asked for. See "Model check" in the header.
+      if (!out.error && named === 'output') {
+        const other = substitutedModel(cell.model, out.usage_by_model)
+        if (other) out.error = clip(`the unit ran on ${scrub(other)}, not on ${cell.model}`)
+      }
+      if (!out.error && named === 'missing') flags.add('reported_model_unreadable')
       out.ok = !out.error
       return out
     } finally {
@@ -895,8 +1178,8 @@ export function createAdapter(account, ctx = {}) {
     runUnit,
     envScrubbed,
     manual,
-    // Run-level flags for the result file. The runner does not read them yet (see
-    // docs/CONFIG.md); they are listed so that the change there is one line.
+    // Run-level flags for the result file. The runner copies them into the result after
+    // the login check and again at the end of the run, so a flag set by a unit is kept.
     get flags() {
       return [...flags].sort()
     },

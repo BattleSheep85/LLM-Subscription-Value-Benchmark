@@ -14,10 +14,18 @@ import {
   normalizeUsage,
   summarizeRollout,
   readExecEvents,
+  stepRule,
+  overageEnabledFrom,
+  rerouteTarget,
+  CONFIG_KEYS,
+  SOURCE_APP_SERVER,
+  SOURCE_ROLLOUT,
 } from '../bench/adapters/codex.mjs'
+import { ADAPTER_CONFIG_KEYS } from '../bench/adapters/index.mjs'
 import { runAccount, unitEvent } from '../bench/runner.mjs'
 import { normalizeConfig } from '../bench/config.mjs'
 import { validateResult, SCHEMA_VERSION, PROTOCOL_VERSION } from '../shared/schema.mjs'
+import { substitutedModel } from '../bench/adapters/common.mjs'
 import { fakeClock } from './fakes/sim-adapter.mjs'
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes', 'fake-codex.mjs')
@@ -117,23 +125,92 @@ test('windows are named by their length, not by their slot', () => {
   // A weekly-only plan reports the week in the first slot.
   const pro = windowsFromSnapshot({ primary: week, secondary: null })
   assert.deepEqual(pro.windows.map(w => w.id), ['weekly'])
-  // Lengths within 5 % match; others are kept under a generic id.
+  // Lengths within 5 % match. Others are kept under a generic id.
   assert.equal(windowsFromSnapshot({ primary: { usedPercent: 1, windowDurationMins: 290 } }).windows[0].id, 'session')
   assert.equal(windowsFromSnapshot({ primary: { usedPercent: 1, windowDurationMins: 60 } }).windows[0].id, 'other:60m')
   assert.equal(windowsFromSnapshot({ primary: { usedPercent: 1, windowDurationMins: 1440 } }).windows[0].kind, 'daily')
   assert.equal(windowsFromSnapshot({ primary: { usedPercent: 1 } }).windows[0].id, 'other:primary')
 })
 
-test('whole numbers written as 42.0 are not taken as finer resolution; fractions are rounded', () => {
+test('a window with a missing or unknown length is listed for the caller, with the length seen', () => {
+  const ok = windowsFromSnapshot({ primary: { usedPercent: 1, windowDurationMins: 300 }, secondary: { usedPercent: 2, windowDurationMins: 10080 } })
+  assert.deepEqual(ok.unknown, [])
+  const odd = windowsFromSnapshot({ primary: { usedPercent: 1, windowDurationMins: 720 }, secondary: { usedPercent: 2, windowDurationMins: 10080 } })
+  assert.deepEqual(odd.unknown, [{ id: 'other:720m', seen: 'a length of 720 minutes' }])
+  assert.equal(odd.windows[0].kind, 'other')
+  const none = windowsFromSnapshot({ primary: { usedPercent: 1 } })
+  assert.deepEqual(none.unknown, [{ id: 'other:primary', seen: 'no length' }])
+  // A length that is not a number is not repeated in the message.
+  const text = windowsFromSnapshot({ primary: { usedPercent: 1, windowDurationMins: 'person@example.com' } })
+  assert.deepEqual(text.unknown, [{ id: 'other:primary', seen: 'no length' }])
+  const res = windowsFromRateLimitsResult({ rateLimits: { limitId: 'codex', primary: { usedPercent: 1, windowDurationMins: 720 }, secondary: { usedPercent: 2, windowDurationMins: 10080 } } })
+  assert.deepEqual(res.unknown, [{ id: 'other:720m', seen: 'a length of 720 minutes' }])
+})
+
+test('a fractional session file value is kept; 42.0 is a whole number', () => {
   const s = summarizeRollout('{"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":42.0,"window_minutes":300,"resets_at":1800000000},"secondary":null}}}\n')
   const r = windowsFromSnapshot(s.snapshot)
   assert.equal(r.fractional, false)
   assert.equal(r.windows[0].used_pp, 42)
   assert.equal(r.windows[0].step_pp, 1)
-  const f = windowsFromSnapshot({ primary: { used_percent: 12.5, window_minutes: 300 } })
+  const f = windowsFromSnapshot({ primary: { used_percent: 12.5, window_minutes: 300 }, secondary: { used_percent: 40, window_minutes: 10080 } })
   assert.equal(f.fractional, true)
-  assert.equal(f.windows[0].used_pp, 13)
-  assert.equal(f.windows[0].step_pp, 1)
+  assert.equal(f.windows[0].used_pp, 12.5, 'not rounded to whole percent')
+  assert.equal(f.windows[0].step_pp, 0.1)
+  assert.equal(f.windows[1].used_pp, 40)
+  assert.equal(f.windows[1].step_pp, 0.1, 'the step belongs to the source, so both windows carry it')
+  // Float noise is removed, a real second decimal is kept.
+  assert.equal(windowsFromSnapshot({ primary: { used_percent: 12.300000000000001, window_minutes: 300 } }).windows[0].used_pp, 12.3)
+  const two = windowsFromSnapshot({ primary: { used_percent: 12.34, window_minutes: 300 } }).windows[0]
+  assert.equal(two.used_pp, 12.34)
+  assert.equal(two.step_pp, 0.01)
+})
+
+test('the step belongs to the source for the whole run', () => {
+  const week = { used_percent: 40, window_minutes: 10080 }
+  // Session file: the finest decimal place seen so far, and it never gets coarser.
+  const rule = stepRule()
+  const a = windowsFromSnapshot({ primary: { used_percent: 12, window_minutes: 300 }, secondary: week }, { source: SOURCE_ROLLOUT, stepFor: rule })
+  assert.deepEqual(a.windows.map(w => w.step_pp), [1, 1])
+  const b = windowsFromSnapshot({ primary: { used_percent: 12.5, window_minutes: 300 }, secondary: week }, { source: SOURCE_ROLLOUT, stepFor: rule })
+  assert.deepEqual(b.windows.map(w => w.step_pp), [0.1, 0.1])
+  const c = windowsFromSnapshot({ primary: { used_percent: 13, window_minutes: 300 }, secondary: week }, { source: SOURCE_ROLLOUT, stepFor: rule })
+  assert.deepEqual(c.windows.map(w => w.step_pp), [0.1, 0.1], 'a later whole value does not bring the step back to 1')
+  // The app-server value is a whole percent by its type: step 1, whatever the other source showed.
+  const d = windowsFromRateLimitsResult({ rateLimits: { limitId: 'codex', primary: { usedPercent: 12, windowDurationMins: 300 } } }, rule)
+  assert.equal(d.windows[0].step_pp, 1)
+  // A fraction from that source contradicts the type. The value is kept, the step stays the documented one.
+  const e = windowsFromRateLimitsResult({ rateLimits: { limitId: 'codex', primary: { usedPercent: 12.5, windowDurationMins: 300 } } }, rule)
+  assert.equal(e.windows[0].used_pp, 12.5)
+  assert.equal(e.windows[0].step_pp, 1)
+  assert.equal(e.fractional, true)
+  // meter.step_pp of the account replaces both.
+  const set = stepRule(0.5)
+  assert.equal(windowsFromSnapshot({ primary: { used_percent: 12.25, window_minutes: 300 } }, { source: SOURCE_ROLLOUT, stepFor: set }).windows[0].step_pp, 0.5)
+  assert.equal(windowsFromRateLimitsResult({ rateLimits: { limitId: 'codex', primary: { usedPercent: 12, windowDurationMins: 300 } } }, set).windows[0].step_pp, 0.5)
+  assert.equal(SOURCE_APP_SERVER, 'app_server_rate_limits')
+})
+
+test('paid overage is read from the credits fields of a snapshot', () => {
+  assert.equal(overageEnabledFrom(null), null, 'no credits object: not known')
+  assert.equal(overageEnabledFrom({ has: false, unlimited: false, balance: 0 }), false)
+  assert.equal(overageEnabledFrom({ has: true, unlimited: false, balance: 0 }), false, 'credits with nothing left cannot be spent')
+  assert.equal(overageEnabledFrom({ has: true, unlimited: false, balance: 12.5 }), true)
+  assert.equal(overageEnabledFrom({ has: false, unlimited: true, balance: null }), true)
+  assert.equal(overageEnabledFrom({ has: true, unlimited: false, balance: null }), true, 'credits and no balance: the careful reading')
+  assert.equal(overageEnabledFrom({ has: false, unlimited: false, balance: null }), false)
+})
+
+test('the target of a reroute notice is read, or null', () => {
+  assert.equal(rerouteTarget('model rerouted: gpt-a -> gpt-b (capacity)'), 'gpt-b')
+  assert.equal(rerouteTarget('Model rerouted: gpt-a to gpt-b.'), 'gpt-b')
+  assert.equal(rerouteTarget('model rerouted (capacity)'), null)
+  assert.equal(rerouteTarget('model rerouted: gpt-a -> "$(x)"'), null, 'only a plain model id is accepted')
+  assert.equal(rerouteTarget(null), null)
+})
+
+test('the key list of the adapter is the one the configuration loader uses', () => {
+  assert.deepEqual(CONFIG_KEYS, ADAPTER_CONFIG_KEYS.codex)
 })
 
 test('other limit families get scoped ids and the default family stays primary', () => {
@@ -307,6 +384,101 @@ test('probe: a newer version is accepted and noted', async () => {
   }
 })
 
+test('probe: a window with an unknown or missing length is a problem that names the length', async () => {
+  for (const [scenario, seen, id] of [
+    ['odd_length', /a length of 720 minutes/, 'other:720m'],
+    ['no_length', /no length/, 'other:primary'],
+  ]) {
+    const t = await setup({ scenario })
+    try {
+      const p = await t.adapter.probe()
+      const text = p.problems.join(' | ')
+      assert.match(text, seen, scenario)
+      assert.match(text, /kind "other"/, scenario)
+      assert.ok(text.includes(`"${id}"`), scenario)
+      assert.equal(p.ok, true, `${scenario}: the problem is shown and does not stop the run`)
+      assert.equal(p.billing, 'subscription', scenario)
+      assert.deepEqual(p.info.meter_windows, [id, 'weekly'], scenario)
+      assert.ok(t.adapter.flags.includes('meter_window_length_unknown'), scenario)
+      // The reading still carries the window, with kind "other", and says so.
+      const m = await t.adapter.readMeter()
+      assert.equal(m.ok, true, m.error)
+      const w = m.windows.find(x => x.id === id)
+      assert.equal(w.kind, 'other', scenario)
+      assert.equal(w.used_pp, 5, scenario)
+      assert.match(m.note, /window length not known/, scenario)
+      assert.match(m.note, seen, scenario)
+      assert.deepEqual(validateEvents([{ kind: 'meter', m }]), [], scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+  // The known lengths give no problem, no note and no flag.
+  const t = await setup()
+  try {
+    const p = await t.adapter.probe()
+    assert.deepEqual(p.problems, [])
+    assert.deepEqual(p.info.meter_windows, ['session', 'weekly'])
+    const m = await t.adapter.readMeter()
+    assert.equal(m.note, undefined)
+    assert.deepEqual(t.adapter.flags, [])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: a problem that stops the run comes before one that does not', async () => {
+  // The runner gives the first problem as the reason when it does not start.
+  const t = await setup({ scenario: 'odd_length', account: { expect_plan_type: 'pro', use_user_config: true } })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.match(p.problems[0], /plan type is "plus"/)
+    assert.ok(p.problems.some(x => /plan window with a length of 720 minutes/.test(x)))
+    assert.ok(p.problems.some(x => /use_user_config is true/.test(x)))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: the unknown length is reported from the session file source as well', async () => {
+  const t = await setup({ scenario: 'appserver_down,odd_length' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, true, m.error)
+    assert.equal(m.source, 'rollout_token_count')
+    assert.equal(m.windows.find(w => w.id === 'other:720m').kind, 'other')
+    assert.match(m.note, /window length not known: other:720m \(a length of 720 minutes\)/)
+    assert.ok(t.adapter.flags.includes('meter_window_length_unknown'))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('use_user_config: the run is flagged, the login check says so, and the flag is not passed', async () => {
+  const t = await setup({ account: { use_user_config: true } })
+  try {
+    assert.deepEqual(t.adapter.flags, ['user_config_used'])
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true, p.problems.join('; '))
+    assert.match(p.problems.join(' '), /use_user_config is true/)
+    assert.equal(p.info.user_config, 'used')
+    const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, true, r.error)
+    const exec = (await t.calls()).find(c => c.argv[0] === 'exec')
+    assert.ok(!exec.argv.includes('--ignore-user-config'))
+  } finally {
+    await t.cleanup()
+  }
+  const plain = await setup()
+  try {
+    assert.deepEqual(plain.adapter.flags, [])
+    assert.equal((await plain.adapter.probe()).info.user_config, 'ignored')
+  } finally {
+    await plain.cleanup()
+  }
+})
+
 // ---------------------------------------------------------------------------------------
 // readMeter()
 
@@ -328,8 +500,9 @@ test('readMeter: app-server reading is free, whole percent, mapped by length', a
       assert.ok(m.windows.every(w => w.step_pp === 1))
       assert.equal(m.windows.find(w => w.id === 'weekly').primary, true)
       assert.equal(m.overage, false)
+      assert.equal(m.overage_enabled, false, 'the fake account has no credits to spend')
       assert.deepEqual(validateEvents([{ kind: 'meter', m }]), [])
-      // The initialize handshake comes first; requests before it would be refused.
+      // The initialize handshake comes first. Requests before it would be refused.
       const calls = await t.calls()
       assert.ok(calls.some(c => c.argv[0] === 'app-server'))
     } finally {
@@ -384,9 +557,78 @@ test('readMeter: session file hazards (other family last, empty late snapshot, f
   const t = await setup({ scenario: 'appserver_down,fraction' })
   try {
     const m = await t.adapter.readMeter()
-    assert.equal(m.windows.find(w => w.id === 'session').used_pp, 13)
-    assert.equal(m.windows.find(w => w.id === 'session').step_pp, 1)
-    assert.match(m.note, /fractional/)
+    assert.equal(m.windows.find(w => w.id === 'session').used_pp, 12.5, 'the fraction is kept')
+    assert.ok(m.windows.every(w => w.step_pp === 0.1))
+    assert.doesNotMatch(m.note, /fractional|rounded/, 'a fraction from the session file is the plain value')
+    assert.deepEqual(validateEvents([{ kind: 'meter', m }]), [])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: the step of the session file source stays at the finest value seen in the run', async () => {
+  const t = await setup({ scenario: 'appserver_down,fraction_once' })
+  try {
+    const a = await t.adapter.readMeter()
+    assert.equal(a.windows.find(w => w.id === 'session').used_pp, 12.5)
+    assert.ok(a.windows.every(w => w.step_pp === 0.1))
+    const b = await t.adapter.readMeter()
+    assert.equal(b.windows.find(w => w.id === 'session').used_pp, 8, 'the second reading is a whole number')
+    assert.ok(b.windows.every(w => w.step_pp === 0.1), 'and the step is still 0.1')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: a fraction from the app-server is kept, with the documented step and a note', async () => {
+  const t = await setup({ scenario: 'as_fraction' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.source, 'app_server_rate_limits')
+    assert.equal(m.windows.find(w => w.id === 'session').used_pp, 12.5)
+    assert.ok(m.windows.every(w => w.step_pp === 1))
+    assert.match(m.note, /documented as whole percent/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: meter.step_pp of the account replaces the step of both sources', async () => {
+  for (const scenario of ['', 'appserver_down,fraction']) {
+    const t = await setup({ scenario, account: { meter: { step_pp: 0.5 } } })
+    try {
+      const m = await t.adapter.readMeter()
+      assert.ok(m.windows.every(w => w.step_pp === 0.5), scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+})
+
+test('readMeter: overage_enabled says whether paid credits could pay for usage', async () => {
+  for (const [scenario, expect] of [
+    ['', false],
+    ['credits', true],
+    ['credits_unlimited', true],
+    ['credits_no_balance', true],
+    ['no_credits_object', null],
+    ['appserver_down', false],
+    ['appserver_down,credits', true],
+    ['appserver_down,no_credits_object', null],
+  ]) {
+    const t = await setup({ scenario })
+    try {
+      const m = await t.adapter.readMeter()
+      assert.equal(m.ok, true, `${scenario}: ${m.error}`)
+      assert.equal(m.overage_enabled, expect, scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+  // A reading that failed says nothing about it.
+  const t = await setup({ scenario: 'ratelimits_apikey', account: { meter: { sources: ['app_server'] } } })
+  try {
+    assert.equal((await t.adapter.readMeter()).overage_enabled, null)
   } finally {
     await t.cleanup()
   }
@@ -410,6 +652,7 @@ test('readMeter: a falling credit balance is overage; a used reset credit is not
   try {
     const a = await t.adapter.readMeter()
     assert.equal(a.overage, false)
+    assert.equal(a.overage_enabled, true)
     await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
     const b = await t.adapter.readMeter()
     assert.equal(b.overage, true)
@@ -454,7 +697,8 @@ test('runUnit on 0.178.0: config keys instead of missing flags, prompt on stdin,
     assert.ok(!exec.argv.includes('--effort'))
     assert.ok(!exec.argv.includes('--no-subagents'))
     assert.ok(exec.argv.includes('model_reasoning_effort="high"'))
-    assert.ok(exec.argv.includes('agents.enabled=false'))
+    assert.ok(!exec.argv.includes('agents.enabled=false'), 'a task unit keeps the default tool set')
+    assert.ok(!exec.argv.includes('web_search="disabled"'), 'a task unit keeps the default tool set')
     assert.ok(exec.argv.includes('forced_login_method="chatgpt"'))
     assert.ok(exec.argv.includes('--ignore-user-config'))
     assert.ok(!exec.argv.includes('--ephemeral'))
@@ -475,11 +719,37 @@ test('runUnit on a version with the dedicated flags uses them; edit tasks get wo
     const exec = (await t.calls()).find(c => c.argv[0] === 'exec')
     const i = exec.argv.indexOf('--effort')
     assert.equal(exec.argv[i + 1], 'high')
-    assert.ok(exec.argv.includes('--no-subagents'))
+    assert.ok(!exec.argv.includes('--no-subagents'), 'a task unit keeps the default tool set')
     assert.ok(!exec.argv.includes('agents.enabled=false'))
+    assert.ok(!exec.argv.includes('web_search="disabled"'))
     assert.equal(exec.argv[exec.argv.indexOf('-s') + 1], 'workspace-write')
   } finally {
     await t.cleanup()
+  }
+})
+
+test('only the meter probe request runs with tools switched off', async () => {
+  for (const [version, flag] of [['0.178.0', 'agents.enabled=false'], ['0.180.0', '--no-subagents']]) {
+    const t = await setup({ scenario: 'appserver_down', version })
+    try {
+      await t.adapter.probe()
+      const m = await t.adapter.readMeter()
+      assert.equal(m.source, 'rollout_token_count', m.error)
+      const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+      assert.equal(r.ok, true, r.error)
+      const execs = (await t.calls()).filter(c => c.argv[0] === 'exec')
+      assert.equal(execs.length, 2)
+      const [probeCall, taskCall] = execs
+      assert.ok(probeCall.argv.includes(flag), `${version}: the probe switches sub-agents off`)
+      assert.ok(probeCall.argv.includes('web_search="disabled"'), `${version}: the probe switches web search off`)
+      for (const a of ['agents.enabled=false', '--no-subagents', 'web_search="disabled"']) assert.ok(!taskCall.argv.includes(a), `${version}: ${a} on a task unit`)
+      // The same keys in both, apart from the tool switches, the model settings and the folder.
+      for (const a of ['approval_policy="never"', 'project_doc_max_bytes=0', 'forced_login_method="chatgpt"', '--ignore-user-config']) {
+        assert.ok(probeCall.argv.includes(a) && taskCall.argv.includes(a), a)
+      }
+    } finally {
+      await t.cleanup()
+    }
   }
 })
 
@@ -512,15 +782,71 @@ test('runUnit: a failed turn keeps the tokens from the session file and reports 
   }
 })
 
-test('runUnit: a model reroute or a different session model fails the unit', async () => {
+test('runUnit: a unit that ran on another model fails, with the rule every adapter uses', async () => {
   for (const scenario of ['reroute', 'ran_other_model']) {
     const t = await setup({ scenario })
     try {
       await t.adapter.probe()
       const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
       assert.equal(r.ok, false, scenario)
-      assert.match(r.error, /rerouted|ran on/)
+      assert.equal(r.error, 'the unit ran on gpt-other, not on gpt-test', scenario)
+      // The tokens are booked on the model that did the work.
+      assert.deepEqual(Object.keys(r.usage_by_model), ['gpt-other'], scenario)
+      assert.equal(substitutedModel('gpt-test', r.usage_by_model), 'gpt-other', scenario)
       assert.deepEqual(validateEvents([{ kind: 'unit', cell: CELL, r }]), [])
+    } finally {
+      await t.cleanup()
+    }
+  }
+})
+
+test('runUnit: the same model under a dated name is not another model', async () => {
+  const t = await setup({ scenario: 'reroute_stamped' })
+  try {
+    await t.adapter.probe()
+    const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, true, r.error)
+    assert.deepEqual(Object.keys(r.usage_by_model), ['gpt-test-20261201'])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('runUnit: a reroute notice that names no model fails the unit', async () => {
+  const t = await setup({ scenario: 'reroute_unreadable' })
+  try {
+    await t.adapter.probe()
+    const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, false)
+    assert.match(r.error, /rerouted the model/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('runUnit: a unit with no token usage fails', async () => {
+  for (const scenario of ['no_usage', 'zero_usage']) {
+    const t = await setup({ scenario })
+    try {
+      await t.adapter.probe()
+      const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+      assert.equal(r.ok, false, scenario)
+      assert.equal(r.error, 'the harness reported no token usage', scenario)
+      assert.deepEqual(validateEvents([{ kind: 'unit', cell: CELL, r }]), [], scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+})
+
+test('the meter probe is not a task unit: the model check and the token rule do not apply to it', async () => {
+  for (const scenario of ['appserver_down,ran_other_model', 'appserver_down,no_usage']) {
+    const t = await setup({ scenario })
+    try {
+      const m = await t.adapter.readMeter()
+      assert.equal(m.ok, true, `${scenario}: ${m.error}`)
+      assert.equal(m.probeUnit.ok, true, scenario)
+      assert.deepEqual(Object.fromEntries(m.windows.map(w => [w.id, w.used_pp])), { session: 5, weekly: 10 }, scenario)
     } finally {
       await t.cleanup()
     }
@@ -601,9 +927,74 @@ test('a full run with the fake harness produces a valid, private-data-free resul
     const units = result.events.filter(e => e.type === 'unit')
     assert.equal(units.length, 3)
     assert.ok(units.every(u => u.billing === 'subscription'))
+    assert.ok(!result.flags.includes('overage_enabled'))
+    assert.ok(!result.flags.includes('user_config_used'))
     const text = JSON.stringify(result)
     for (const secret of ['person@example.com', 'account-123', 'acct-secret-123', 'user-123', t.home]) assert.ok(!text.includes(secret), secret)
   } finally {
     await t.cleanup()
   }
+})
+
+/** One run of the fake harness through the runner, with the given scenario and account keys. */
+async function runThroughRunner({ scenario = '', account = {} } = {}) {
+  const t = await setup({ scenario, account })
+  try {
+    const { config, problems } = normalizeConfig({
+      submitter: 'tester',
+      accounts: [{ id: 'codex-a', adapter: 'codex', plan: 'openai/test', cells: [CELL], filler: 'none', budget: { max_pp: { session: 100, weekly: 100, other: 100 } }, ...account }],
+    })
+    assert.deepEqual(problems, [])
+    const clock = fakeClock()
+    const workload = {
+      SUITE: ['explain'],
+      getTask: id => ({ id, prompt: `do ${id}`, profile: 'read' }),
+      prepareFixture: async (id, dir) => {
+        await mkdir(dir, { recursive: true })
+        return { dir, before: {} }
+      },
+      checkTask: async () => ({ task_ok: true, reason: null }),
+    }
+    const result = await runAccount(config.accounts[0], {
+      adapter: t.adapter,
+      pricing: { schema_version: 1, currency: 'USD', unit: 'per_million_tokens', models: [] },
+      submitter: 'tester',
+      benchVersion: '0.0.0+test',
+      kind: 'manual',
+      workRoot: path.join(t.root, 'runs'),
+      sleep: clock.sleep,
+      now: clock.now,
+      workload,
+      processNames: () => [],
+    })
+    assert.deepEqual(validateResult(result), [])
+    return result
+  } finally {
+    await t.cleanup()
+  }
+}
+
+test('through the runner: credits that could pay for usage stop the run before any unit', async () => {
+  const result = await runThroughRunner({ scenario: 'credits' })
+  assert.ok(result.flags.includes('overage_enabled'), result.flags.join(','))
+  assert.notEqual(result.status, 'ok')
+  assert.equal(result.events.filter(e => e.type === 'unit').length, 0)
+  // The owner can allow it, and the result keeps the flag.
+  const allowed = await runThroughRunner({ scenario: 'credits', account: { allow_overage_enabled: true } })
+  assert.ok(allowed.flags.includes('overage_enabled'))
+  assert.equal(allowed.events.filter(e => e.type === 'unit').length, 1)
+})
+
+test('through the runner: the run flags of the adapter reach the result', async () => {
+  const user = await runThroughRunner({ account: { use_user_config: true } })
+  assert.ok(user.flags.includes('user_config_used'), user.flags.join(','))
+  const odd = await runThroughRunner({ scenario: 'odd_length' })
+  assert.ok(odd.flags.includes('meter_window_length_unknown'), odd.flags.join(','))
+  assert.equal(odd.events.filter(e => e.type === 'unit').length, 1, odd.status_detail)
+  const meters = odd.events.filter(e => e.type === 'meter')
+  assert.ok(meters.length >= 2)
+  for (const m of meters) assert.equal(m.windows.find(w => w.id === 'other:720m').kind, 'other')
+  // The runner puts its own note on some readings. A reading with no runner note keeps
+  // the note of the adapter.
+  assert.ok(meters.some(m => /window length not known/.test(m.note ?? '')), meters.map(m => m.note).join(' | '))
 })

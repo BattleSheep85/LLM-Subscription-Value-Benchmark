@@ -16,7 +16,8 @@ This script holds no secrets. Logins stay with the vendor programs and with git.
 param(
     [string]$RepoPath = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$Branch = 'main',
-    [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,95}$')]
+    # The account id rule of the benchmark (shared/schema.mjs): no slash, colon or space.
+    [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')]
     [string]$BracketAccount = '',
     [ValidateRange(1, 1000)]
     [int]$KeepLogs = 20

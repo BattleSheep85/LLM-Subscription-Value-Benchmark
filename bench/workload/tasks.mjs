@@ -27,7 +27,7 @@ const ACCEPTANCE_DIR = path.join(HERE, 'fixture', 'acceptance')
  * @property {{file: string, find: string, replace: string}[]} mutations  changes applied to the fixture before the run
  * @property {string[]} protectedFiles     files the agent must not change for the task to count as done
  * @property {string|null} acceptance      hidden test file copied in after the run
- * @property {boolean} mustLeaveUnchanged  the task is read-only: any file change fails the check
+ * @property {boolean} mustLeaveUnchanged  the task is read-only: a changed or deleted file fails the check, a new file does not
  */
 
 /** @type {Task[]} */
@@ -145,7 +145,20 @@ function runTests(dir, timeoutMs = 120_000) {
 /**
  * Check whether the agent did the task. Runs the fixture's tests, which executes code the
  * agent wrote, inside the work folder.
- * @returns {Promise<{task_ok: boolean, reason: string|null}>}
+ *
+ * The read-only task compares only the files that were in the folder before the run. Each
+ * of them must still be there with the same bytes. A file that is new does not fail the
+ * task: some harnesses keep a history, a cache or a log inside the project folder, and
+ * where a harness stores its own state says nothing about the work. The rule is the same
+ * for every harness.
+ *
+ * `files_created` counts the regular files that are in the folder after the run and were
+ * not there before, in any task. The check cannot tell whether the harness or the model
+ * made them. It is a note for the record. It never changes `task_ok`. It is null when the
+ * folder cannot be read. For the task with a hidden acceptance test it is counted before
+ * that test file is copied in.
+ *
+ * @returns {Promise<{task_ok: boolean, reason: string|null, files_created: number|null}>}
  */
 export async function checkTask(taskId, dir, before) {
   const task = getTask(taskId)
@@ -153,19 +166,23 @@ export async function checkTask(taskId, dir, before) {
   try {
     after = await hashTree(dir)
   } catch {
-    return { task_ok: false, reason: 'work_folder_unreadable' }
+    return { task_ok: false, reason: 'work_folder_unreadable', files_created: null }
   }
+  const known = before ?? {}
+  const files_created = Object.keys(after).filter(f => !Object.hasOwn(known, f)).length
+  const done = (task_ok, reason) => ({ task_ok, reason, files_created })
   if (task.mustLeaveUnchanged) {
-    const same = JSON.stringify(before) === JSON.stringify(after)
-    return { task_ok: same, reason: same ? null : 'changed_files_on_read_only_task' }
+    // A file that was deleted has no hash after the run, so it counts as changed.
+    const same = Object.keys(known).every(f => after[f] === known[f])
+    return done(same, same ? null : 'changed_files_on_read_only_task')
   }
   for (const f of task.protectedFiles) {
-    if (before[f] !== after[f]) return { task_ok: false, reason: 'changed_protected_file' }
+    if (known[f] !== after[f]) return done(false, 'changed_protected_file')
   }
-  if (!runTests(dir)) return { task_ok: false, reason: 'tests_fail' }
+  if (!runTests(dir)) return done(false, 'tests_fail')
   if (task.acceptance) {
     await copyFile(path.join(ACCEPTANCE_DIR, task.acceptance), path.join(dir, 'test', task.acceptance))
-    if (!runTests(dir)) return { task_ok: false, reason: 'acceptance_test_fails' }
+    if (!runTests(dir)) return done(false, 'acceptance_test_fails')
   }
-  return { task_ok: true, reason: null }
+  return done(true, null)
 }

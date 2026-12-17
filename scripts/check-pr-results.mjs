@@ -10,6 +10,11 @@
 // regard to case, as GitHub logins do. Authors listed in --maintainers may change any
 // folder (for example to remove a broken file); the check then passes with a note.
 //
+// The folder and file names follow the same rules as the fields inside a result file: the
+// submitter rule, the account id rule and the run id rule of shared/schema.mjs. A name
+// outside those rules fails here, before any file is opened. A maintainer may still change
+// such a path (to remove a broken file), and the check then prints a note.
+//
 // That the "submitter" field inside each file matches its folder is checked separately by
 // `node bench/cli.mjs validate`.
 //
@@ -20,9 +25,22 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readFile } from 'node:fs/promises'
+import { accountIdProblem, submitterProblem } from '../shared/schema.mjs'
 
 const PREFIX = 'data/results/'
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
+// A run id (the same rule as in shared/schema.mjs), then ".json".
+const RUN_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{5,119}\.json$/
+
+// Why the three names of a result path are not allowed, or null.
+function nameProblem(parts) {
+  const s = submitterProblem(parts[0])
+  if (s) return `the submitter folder "${parts[0].slice(0, 40)}" ${s}`
+  const a = accountIdProblem(parts[1])
+  if (a) return `the account folder "${parts[1].slice(0, 70)}" ${a} (allowed: letters, digits, "_", "." and "-", at most 64 characters)`
+  if (!RUN_FILE_RE.test(parts[2])) return `the file name "${parts[2].slice(0, 130)}" is not a run id followed by ".json"`
+  return null
+}
 
 /**
  * @param {string[]} files   changed paths, relative to the repository root
@@ -54,6 +72,11 @@ export function checkPrResults(files, author, opts = {}) {
     if (parts[0].toLowerCase() !== lower) {
       if (maintainer) notes.push(`${f}: in the folder of "${parts[0]}", changed by maintainer ${login}`)
       else problems.push(`${f}: is in the folder of "${parts[0]}", but the pull request author is "${login}". Put your results under data/results/${login}/ and set "submitter" to "${login}" in bench.config.json.`)
+    }
+    const bad = nameProblem(parts)
+    if (bad) {
+      if (maintainer) notes.push(`${f}: ${bad}, changed by maintainer ${login}`)
+      else problems.push(`${f}: ${bad}`)
     }
   }
   return { ok: problems.length === 0, checked, problems, notes }

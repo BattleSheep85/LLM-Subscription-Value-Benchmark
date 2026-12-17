@@ -7,6 +7,9 @@
 //   FAKE_CODEX_VERSION   version to report (default 0.178.0)
 //   FAKE_CODEX_SCENARIO  comma-separated switches, see `has(...)` below
 //   FAKE_CODEX_LOG       file that receives one JSON line per call (argv, stdin, key env)
+// By default the account has no purchased credits (has_credits false, balance 0). The
+// switches `credits`, `credits_drop`, `credits_unlimited`, `credits_no_balance` and
+// `no_credits_object` change that.
 // State that must survive between calls (units run, meter reads) is kept in
 // $CODEX_HOME/fake-state.json.
 
@@ -57,12 +60,28 @@ function cmpVersion(a, b) {
 const nowSec = 1_800_000_000
 
 function meterValues(state) {
-  return { session: 5 + state.units * 3, weekly: 10 + state.units, balance: has('credits_drop') ? 100 - state.units * 5 : 100 }
+  const credits = has('credits') || has('credits_drop')
+  return { session: 5 + state.units * 3, weekly: 10 + state.units, balance: has('credits_drop') ? 100 - state.units * 5 : credits ? 100 : 0 }
+}
+
+// The credits object of a rate-limit snapshot, or null. `hasKey` is "hasCredits" in an
+// app-server answer and "has_credits" in a session file.
+function creditsObject(balance, hasKey) {
+  if (has('no_credits_object')) return null
+  if (has('credits_unlimited')) return { [hasKey]: true, unlimited: true, balance: null }
+  if (has('credits_no_balance')) return { [hasKey]: true, unlimited: false, balance: null }
+  return { [hasKey]: has('credits') || has('credits_drop'), unlimited: false, balance: String(balance) }
+}
+
+// Length of the short window in minutes: 300, or a length the adapter does not know, or none.
+function shortWindowMins() {
+  if (has('no_length')) return null
+  return has('odd_length') ? 720 : 300
 }
 
 function snapshotV2(state) {
   const m = meterValues(state)
-  const w5 = { usedPercent: m.session, windowDurationMins: 300, resetsAt: nowSec + 3600 }
+  const w5 = { usedPercent: has('as_fraction') ? 12.5 : m.session, windowDurationMins: shortWindowMins(), resetsAt: nowSec + 3600 }
   const ww = { usedPercent: m.weekly, windowDurationMins: 10080, resetsAt: nowSec + 86400 }
   let primary = w5
   let secondary = ww
@@ -79,7 +98,7 @@ function snapshotV2(state) {
     normalModelSlug: null,
     primary,
     secondary,
-    credits: { hasCredits: true, unlimited: false, balance: String(m.balance) },
+    credits: creditsObject(m.balance, 'hasCredits'),
     individualLimit: null,
     spendControlReached: null,
     planType: has('pro') ? 'pro' : 'plus',
@@ -218,10 +237,11 @@ function finishExec(opts, promptArg, stdin) {
   const rec = (type, payload) => lines.push(JSON.stringify({ timestamp: ts, type, payload }))
   rec('session_meta', { id: tid, cwd: opts['-C'], originator: 'codex_exec', cli_version: version, creator_user_id: 'user-123', creator_account_id: 'acct-secret-123', source: 'exec' })
   rec('turn_context', { model: has('ran_other_model') ? 'gpt-other' : model, effort, approval_policy: 'never' })
-  const used = has('fraction') ? 12.5 : m.session
+  // `fraction` gives a fractional value on every request, `fraction_once` on the first only.
+  const used = has('fraction') || (has('fraction_once') && state.units === 0) ? 12.5 : m.session
   // Rate limits written by hand so that whole numbers keep their ".0", as the harness prints f64.
   const rl = (lid, primaryNull = false, balance = m.balance) =>
-    `{"limit_id":${lid == null ? 'null' : `"${lid}"`},"limit_name":null,"primary":${primaryNull ? 'null' : `{"used_percent":${Number.isInteger(used) ? `${used}.0` : used},"window_minutes":300,"resets_at":${nowSec + 3600}}`},"secondary":${primaryNull ? 'null' : `{"used_percent":${m.weekly}.0,"window_minutes":10080,"resets_at":${nowSec + 86400}}`},"credits":{"has_credits":true,"unlimited":false,"balance":"${balance}"},"individual_limit":null,"spend_control_reached":null,"plan_type":"plus","rate_limit_reached_type":${has('reached') ? '"rate_limit_reached"' : 'null'}}`
+    `{"limit_id":${lid == null ? 'null' : `"${lid}"`},"limit_name":null,"primary":${primaryNull ? 'null' : `{"used_percent":${Number.isInteger(used) ? `${used}.0` : used},"window_minutes":${shortWindowMins()},"resets_at":${nowSec + 3600}}`},"secondary":${primaryNull ? 'null' : `{"used_percent":${m.weekly}.0,"window_minutes":10080,"resets_at":${nowSec + 86400}}`},"credits":${JSON.stringify(creditsObject(balance, 'has_credits'))},"individual_limit":null,"spend_control_reached":null,"plan_type":"plus","rate_limit_reached_type":${has('reached') ? '"rate_limit_reached"' : 'null'}}`
   const usage = (i, c, w, o, r, tot) => ({ input_tokens: i, cached_input_tokens: c, cache_write_input_tokens: w, output_tokens: o, reasoning_output_tokens: r, total_tokens: tot })
   const r1 = usage(10000, 8000, 500, 300, 200, 10300)
   const r2 = usage(12000, 11000, 0, 500, 100, 12500)
@@ -229,9 +249,14 @@ function finishExec(opts, promptArg, stdin) {
   const t2 = usage(22000, 19000, 500, 800, 300, 22800)
   const tc = (info, rlText) => lines.push(`{"timestamp":"${ts}","type":"event_msg","payload":{"type":"token_count","info":${info ? JSON.stringify(info) : 'null'},"rate_limits":${rlText}}}`)
   tc(null, rl('codex'))
-  tc({ total_token_usage: t1, last_token_usage: r1, model_context_window: 272000 }, rl('codex'))
-  tc({ total_token_usage: t1, last_token_usage: r1, model_context_window: 272000 }, rl('codex')) // repeat of the same totals
-  tc({ total_token_usage: t2, last_token_usage: r2, model_context_window: 272000 }, rl('codex', false, has('credits_drop') ? m.balance - 1 : m.balance))
+  if (has('no_usage')) {
+    // A session with rate limits and no token counts at all.
+    tc(null, rl('codex'))
+  } else {
+    tc({ total_token_usage: t1, last_token_usage: r1, model_context_window: 272000 }, rl('codex'))
+    tc({ total_token_usage: t1, last_token_usage: r1, model_context_window: 272000 }, rl('codex')) // repeat of the same totals
+    tc({ total_token_usage: t2, last_token_usage: r2, model_context_window: 272000 }, rl('codex', false, has('credits_drop') ? m.balance - 1 : m.balance))
+  }
   if (has('otherfamily')) tc(null, rl('codex_bengalfox'))
   if (has('nullwindow')) tc(null, rl('codex', true))
   writeFileSync(file, `${lines.join('\n')}\n`)
@@ -242,12 +267,18 @@ function finishExec(opts, promptArg, stdin) {
   out({ type: 'thread.started', thread_id: tid })
   out({ type: 'turn.started' })
   if (has('reroute')) out({ type: 'item.completed', item: { id: 'item_0', type: 'error', message: `model rerouted: ${model} -> gpt-other (capacity)` } })
+  // The same model under a dated name is not another model.
+  if (has('reroute_stamped')) out({ type: 'item.completed', item: { id: 'item_0', type: 'error', message: `model rerouted: ${model} -> ${model}-20261201 (snapshot)` } })
+  // A notice that names no model.
+  if (has('reroute_unreadable')) out({ type: 'item.completed', item: { id: 'item_0', type: 'error', message: 'model rerouted (capacity)' } })
   out({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: 'OK' } })
   if (has('fail')) {
     out({ type: 'turn.failed', error: { message: "You've hit your usage limit. Contact person@example.com" } })
     process.exitCode = 1
     return
   }
+  if (has('no_usage')) return out({ type: 'turn.completed' })
+  if (has('zero_usage')) return out({ type: 'turn.completed', usage: { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 } })
   out({ type: 'turn.completed', usage: { input_tokens: 22000, cached_input_tokens: 19000, cache_write_input_tokens: 500, output_tokens: 800, reasoning_output_tokens: 300 } })
 }
 

@@ -1,5 +1,6 @@
 {
-  "_comment": "Copy this file to bench.config.json and edit it. bench.config.json stays outside version control. Keys that start with _comment are ignored. Every key is described in docs/CONFIG.md.",
+  "_comment": "Copy this file to bench.config.json and edit it. bench.config.json stays outside version control. Keys that start with _comment are ignored. Every key is described in docs/CONFIG.md. A key that the loader does not know is an error.",
+  "_comment_placeholders": "The text your-public-handle and every value that starts with replace-with are placeholders. They are not real ids. Replace each one before a real run.",
   "submitter": "your-public-handle",
   "results_dir": "data/results",
   "git": {
@@ -8,13 +9,14 @@
     "branch": "main"
   },
   "defaults": {
-    "_comment": "Values here apply to every account unless the account sets its own. These are the built-in defaults, written out so they are easy to change.",
+    "_comment": "Values here apply to every account unless the account sets its own. Each value written here is the built-in default. The values are written out so that they are easy to change. docs/CONFIG.md lists every key.",
     "idle": { "wait_seconds": 300, "attempts": 3, "recent_activity_minutes": 10 },
     "budget": {
-      "max_pp": { "session": 25, "daily": 10, "weekly": 2, "monthly": 1, "other": 100 },
+      "max_pp": { "session": 25, "daily": 10, "weekly": 2, "monthly": 2, "other": 2 },
       "target_rel_half_width": 0.1,
       "stop_at_used_pp": 85,
       "max_units": 150,
+      "stale_meter_factor": 3,
       "max_minutes": 120,
       "ignore_windows": []
     },
@@ -23,13 +25,15 @@
     "unit_timeout_seconds": 900,
     "filler": "rotate"
   },
+  "_comment_unattended": "Every account in this file has \"unattended\": false, for every vendor. So the weekly scheduler starts no account until you change that. An account with \"enabled\": true runs only when you start it by hand. The reason is the same for every vendor: the owner of an account decides whether a scheduler may use it, and this project did not read the terms of every vendor (docs/AUDIT.md, section Terms of service). Read the terms of each vendor first. Then set \"unattended\": true on the accounts that the scheduler may run.",
   "accounts": [
     {
-      "_comment": "One plan login per account. The id is a label you choose. It is published, so it must not contain a name or an e-mail address.",
+      "_comment": "One plan login per account. The id is a label you choose. It is published, so it must not contain a name or an e-mail address. The plan id must be a row in data/plans.json. Terms: the consumer terms of this vendor restrict automated access, with an exception that docs/AUDIT.md quotes.",
       "id": "claude-plan-a",
       "adapter": "claude-code",
       "plan": "anthropic/pro",
       "enabled": true,
+      "unattended": false,
       "cells": [
         { "model": "claude-sonnet-5-5", "effort": "high" },
         { "model": "claude-opus-5-5", "effort": "high" }
@@ -37,7 +41,7 @@
       "meter": { "probe_model": "haiku" }
     },
     {
-      "_comment": "The plan id must exist in data/plans.json before results can be analysed. Replace the model id with one that `agy models` lists for this login. \"unattended\": false keeps this account out of scheduled runs: a Google collaborator advised against unattended polling of this meter (docs/AUDIT.md, section Terms of service). Start it by hand, or set it to true after you read the terms yourself.",
+      "_comment": "data/plans.json has no row for this plan id yet. Add the row first, with its source: without it a result has no plan price. Replace the model id with one that `agy models` lists for this login. Terms: a Google collaborator advised against unattended polling of this meter, and nobody read the terms page of this product for this project (docs/AUDIT.md).",
       "id": "google-plan-a",
       "adapter": "antigravity",
       "plan": "google/ai-pro",
@@ -48,18 +52,19 @@
       ]
     },
     {
-      "_comment": "config_dir is the folder used as CODEX_HOME for this login. It must exist and must be outside this repository.",
+      "_comment": "data/plans.json has no row for this plan id yet. Add the row first, with its source: without it a result has no plan price. Replace the model id with one that this login can use. config_dir is the folder used as CODEX_HOME for this login. It must exist and must be outside this repository. Terms: nobody read the terms of this vendor for this project (docs/AUDIT.md).",
       "id": "openai-plan-a",
       "adapter": "codex",
       "plan": "openai/plus",
-      "enabled": false,
+      "enabled": true,
+      "unattended": false,
       "config_dir": "../llm-bench-homes/openai-plan-a",
       "cells": [
         { "model": "replace-with-model-id", "effort": "high" }
       ]
     },
     {
-      "_comment": "A vendor with no dedicated adapter, described by configuration (docs/ADDING_A_VENDOR.md, first worked example). The meter is typed in by hand, so this account runs only when a person starts it. Facts marked unverified in that document must be checked before the account is enabled.",
+      "_comment": "A vendor with no dedicated adapter, described by configuration (docs/ADDING_A_VENDOR.md, first worked example). This account is off (\"enabled\": false) because the block is a worked example and not a tested setup: check the facts that the document marks as unverified, and add a row for the plan to data/plans.json, before you enable it. The meter is typed in by hand, so this account runs only when a person starts it. The configuration cannot show how this harness is billed (\"billing\": \"unknown\"). A run stops before its first unit for such an account, unless the account sets \"allow_billing_unknown\". Set that key only after you checked on the billing page of the vendor that the runs go to the subscription. The result then carries a flag.",
       "id": "xai-plan-a",
       "adapter": "command",
       "vendor": "xai",

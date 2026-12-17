@@ -3,7 +3,8 @@
 // Gemini CLI stopped serving Google AI Pro and Ultra accounts on 2026-06-18. Those plans use
 // this command line. The program is closed source. Every fact below comes from its public
 // changelog (google-antigravity/antigravity-cli, checked at 1.5.32) unless it is marked as
-// unverified. Unverified facts are detected and reported, never assumed.
+// unverified. Unverified facts are detected and reported, never assumed. Nothing here ran
+// against the live service or on Windows. Tests use the fake in tests/fakes.
 //
 // Vendor-specific choices made here (each one belongs in docs/AUDIT.md as well):
 //
@@ -26,11 +27,20 @@
 //                     meter.read_gap_seconds apart, default 2). It reports the median as
 //                     used_pp and the largest minus the smallest read as spread_pp. So one
 //                     bounced read cannot look like a meter step, and a quiet meter costs
-//                     one read. used_pp = (1 - remaining_fraction) * 100.
+//                     one read. used_pp = (1 - remaining_fraction) * 100, with float noise
+//                     removed (at most 4 decimals). A value is never rounded to whole percent.
 //   Meter step        The true display step is not verified: one user reports one-point steps
 //                     with a fixed offset, another reports values far finer than one point.
-//                     step_pp is 1 (the coarser reading, so the analysis is not too sure of
-//                     itself) unless the account sets meter.step_pp after a calibration run.
+//                     So the step is not assumed. It belongs to the source for the whole run
+//                     (stepTracker in common.mjs, the same rule as in every adapter): the
+//                     finest decimal place the reads of this run have shown, which gives 1,
+//                     0.1 or 0.01. The account can set meter.step_pp after a calibration run.
+//                     That value replaces the rule. Known weak point: a display that moves in
+//                     one-point steps with a fixed offset (9.5, 10.5, 11.5) shows one decimal,
+//                     so the rule declares 0.1 where the true step is 1. Set meter.step_pp to
+//                     1 for such an account. The median of an even number of reads can lie
+//                     between two display values. The step is taken from the reads, not from
+//                     the median.
 //   Meter shape       Only one community sample of the nesting exists (groups[].buckets[]),
 //                     and a model drafted the issue it came from. The parser does not depend
 //                     on any nesting: it takes every object that carries a numeric
@@ -42,7 +52,7 @@
 //                     "weekly:<group>" with scope <group>. A `window` field is used when the id
 //                     has no suffix. Anything else is kept as "other:<id>". A bucket with only
 //                     a remaining count (remaining_amount) has no known limit, so it cannot be
-//                     converted to points; its id is named in the reading's note instead. A
+//                     converted to points. Its id is named in the reading's note instead. A
 //                     reset_time at or before 1970-01-02 (seen at 100 % remaining) is dropped.
 //   Overage           Paid AI-credit overage exists. Its settings were named `UseG1Credits`,
 //                     `use_ai_credits` and, in /config, "Use AI Credits". The probe reads the
@@ -54,6 +64,12 @@
 //                     to false in the per-run settings file, which has no proven effect.
 //                     A number under a key that names credits in the usage output is followed
 //                     during the run: a drop is reported as overage (field name unverified).
+//                     Every reading also reports `overage_enabled` from the same /config
+//                     answer: true when it showed the credit setting on, false when it showed
+//                     it off, null when the setting was not found or the login check did not
+//                     run. The login check itself refuses a run while the setting is on. So
+//                     the account key `allow_overage_enabled` cannot let such a run start on
+//                     this harness: the refusal of the login check comes first.
 //   Slash commands    `/config` and `/permissions` are fixed, documented read-only commands
 //                     and are passed as the value of -p, the documented form. They are not
 //                     sent on stdin, because a slash command the CLI did not recognise there
@@ -65,7 +81,7 @@
 //                     when usage exits 2, /config shows modelProvider "gemini", or an API key
 //                     variable is kept. Otherwise "unknown". A Workspace or Enterprise sign-in
 //                     also has account quota and cannot be told apart from a consumer plan by
-//                     any documented output; the plan id in the configuration names the plan.
+//                     any documented output. The plan id in the configuration names the plan.
 //   Prompt            On stdin, with `--print` as the last argument. The changelog documents a
 //                     prompt piped on stdin in print mode (1.1.1, 1.1.2). Whether `--print`
 //                     takes the prompt as its value is not documented, so it goes last.
@@ -73,11 +89,15 @@
 //                     approval, and print mode blocks anything unapproved. The per-run
 //                     settings file adds the deny rule `command(*)`. Edit tasks run with
 //                     `--mode accept-edits` (file edits in the workspace go ahead) and one
-//                     allow rule, `command(node --test)`; every other command needs approval
+//                     allow rule, `command(node --test)`. Every other command needs approval
 //                     and is blocked. Auto mode (the default since 1.5.7) is never used: it
 //                     sends some commands to a second agent for review. Rules saved in the
-//                     user's own settings may still apply; the probe counts them and flags
+//                     user's own settings may still apply. The probe counts them and flags
 //                     the run.
+//   Tool set          Units run with the default tool set of the CLI. No flag and no setting
+//                     of this adapter removes a tool. Rights are limited with the permission
+//                     rules above only. Whether a deny rule also takes the command tool out
+//                     of what the model sees is not verified.
 //   Isolation         `--disable-slash-commands`, a fresh work folder and a fresh conversation
 //                     per unit, no `--agent` (a custom agent was billed at a 4x quota rate for
 //                     a time), no Orchestrator unless a cell names it. The CLI has no
@@ -92,7 +112,7 @@
 //                     not verified.
 //   Token mapping     The JSON result has one `usage` object: input_tokens, output_tokens,
 //                     thinking_tokens, cache_read_tokens, total_tokens (field names from the
-//                     docs, seen only in search excerpts; cache_read_tokens is in the
+//                     docs, seen only in search excerpts. cache_read_tokens is in the
 //                     changelog). It is not stated whether thinking is inside output or
 //                     whether cache reads are inside input. Each result is checked against
 //                     total_tokens: of the four readings, the ones whose sum equals the total
@@ -105,15 +125,26 @@
 //                     applied (the result file has no per-unit field for it). No per-model split is
 //                     reported, so all tokens go to the cell's model (or to a `model` field,
 //                     if the result has one). Google bills no cache writes, so those are 0.
+//   Model check       The result is not known to name the model (not verified). When it has
+//                     a `model` field with a plain id, all tokens go to that id, and the unit
+//                     fails when it is not the model of the cell (substitutedModel in
+//                     common.mjs, the same code as in every adapter). The CLI gives no alias
+//                     list. So a result that names the cell's model in another form, for
+//                     example with the effort in the name, fails the unit, and the error
+//                     names both ids. A `model` field that is not a plain id cannot be
+//                     compared: the tokens go to the cell's model and the run carries the
+//                     flag reported_model_unreadable. When the result names no model, a
+//                     substitution cannot be seen.
 //   Unit errors       Exit code 3 or an `AGY_ERROR` line (model or agent error, print
 //                     timeout), a result `status` other than SUCCESS, a `finished_reason`
-//                     (the field is left out when a turn ends normally), or a result with no
-//                     tokens at all fail the unit. Limit messages ("usage limit reached",
-//                     "quota reached", "balance is too low") set `limited`.
+//                     (the field is left out when a turn ends normally), a result with no
+//                     tokens at all, or a result that names another model fail the unit.
+//                     Limit messages ("usage limit reached", "quota reached", "balance is too
+//                     low") set `limited`.
 //   Environment       GEMINI_API_KEY, GOOGLE_API_KEY, AGY_ADC_AUTH, GOOGLE_GEMINI_BASE_URL,
 //                     GOOGLE_APPLICATION_CREDENTIALS and AGY_LLM_GATEWAY_MODELS are removed
 //                     (each one moves a run to another billing route). GOOGLE_GENAI_USE_VERTEXAI
-//                     and GOOGLE_CLOUD_PROJECT are removed as a precaution; the research did
+//                     and GOOGLE_CLOUD_PROJECT are removed as a precaution. The research did
 //                     not establish that this program reads them.
 //   Local activity    Modification times of files under ~/.gemini/antigravity-cli/
 //                     conversations, ignoring the conversations this adapter started. No
@@ -126,10 +157,21 @@ import path from 'node:path'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { runCommand, buildEnv, parseJsonLines, sleep as realSleep } from '../proc.mjs'
 import { emptyUsage } from '../../shared/cost.mjs'
-import { toIso, slug, makeWindow, round, commandParts, describeFailure, clip, scrub } from './common.mjs'
+import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel } from './common.mjs'
 
 export const ID = 'antigravity'
 export const VENDOR = 'google'
+
+// Account keys and meter keys that only this adapter reads. The configuration loader
+// refuses a key it does not know. The loader reads its copy of this list from
+// ADAPTER_CONFIG_KEYS in index.mjs. The two lists must be the same (a test compares them).
+export const CONFIG_KEYS = {
+  account: ['command', 'config_dir', 'scrub_env', 'keep_env', 'print_timeout', 'conversations_dir'],
+  meter: ['reads', 'reads_on_change', 'read_gap_seconds', 'read_timeout_seconds', 'step_pp'],
+}
+
+// Name of the one meter source, as recorded with each reading.
+export const SOURCE = 'agy_usage_json'
 
 export const MIN_VERSION = '1.5.28'
 export const NEWEST_CHECKED_VERSION = '1.5.32'
@@ -263,9 +305,14 @@ export function bucketsFromUsage(json) {
   return { buckets, credits, status }
 }
 
-/** Windows for one read. Count-only buckets are listed apart: they have no known limit. */
-export function windowsFromBuckets(buckets, stepPp = 1) {
-  const windows = []
+/**
+ * Windows for one read. Count-only buckets are listed apart: they have no known limit.
+ * @param {object[]} buckets
+ * @param {Function} [stepFor]  the step rule of the run (stepTracker in common.mjs).
+ *   Without it the step comes from this one read.
+ */
+export function windowsFromBuckets(buckets, stepFor = stepTracker()) {
+  const rows = []
   const countOnly = []
   const used = new Set()
   for (const b of buckets) {
@@ -277,9 +324,14 @@ export function windowsFromBuckets(buckets, stepPp = 1) {
     let id = m.id
     for (let i = 2; used.has(id); i++) id = `${m.id}-${i}`
     used.add(id)
-    windows.push(makeWindow({ ...m, id, used_pp: (1 - b.fraction) * 100, step_pp: stepPp, resets_at: b.resetsAt }))
+    // The value as the harness gave it. It is not rounded to whole percent.
+    rows.push({ ...m, id, used_pp: meterValue((1 - b.fraction) * 100), resets_at: b.resetsAt })
   }
-  return { windows, countOnly }
+  // The step belongs to the source. Every value of this read is shown to the rule first,
+  // so all its windows carry the same step.
+  let step = null
+  for (const r of rows) step = stepFor(SOURCE, r.used_pp)
+  return { windows: rows.map(r => makeWindow({ ...r, step_pp: step })), countOnly }
 }
 
 // A reset time that drifts by a few seconds between reads is the same window.
@@ -297,10 +349,13 @@ function median(xs) {
 
 /**
  * Combine several quick reads into one reading: median used_pp, spread = max - min.
+ * The step is the finest one of the reads, which is the step of the source at the last
+ * read, because the step of a source never gets coarser during a run.
  * @param {object[][]} reads  windows of each successful read, in order
  * @returns {{ windows: object[], notes: string[] }}
  */
 export function combineReads(reads) {
+  const step = Math.min(...reads.flat().map(w => w.step_pp))
   const order = []
   const byId = new Map()
   for (const ws of reads) {
@@ -327,14 +382,14 @@ export function combineReads(reads) {
     const w = makeWindow({
       id,
       kind: last.kind,
-      used_pp: median(values),
-      step_pp: Math.max(...list.map(x => x.step_pp)),
+      used_pp: meterValue(median(values)),
+      step_pp: step,
       resets_at: last.resets_at ?? resets[resets.length - 1] ?? null,
       scope: last.scope ?? null,
       primary: last.primary ?? null,
       unit: last.unit ?? null,
     })
-    w.spread_pp = round(Math.max(...values) - Math.min(...values), 6)
+    w.spread_pp = meterValue(Math.max(...values) - Math.min(...values))
     windows.push(w)
   }
   if (rolled.length) notes.push(`reset time changed between reads: ${rolled.join(', ')}`)
@@ -461,7 +516,8 @@ export function createAdapter(account, ctx = {}) {
   // until the first reading of the run.
   let lastReading = null
   const gapMs = Number.isFinite(meterCfg.read_gap_seconds) && meterCfg.read_gap_seconds >= 0 ? meterCfg.read_gap_seconds * 1000 : 2000
-  const stepPp = Number.isFinite(meterCfg.step_pp) && meterCfg.step_pp > 0 ? meterCfg.step_pp : 1
+  // One step rule for the whole run. See "Meter step" in the header.
+  const stepFor = stepTracker({ configured: meterCfg.step_pp ?? null })
   const readTimeoutMs = (Number.isFinite(meterCfg.read_timeout_seconds) ? meterCfg.read_timeout_seconds : 60) * 1000
   const printTimeout = typeof account.print_timeout === 'string' && /^[0-9][0-9a-z.]{0,15}$/i.test(account.print_timeout) ? account.print_timeout : null
   const settingsDir = ctx.scratchDir ?? path.join(os.tmpdir(), 'llm-sub-bench', 'agy')
@@ -471,7 +527,7 @@ export function createAdapter(account, ctx = {}) {
   const addFlag = f => {
     if (!flags.includes(f)) flags.push(f)
   }
-  let probed = null // { billing, creditsOff }
+  let probed = null // { billing, creditsOff, credits }
   let firstCredits = null
   const ownConversations = new Set()
   const settingsFiles = {}
@@ -525,7 +581,7 @@ export function createAdapter(account, ctx = {}) {
     const { buckets, credits, status } = bucketsFromUsage(json)
     if (status && status.toUpperCase() !== 'SUCCESS') return { ok: false, error: clip(`the usage command reported status ${scrub(status)}`) }
     if (!r.timedOut && r.code !== 0) return { ok: false, error: describeFailure(r) }
-    const { windows, countOnly } = windowsFromBuckets(buckets, stepPp)
+    const { windows, countOnly } = windowsFromBuckets(buckets, stepFor)
     if (!windows.length && !countOnly.length) return { ok: false, error: 'the usage command returned no quota buckets' }
     return { ok: true, windows, countOnly, credits }
   }
@@ -592,7 +648,8 @@ export function createAdapter(account, ctx = {}) {
     if (apiKey) billing = 'api_key'
     else if (!otherRoute && info.login === 'signed_in' && u.ok && info.model_provider === 'default' && cfg.credits === false) billing = 'subscription'
     if (!scrubEnv) problems.push('scrub_env is false: API key and route variables are passed through (results are flagged)')
-    probed = { billing, creditsOff: cfg.credits === false }
+    // `credits` is the AI credit setting as /config showed it: true, false, or null (not found).
+    probed = { billing, creditsOff: cfg.credits === false, credits: cfg.credits }
     const blocking = problems.filter(x => !x.startsWith('scrub_env'))
     return { ok: blocking.length === 0, version, billing, problems, info }
   }
@@ -632,9 +689,11 @@ export function createAdapter(account, ctx = {}) {
         if (r.apiKey) break
       }
     }
+    // Can paid AI credits start to pay for usage? From the setting the login check read.
+    const overageEnabled = probed ? probed.credits : null
     const goodReads = good.filter(ws => ws.length)
     if (!goodReads.length) {
-      const out = { ok: false, windows: [], source: 'agy_usage_json', free: true, error: errors[0] ?? (countOnly.size ? 'only count buckets with no known limit' : 'no reading') }
+      const out = { ok: false, windows: [], source: SOURCE, free: true, overage_enabled: overageEnabled, error: errors[0] ?? (countOnly.size ? 'only count buckets with no known limit' : 'no reading') }
       if (apiKey) out.billing = 'api_key'
       return out
     }
@@ -652,7 +711,7 @@ export function createAdapter(account, ctx = {}) {
       }
     }
     const limited = windows.some(w => !w.scope && w.kind !== 'other' && w.used_pp >= 100)
-    return { ok: true, windows, source: 'agy_usage_json', free: true, overage, limited, note: notes.length ? clip(notes.join('; '), 280) : undefined }
+    return { ok: true, windows, source: SOURCE, free: true, overage, overage_enabled: overageEnabled, limited, note: notes.length ? clip(notes.join('; '), 280) : undefined }
   }
 
   async function runUnit({ prompt, profile, cell, cwd, timeoutMs }) {
@@ -678,7 +737,10 @@ export function createAdapter(account, ctx = {}) {
     if (envelope?.usage && typeof envelope.usage === 'object') {
       const n = normalizeUsage(envelope.usage)
       check = n.check
-      const model = typeof envelope.model === 'string' && SAFE_NAME.test(envelope.model) ? envelope.model : cell.model
+      // All tokens go to the model the result names, when it names one with a plain id.
+      const named = typeof envelope.model === 'string' && envelope.model.trim() ? envelope.model.trim() : null
+      if (named && !SAFE_NAME.test(named)) addFlag('reported_model_unreadable')
+      const model = named && SAFE_NAME.test(named) ? named : cell.model
       byModel[model] = n.usage
       tokens = n.usage.input + n.usage.cache_read + n.usage.output
       if (check === 'mismatch') addFlag('token_arithmetic_mismatch')
@@ -696,8 +758,13 @@ export function createAdapter(account, ctx = {}) {
     else if (!envelope) error = 'no JSON result in the output'
     else if (status && status.toUpperCase() !== 'SUCCESS') error = clip(`harness reported status ${scrub(status)}${envError ? `: ${scrub(envError)}` : ''}`)
     else if (finished) error = clip(`turn ended early: ${scrub(finished)}`)
-    else if (!envelope.usage) error = 'the result has no usage object'
-    else if (tokens === 0) error = 'the result reports zero tokens (empty response)'
+    else if (!envelope.usage || typeof envelope.usage !== 'object') error = 'the harness reported no token usage (the result has no usage object)'
+    else if (tokens === 0) error = 'the harness reported no token usage (the result reports zero tokens)'
+    else {
+      // The same rule as in every adapter: the unit fails when it ran on another model.
+      const other = substitutedModel(cell.model, byModel)
+      if (other) error = clip(`the unit ran on ${scrub(other)}, not on ${cell.model}`)
+    }
     const limited = LIMIT_TEXT.test(`${r.stderr ?? ''} ${envError}`)
 
     let billing = probed?.billing ?? 'unknown'

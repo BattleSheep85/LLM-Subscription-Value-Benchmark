@@ -9,6 +9,7 @@
 // by accident. Strings are checked against patterns that look like personal data.
 
 import { validateUsage } from './cost.mjs'
+import { findPrivate } from './privacy.mjs'
 
 export const SCHEMA_VERSION = 1
 export const PROTOCOL_VERSION = '1.0.0'
@@ -23,19 +24,49 @@ export const BILLING = ['subscription', 'api_key', 'credits', 'unknown']
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,95}$/
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/
 
-// Patterns that should never appear in a published result.
-const PRIVATE_PATTERNS = [
-  [/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/, 'looks like an e-mail address'],
-  [/[A-Za-z]:\\Users\\/i, 'looks like a Windows home path'],
-  [/\/(home|Users)\/[^/\s]+/, 'looks like a home directory path'],
-  [/\b(sk-ant-|sk-proj-|sk-[A-Za-z0-9]{20,}|ghp_|gho_|github_pat_|ya29\.|AIza[0-9A-Za-z_-]{20,})/, 'looks like a credential'],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./, 'looks like a JWT'],
-]
+// Ids that become folder names: results/<submitter>/<account id>/<run id>.json. They must
+// be safe as a folder name on Windows and must not be able to leave the results folder.
+// So: no path separator, no ":", no "..", no dot at the end (Windows drops it), and not a
+// Windows device name. bench/config.mjs applies the same rules before a run starts.
+// Nobody ran this on Windows. The rules follow the documented Windows file name limits.
+export const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+export const SUBMITTER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/
+const WINDOWS_DEVICE_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i
 
+function folderNameProblem(v, re) {
+  if (typeof v !== 'string') return 'must be a string'
+  if (!re.test(v)) return 'has an invalid format'
+  if (v.includes('..')) return 'must not contain ".."'
+  if (v.endsWith('.')) return 'must not end with "."'
+  if (WINDOWS_DEVICE_RE.test(v)) return 'is a device name on Windows and cannot be a folder name'
+  return null
+}
+
+/** Why a value cannot be an account id, or null when it can. */
+export function accountIdProblem(v) {
+  return folderNameProblem(v, ACCOUNT_ID_RE)
+}
+
+/** Why a value cannot be a submitter handle, or null when it can. */
+export function submitterProblem(v) {
+  return folderNameProblem(v, SUBMITTER_RE)
+}
+
+// The owner of an account chooses these labels, and the run id is built from the account
+// id. A label shaped like an id is the owner's choice, so the id patterns do not apply to
+// these three fields. The e-mail, home path and credential patterns still do.
+export const OWNER_LABEL_PATHS = ['$.run_id', '$.account.id', '$.submitter']
+
+/**
+ * Strings in a result that look like private data. The patterns are the list in
+ * shared/privacy.mjs, the same list the bench uses to scrub text, so the two agree.
+ * Call it on a whole result (path "$") for the field rule above to apply.
+ */
 export function findPrivateData(value, path = '$') {
   const hits = []
   if (typeof value === 'string') {
-    for (const [re, why] of PRIVATE_PATTERNS) if (re.test(value)) hits.push(`${path}: ${why}`)
+    const skipKinds = OWNER_LABEL_PATHS.includes(path) ? ['id'] : []
+    for (const why of findPrivate(value, { skipKinds })) hits.push(`${path}: ${why}`)
   } else if (Array.isArray(value)) {
     value.forEach((v, i) => hits.push(...findPrivateData(v, `${path}[${i}]`)))
   } else if (value && typeof value === 'object') {
@@ -121,7 +152,7 @@ function checkMeterEvent(c, e, path) {
 
 function checkUnitEvent(c, e, path) {
   const req = ['seq', 'type', 'at', 'role', 'cell', 'task', 'duration_ms', 'ok', 'usage_by_model']
-  const opt = ['task_ok', 'turns', 'reported_cost_usd', 'billing', 'overage', 'effort_effective', 'error', 'cache_ttl', 'premium']
+  const opt = ['task_ok', 'turns', 'reported_cost_usd', 'billing', 'overage', 'effort_effective', 'error', 'cache_ttl', 'premium', 'files_created']
   if (!c.keys(e, path, req, opt)) return
   c.iso(e.at, `${path}.at`)
   c.oneOf(e.role, `${path}.role`, UNIT_ROLES)
@@ -134,6 +165,7 @@ function checkUnitEvent(c, e, path) {
   c.bool(e.ok, `${path}.ok`)
   c.bool(e.task_ok, `${path}.task_ok`, { nullable: true })
   c.num(e.turns, `${path}.turns`, { min: 0, max: 100000, nullable: true, integer: true })
+  c.num(e.files_created, `${path}.files_created`, { min: 0, max: 1000000, nullable: true, integer: true })
   c.num(e.reported_cost_usd, `${path}.reported_cost_usd`, { min: 0, max: 1e6, nullable: true })
   c.oneOf(e.billing, `${path}.billing`, BILLING, { nullable: true })
   c.bool(e.overage, `${path}.overage`, { nullable: true })
@@ -164,7 +196,7 @@ function checkUnitEvent(c, e, path) {
 export function validateResult(r) {
   const c = new Checker()
   const req = ['schema_version', 'protocol_version', 'run_id', 'kind', 'status', 'submitter', 'account', 'harness', 'started_at', 'finished_at', 'events', 'flags']
-  const opt = ['status_detail', 'idle_check', 'budget', 'notes']
+  const opt = ['status_detail', 'idle_check', 'budget', 'notes', 'workload']
   if (!c.keys(r, '$', req, opt)) return c.errors
   if (r.schema_version !== SCHEMA_VERSION) c.err('$.schema_version', `must be ${SCHEMA_VERSION}`)
   c.str(r.protocol_version, '$.protocol_version', { re: /^\d+\.\d+\.\d+$/ })
@@ -172,13 +204,15 @@ export function validateResult(r) {
   c.oneOf(r.kind, '$.kind', RUN_KINDS)
   c.oneOf(r.status, '$.status', STATUSES)
   c.str(r.status_detail, '$.status_detail', { nullable: true, max: 300 })
-  c.str(r.submitter, '$.submitter', { re: /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/ })
+  const submitterWhy = submitterProblem(r.submitter)
+  if (submitterWhy) c.err('$.submitter', submitterWhy)
   c.iso(r.started_at, '$.started_at')
   c.iso(r.finished_at, '$.finished_at')
   c.str(r.notes, '$.notes', { nullable: true, max: 500 })
 
   if (c.keys(r.account, '$.account', ['id', 'plan', 'vendor'])) {
-    c.str(r.account.id, '$.account.id', { re: ID_RE })
+    const idWhy = accountIdProblem(r.account.id)
+    if (idWhy) c.err('$.account.id', idWhy)
     c.str(r.account.plan, '$.account.plan', { re: ID_RE })
     c.str(r.account.vendor, '$.account.vendor', { re: ID_RE })
   }
@@ -201,6 +235,12 @@ export function validateResult(r) {
     c.num(r.budget.target_rel_half_width, '$.budget.target_rel_half_width', { min: 0, max: 10 })
     c.num(r.budget.stop_at_used_pp, '$.budget.stop_at_used_pp', { min: 0, max: 100, nullable: true })
     c.num(r.budget.max_units, '$.budget.max_units', { min: 0, max: 100000, integer: true, nullable: true })
+  }
+  // The task list of one suite, in order. The analysis uses it to tell a whole suite from
+  // a cell that a budget cut short.
+  if (r.workload != null && c.keys(r.workload, '$.workload', ['suite'])) {
+    if (!Array.isArray(r.workload.suite) || r.workload.suite.length < 1 || r.workload.suite.length > 50) c.err('$.workload.suite', 'must be a list of 1 to 50 task ids')
+    else r.workload.suite.forEach((t, i) => c.str(t, `$.workload.suite[${i}]`, { re: ID_RE }))
   }
   if (!Array.isArray(r.flags)) c.err('$.flags', 'must be an array')
   else r.flags.forEach((f, i) => c.str(f, `$.flags[${i}]`, { re: ID_RE }))
