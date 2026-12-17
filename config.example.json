@@ -17,6 +17,7 @@
       "stop_at_used_pp": 85,
       "max_units": 150,
       "stale_meter_factor": 3,
+      "max_units_without_movement": 30,
       "max_minutes": 120,
       "ignore_windows": []
     },
