@@ -379,37 +379,50 @@ test('a source that shows a whole number once keeps its finest step for the whol
   assert.ok(w.rel_half_width < 0.2)
 })
 
-test('displayStep: the largest step that every rise seen is a whole number of', () => {
-  // Nothing rose: the declared step stands.
+test('displayStep: a coarser grid that every displayed value sits on, when chance does not explain it', () => {
+  // Nothing seen, or nothing above zero: the declared step stands.
   assert.equal(displayStep([], 1), 1)
-  // A bar that moves in fifths, read as whole percent.
-  assert.equal(displayStep([20], 1), 20)
-  assert.equal(displayStep([20, 40, 20], 1), 20)
-  // Whole points shown with a fixed decimal offset (12.3, 13.3, 15.3).
-  assert.equal(displayStep([1, 2, 1], 0.1), 1)
-  // A fine display: the rises have no coarser step in common.
-  assert.equal(displayStep([0.2, 0.7, 1.4], 0.1), 0.1)
-  assert.equal(displayStep([0.4, 0.6], 0.1), 0.2, 'two rises can agree on a coarser step by chance: wider, never narrower')
-  assert.equal(displayStep([0.4, 0.6, 0.3], 0.1), 0.1)
+  assert.equal(displayStep([[0, 0]], 1), 1)
+  // A bar that moves in fifths, read as whole percent. One run that started above zero is
+  // enough: a whole-percent display sits on a grid of twenty one time in twenty.
+  assert.equal(displayStep([[20, 40, 40, 60]], 1), 20)
+  // One value alone says nothing: every number sits on its own grid.
+  assert.equal(displayStep([[25, 25]], 1), 1)
+  // From zero, with equal rises, the same values are what regular work gives on a fine display.
+  assert.equal(displayStep([[0, 20, 40]], 1), 1)
+  assert.equal(displayStep([[0, 20, 40], [40, 60]], 1), 20)
+  // The same starting value every time is one piece of evidence, not several.
+  assert.equal(displayStep([[10, 15], [10, 15], [10, 15]], 1), 1)
+  assert.equal(displayStep([[10, 15], [15, 20]], 1), 5)
+  // Whole points on a display that declares tenths: two runs, or one run with two sizes of rise.
+  assert.equal(displayStep([[12, 13, 14]], 0.1), 0.1)
+  assert.equal(displayStep([[12, 13, 14], [20, 21]], 0.1), 1)
+  assert.equal(displayStep([[12, 13, 15]], 0.1), 1)
+  // Steps of two on a whole-percent display need five pieces of evidence.
+  assert.equal(displayStep([[12, 14], [20, 22], [30, 32], [40, 42]], 1), 1)
+  assert.equal(displayStep([[12, 14], [20, 22], [30, 32], [40, 42], [50, 52]], 1), 2)
+  // One large rise of a fine display is not a coarse step.
+  assert.equal(displayStep([[12.3, 15.9]], 0.1), 0.1)
+  assert.equal(displayStep([[12.3, 15.9], [20.4, 24], [31.1, 34.7]], 0.1), 0.1)
+  // A fine display: the values share no coarser grid.
+  assert.equal(displayStep([[10.3, 10.5, 11.2, 12.6]], 0.1), 0.1)
   // Thirty requests shown as rounded percent: 3.33, 6.67, 10.
-  assert.ok(Math.abs(displayStep([3.33, 3.34, 3.33], 0.01) - 3.3333) < 0.01)
-  assert.ok(Math.abs(displayStep([3.3333, 3.3334, 6.6667], 0.01) - 3.3333) < 0.001)
+  assert.ok(Math.abs(displayStep([[3.33, 6.67, 10, 13.33]], 0.01) - 3.3333) < 0.01)
+  assert.ok(Math.abs(displayStep([[3.3333, 6.6667, 13.3333]], 0.01) - 3.3333) < 0.001)
   // Rounded values of a fine display do not look coarse.
-  assert.equal(displayStep([0.37, 1.12, 0.81, 2.05], 0.01), 0.01)
+  assert.equal(displayStep([[12.31, 15.92, 19.53]], 0.01), 0.01)
+  assert.equal(displayStep([[0.37, 1.49, 2.3, 4.35]], 0.01), 0.01)
   // A step the owner stated is never made finer.
-  assert.equal(displayStep([0.5, 0.5], 1), 1)
-  // Float noise is not a rise.
-  assert.equal(displayStep([1.4e-14, 3], 1), 3)
+  assert.equal(displayStep([[10.5, 11, 11.5], [20.5, 21]], 1), 1)
+  // Float noise is not a value above zero.
+  assert.equal(displayStep([[1.4e-14, 60, 120]], 1), 1)
+  assert.equal(displayStep([[20 + 1.4e-14, 60, 80]], 1), 20)
 })
 
 test('a display that moves in coarser steps than it declares is measured with the steps it shows', () => {
-  // The harness declares whole percent. The display moves in steps of five points.
-  const build = (start, offset, suites) => {
-    const sim = new Sim({ start, rates: { p1: 4 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 5, offset }] })
-    sim.meters[0].declared = 1
-    const read = () => sim.read({ q: 1 })
-    // Sim.read with q would also change the display, so the display keeps q = 5 and only
-    // the declared step is 1.
+  // The harness declares whole percent. The display moves in coarser steps.
+  const build = (start, offset, suites, { q = 5, rate = 4, startPp = 10 } = {}) => {
+    const sim = new Sim({ start, rates: { p1: rate }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q, offset, startPp }] })
     sim.read = function () {
       const m = this.meters[0]
       this.events.push({ type: 'meter', at: this.stamp(), source: 'sim', windows: [{ id: m.id, kind: m.kind, used_pp: this.show(m), step_pp: 1, resets_at: m.resetsAt, primary: true }] })
@@ -419,22 +432,28 @@ test('a display that moves in coarser steps than it declares is measured with th
     for (let i = 0; i < suites; i++) sim.suite('p1')
     return sim.wait(60_000).read().result()
   }
-  const moved = analyzeResult(build('2026-06-04T03:00:00Z', 1.3, 3), PRICING)
-  assert.ok(moved.flags.includes('coarser_step_seen:weekly'))
-  assert.equal(moved.windows.weekly.step_pp, 5)
-  assert.equal(moved.windows.weekly.step_declared_pp, 1)
-  const w = cellOf(moved, 'p1').windows.weekly
-  assert.equal(w.step_pp, 5)
-  // Twelve points of true movement on a five-point display: the range must hold the truth.
-  assert.ok(w.slope_hard.lo <= 4 && (w.slope_hard.hi == null || 4 <= w.slope_hard.hi), JSON.stringify(w.slope_hard))
-  // A run in which the display did not move has no evidence of its own. Alone it keeps the
-  // declared step. Pooled with the run above it takes the step that run showed.
-  const still = build('2026-06-11T03:00:00Z', 0.2, 1)
+  // Steps of twenty: one run shows it.
+  const fifths = analyzeResult(build('2026-06-04T03:00:00Z', 1.3, 3, { q: 20, rate: 15, startPp: 30 }), PRICING)
+  assert.ok(fifths.flags.includes('coarser_step_seen:weekly'))
+  assert.equal(fifths.windows.weekly.step_pp, 20)
+  assert.equal(fifths.windows.weekly.step_declared_pp, 1)
+  const f = cellOf(fifths, 'p1').windows.weekly
+  assert.equal(f.step_pp, 20)
+  // Forty-five points of true movement on a twenty-point display: the range must hold the truth.
+  assert.ok(f.slope_hard.lo <= 15 && (f.slope_hard.hi == null || 15 <= f.slope_hard.hi), JSON.stringify(f.slope_hard))
+  // Steps of five: one run with equal rises is not enough evidence, and the declared step stands.
+  const moved = build('2026-06-04T03:00:00Z', 1.3, 3)
+  const one = analyzeResult(moved, PRICING)
+  assert.ok(!one.flags.includes('coarser_step_seen:weekly'))
+  assert.equal(one.windows.weekly.step_pp, 1)
+  // A second run, in which the display did not move, adds its starting value as evidence.
+  // Alone it keeps the declared step. Pooled, both runs are measured in steps of five.
+  const still = build('2026-06-11T03:00:00Z', 0.2, 1, { startPp: 25 })
   const alone = cellOf(analyzeResult(still, PRICING), 'p1').windows.weekly
   assert.equal(alone.step_pp, 1)
   assert.equal(alone.status, 'upper_only')
   assert.ok(alone.pp_per_suite_max < 4, 'alone, the step of one point gives a bound that is too tight')
-  const s = summarize([build('2026-06-04T03:00:00Z', 1.3, 3), still], PRICING, PLANS).series[0]
+  const s = summarize([moved, still], PRICING, PLANS).series[0]
   const pooled = s.cells[0].windows.weekly
   assert.equal(pooled.step_pp, 5)
   assert.ok(pooled.pp_per_suite_max >= 4, JSON.stringify(pooled))
@@ -943,6 +962,64 @@ test('tier checks: a missing window kind and unlike harnesses', () => {
   // Another surface on the base plan: nothing to compare with.
   const other = runs.map(r => (r.account.id === 'acct-base' ? { ...r, harness: { ...r.harness, surface: 'desktop' } } : r))
   assert.deepEqual(summarize(other, PRICING, PLANS).tier_checks, [])
+})
+
+// A desktop app on the base account: single tasks with no token report, each between two
+// readings. `factor` is how many times more of the window a task uses there.
+function desktopRuns({ factor, n = 3, task = 't2', model = 'p2', effort = 'low', q = 0.1, rate = 6, tokens = false }) {
+  const rnd = rng(77)
+  const out = []
+  for (let i = 0; i < n; i++) {
+    const start = new Date(Date.parse('2026-06-05T03:00:00Z') + i * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, account: 'acct-base', plan: 'tv/base', kind: 'desktop_bracket', surface: 'desktop', adapter: 'sim-desktop', suite: [task], meters: [{ id: 'weekly', kind: 'weekly', primary: true, q, offset: rnd() * q }] })
+    sim.read().read()
+    sim.unit({ model, effort, task, role: 'desktop', usage: tokens ? undefined : null, pp: rate * TASK_WORK[task] * factor })
+    out.push(sim.wait(60_000).read().result())
+  }
+  return out
+}
+
+test('surface checks: the same tasks through a desktop app against the command line', () => {
+  const cli = tierRuns({ ratio: 5 }).filter(r => r.account.id === 'acct-base')
+  const rows = factor => summarize([...cli, ...desktopRuns({ factor })], PRICING, PLANS).surface_checks
+  const twice = rows(2)
+  assert.equal(twice.length, 1)
+  const r = twice[0]
+  assert.equal(r.surface, 'desktop')
+  assert.equal(r.base_surface, 'cli')
+  assert.equal(r.adapter, 'sim-desktop')
+  assert.equal(r.model, 'p2')
+  assert.deepEqual(r.tasks, ['t2'])
+  assert.equal(r.window_id, 'weekly')
+  assert.ok(r.ratio.lo <= 2 && 2 <= r.ratio.hi, JSON.stringify(r.ratio))
+  assert.equal(r.verdict, 'uses_more')
+  assert.equal(rows(0.4)[0].verdict, 'uses_less')
+  // With no token report the size of a task is known only roughly, so a ratio near one
+  // stays open however many tasks ran.
+  const open = rows(1)[0]
+  assert.ok(open.ratio.lo <= 1 && 1 <= open.ratio.hi, JSON.stringify(open.ratio))
+  assert.equal(open.verdict, 'not_yet_resolved')
+  // With a token report it closes.
+  const same = summarize([...cli, ...desktopRuns({ factor: 1, tokens: true })], PRICING, PLANS).surface_checks[0]
+  assert.ok(same.ratio.lo <= 1 && 1 <= same.ratio.hi, JSON.stringify(same.ratio))
+  assert.equal(same.verdict, 'about_the_same')
+})
+
+test('surface checks: nothing is compared across models, efforts, accounts or plans', () => {
+  const cli = tierRuns({ ratio: 5 }).filter(r => r.account.id === 'acct-base')
+  // Another effort on the desktop: no cell in common.
+  const other = summarize([...cli, ...desktopRuns({ factor: 2, effort: 'high' })], PRICING, PLANS).surface_checks
+  assert.equal(other.length, 1)
+  assert.equal(other[0].verdict, 'no_common_cell')
+  assert.equal(other[0].ratio, null)
+  // A desktop series with no command-line series of the same account: no row.
+  assert.deepEqual(summarize(desktopRuns({ factor: 2 }), PRICING, PLANS).surface_checks, [])
+  const big = tierRuns({ ratio: 5 }).filter(r => r.account.id === 'acct-big')
+  assert.deepEqual(summarize([...big, ...desktopRuns({ factor: 2 })], PRICING, PLANS).surface_checks, [])
+  // One desktop task on a whole-percent display that did not move: not yet bounded.
+  const faint = summarize([...cli, ...desktopRuns({ factor: 1, n: 1, q: 5 })], PRICING, PLANS).surface_checks
+  assert.equal(faint[0].verdict, 'not_yet_bounded')
+  assert.equal(faint[0].ratio, null)
 })
 
 test('poolCellWindow and poolSeries: empty input', () => {

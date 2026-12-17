@@ -95,7 +95,7 @@ const gcd = (a, b) => {
   return a
 }
 
-// Largest step S, not below `floor`, such that every rise is within `tol` of a whole
+// Largest step S, not below `floor`, such that every value is within `tol` of a whole
 // number of steps. Null when there is none.
 function commonStep(rises, tol, floor) {
   const least = Math.min(...rises)
@@ -111,34 +111,67 @@ function commonStep(rises, tol, floor) {
 // Meter values are kept to four decimals.
 const VALUE_UNIT = 1e-4
 
+/** A coarser display step than the declared one is taken at odds of this much to one. */
+export const STEP_ODDS = 20
+
 /**
  * The step a display really moves in can be coarser than its decimals suggest: a bar that
- * moves in fifths, whole points shown as 12.3 and 13.3, or a count of thirty requests shown
- * as 3.33, 6.67, 10. Where every rise seen is a whole number of some coarser step, that
- * step is used. A step that is too coarse can only widen a range. A step that is too fine
- * makes a range too narrow, and nothing else in the analysis would notice.
+ * moves in fifths, or a count of thirty requests shown as 3.33, 6.67, 10. Such a display
+ * shows only values on a grid that starts at zero. Where every value seen sits on a grid
+ * coarser than the declared step, and chance does not explain it, the coarser step is used.
  *
- * With no rise there is nothing to go by, and the declared step stands.
+ * Chance: on a display with the declared step, a value sits on a grid m times as coarse one
+ * time in m. Values of one window instance are not separate evidence, because regular work
+ * gives regular rises: the same task again moves the display by the same amount again. So
+ * what counts is each distinct value above zero that a window instance started at, and each
+ * distinct size of rise. The grid is read off these numbers, so the first of them proves
+ * nothing, and each further one is a piece of evidence. The coarser step is taken when the
+ * chance is 1 in STEP_ODDS or less.
+ *
+ * A step that is too coarse widens a range. A step that is too fine makes a range too
+ * narrow, and nothing else in the analysis would notice. So a display with a coarse step
+ * that the harness did not declare is measured too narrowly until the evidence is in: one
+ * run for a step 20 times the declared one, two runs for 5 times, five runs for twice.
+ *
+ * @param {number[][]} instances  displayed values in time order, one list per window instance
+ * @param {number} declared       the step the harness declared
  */
-export function displayStep(rises, declared) {
-  const up = rises.filter(r => r > 2 * VALUE_UNIT)
-  if (!up.length) return declared
-  // Exact test: the greatest common divisor of the rises, in units of the kept precision.
-  const exact = up.map(r => Math.round(r / VALUE_UNIT)).reduce(gcd, 0) * VALUE_UNIT
-  if (exact >= 2 * declared * (1 - 1e-9)) return Number(exact.toPrecision(6))
+export function displayStep(instances, declared) {
+  const lists = instances.map(vs => vs.filter(v => Number.isFinite(v))).filter(vs => vs.length)
+  const values = [...new Set(lists.flat().filter(v => v > 2 * VALUE_UNIT))]
+  if (!values.length) return declared
+  const rises = lists.flatMap(vs => vs.slice(1).map((v, i) => v - vs[i]).filter(r => r > 2 * VALUE_UNIT))
+  // Starting values that repeat (a run that always follows the same job) count once.
+  const starts = new Set(lists.map(vs => vs[0]).filter(v => v > 2 * VALUE_UNIT)).size
+  // `width`: how wide a slot around each grid line counts as on it. `tries`: how many
+  // grids the search looked at.
+  const enough = (S, width, tries) => {
+    if (!(S >= 2 * declared * (1 - 1e-9))) return false
+    // The grid was read off the values themselves, so the first of them proves nothing.
+    const evidence = starts + new Set(rises.map(r => Math.round(r / S))).size - 1
+    return evidence > 0 && tries * (width / S) ** evidence <= (1 / STEP_ODDS) * (1 + 1e-9)
+  }
+  // Exact test: the greatest common divisor of the values, in units of the kept precision.
+  const exact = values.map(v => Math.round(v / VALUE_UNIT)).reduce(gcd, 0) * VALUE_UNIT
+  if (enough(exact, declared, 1)) return Number(exact.toPrecision(6))
   // Values that the harness rounded (3.33 for 3.333...) are off by up to half the declared
-  // step each, so their rises share no exact divisor. Under a looser test a coarser step
-  // is taken only where it is far above the declared one and three rises agree on it.
-  if (up.length >= 3) {
-    const loose = commonStep(up, declared, 20 * declared)
-    if (loose != null) return Number(loose.toPrecision(6))
+  // step each, so they share no exact divisor. A looser test looks for a grid far above
+  // the declared step that three or more values fit.
+  if (values.length >= 3) {
+    const loose = commonStep(values, declared, 20 * declared)
+    if (loose != null && enough(loose, 2 * declared, Math.min(...values) / loose)) return Number(loose.toPrecision(6))
   }
   return declared
 }
 
-const risesOf = readings => {
+// The displayed values of one source, split where the window started again.
+const instancesOf = readings => {
   const out = []
-  for (let i = 1; i < readings.length; i++) if (readings[i].d > readings[i - 1].d) out.push(readings[i].d - readings[i - 1].d)
+  let cur = null
+  for (const r of readings) {
+    if (!cur || r.d < cur[cur.length - 1] - TOL) out.push((cur = []))
+    cur.push(r.d)
+  }
   return out
 }
 
@@ -436,8 +469,8 @@ export function analyzeResult(result, pricing) {
   for (const w of windows.values()) {
     for (const src of w.bySource.values()) {
       src.declared = src.step
-      src.rises = risesOf(src.readings)
-      src.step = displayStep(src.rises, src.declared)
+      src.instances = instancesOf(src.readings)
+      src.step = displayStep(src.instances, src.declared)
       if (src.step > src.declared) flags.add(`coarser_step_seen:${w.id}`)
     }
   }
@@ -501,7 +534,7 @@ export function analyzeResult(result, pricing) {
           const pts = col.points.map(p => ({ ...p, aligned: L > 0 && p.k % L === 0 && b.tasks.slice(0, p.k).every((t, i) => t === suite[i % L]), task: p.k > 0 ? b.tasks[p.k - 1] : null }))
           for (const seg of segmentByWindow(pts, { q: s.step, ignoreResetTime: rolling })) segments.push(seg)
         }
-        const cand = { source: s.source, q: s.step, q_declared: s.declared, rises: s.rises, axis, suite_length: L, late, segments }
+        const cand = { source: s.source, q: s.step, q_declared: s.declared, instances: s.instances, axis, suite_length: L, late, segments }
         // Pick the source by how much work it brackets per display step. That does not
         // depend on what the readings say, so the choice cannot tilt the estimate.
         const info = seriesSegments(cand).reduce((t, g) => t + (g.points[g.points.length - 1].x - g.points[0].x) / g.q, 0)
@@ -703,13 +736,13 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
   const samples = sameAxis.flatMap(h => h.c.raw.samples)
   const suite = sameAxis[sameAxis.length - 1].a.suite
   const size = suiteSize(samples, suite, opts.weights)
-  // One display step per source for all pooled runs, from every rise seen in any of them.
-  // A run in which the display never moved then gets the step the other runs showed.
+  // One display step per source for all pooled runs, from every value seen in any of them.
+  // A run in which the display never moved then gets the step the runs together showed.
   const stepOf = new Map()
   for (const src of new Set(same.map(h => h.c.raw.series[windowId].source))) {
     const group = same.map(h => h.c.raw.series[windowId]).filter(x => x.source === src)
     const declared = Math.min(...group.map(x => x.q_declared ?? x.q))
-    stepOf.set(src, displayStep(group.flatMap(x => x.rises ?? []), declared))
+    stepOf.set(src, displayStep(group.flatMap(x => x.instances ?? []), declared))
   }
   const stepFor = h => stepOf.get(h.c.raw.series[windowId].source) ?? h.c.raw.series[windowId].q
   const segmentsOf = h => seriesSegments(h.c.raw.series[windowId], { lag, weights: opts.weights, q: stepFor(h) })
@@ -959,12 +992,45 @@ function tierRatio(mine, base) {
   const scaled = (e, f) => Float64Array.from(e.q, v => v * f)
   const qa = useSlope ? base.q : scaled(base, base.pp_per_suite.median / base.slope.median)
   const qb = useSlope ? mine.q : scaled(mine, mine.pp_per_suite.median / mine.slope.median)
+  return ratioRange(qa, qb)
+}
+
+// Range of a / b for two independent quantities, each given as equally likely points.
+function ratioRange(qa, qb) {
   const all = new Float64Array(qa.length * qb.length)
   let n = 0
   for (const a of qa) for (const b of qb) all[n++] = a / b
   all.sort()
   const at = t => all[Math.min(all.length - 1, Math.max(0, Math.round(t * all.length - 0.5)))]
   return { lo: at(0.025), median: at(0.5), hi: at(0.975), lo99: at(0.005), hi99: at(0.995) }
+}
+
+/**
+ * Equally likely points of the meter points that one set of tasks uses, for one pooled
+ * cell on one window. Null when the cell cannot say (no estimate, a task it never ran, or
+ * work counted in whole suites of other tasks).
+ */
+function taskSetPoints(est, row, tasks) {
+  if (!est || est.status !== 'estimate' || !est.q) return null
+  if (est.axis === 'suites') {
+    const own = row.suite.tasks.map(t => t.task)
+    return own.length === tasks.length && tasks.every(t => own.includes(t)) ? est.q : null
+  }
+  let work = 0
+  for (const t of tasks) {
+    const st = row.suite.tasks.find(x => x.task === t)
+    if (!st || st.mean_work_units == null) return null
+    work += st.mean_work_units
+  }
+  if (!(work > 0)) return null
+  // A part of the suite is known less well than the whole. Its relative error is taken
+  // from that of the whole suite, scaled as for a sum of independent parts.
+  const whole = row.suite.work_units
+  const rel = row.suite.work_units_se && whole > 0 ? (row.suite.work_units_se / whole) * Math.sqrt(whole / work) : 0
+  if (!(rel > 0)) return Float64Array.from(est.q, v => v * work)
+  // Pair each rate point with a size point in a fixed scrambled order.
+  const size = meanQuantiles(work, work * rel)
+  return Float64Array.from(est.q, (v, i) => v * size[(i * 73 + 31) % size.length])
 }
 
 /**
@@ -1073,5 +1139,57 @@ export function summarize(results, pricing, plans, opts = {}) {
     }
   }
 
-  return { series, tier_checks: tierChecks, n_results: results.length }
+  // Surface checks: the same account on the same plan through another surface than the
+  // command line (a desktop app, for one). The comparison is on the tasks the other surface
+  // ran: how many times more of a window they use there than through the command line.
+  // More tokens for the same task and a higher charge per token both show up in it.
+  const surfaceChecks = []
+  for (const a of series) {
+    if (a.surface === 'cli' || !a.latest_run_id) continue
+    for (const b of series) {
+      if (b.surface !== 'cli' || !b.latest_run_id || b.submitter !== a.submitter || b.account_id !== a.account_id || b.plan_id !== a.plan_id) continue
+      const la = a.runs.find(r => r.run_id === a.latest_run_id)
+      const lb = b.runs.find(r => r.run_id === b.latest_run_id)
+      const head = {
+        vendor: a.vendor,
+        plan_id: a.plan_id,
+        submitter: a.submitter,
+        account_id: a.account_id,
+        surface: a.surface,
+        adapter: a.adapter,
+        base_surface: b.surface,
+        base_adapter: b.adapter,
+        days_apart: Math.abs(Date.parse(la.started_at) - Date.parse(lb.started_at)) / 86_400_000,
+      }
+      const common = a.cells.filter(c => b.cells.some(x => sameCell(x, c)))
+      if (!common.length) {
+        surfaceChecks.push({ ...head, model: null, effort: null, tasks: null, window_id: null, window_kind: null, scope: null, ratio: null, n_runs: null, runs_agree: null, verdict: 'no_common_cell' })
+        continue
+      }
+      for (const ca of common) {
+        const cb = b.cells.find(x => sameCell(x, ca))
+        const tasks = ca.suite.tasks.map(t => t.task)
+        for (const [id, ea] of Object.entries(ca.windows)) {
+          const eb = cb.windows[id] ?? null
+          if (!eb || ea.unit !== 'percent' || eb.unit !== 'percent') continue
+          const row = { ...head, model: ca.model, effort: ca.effort, tasks, window_id: id, window_kind: ea.kind, scope: ea.scope, ratio: null, n_runs: [ea.n_runs, eb.n_runs], runs_agree: ea.runs_agree && eb.runs_agree, verdict: 'not_yet_bounded' }
+          if (ea.status === 'inconsistent' || eb.status === 'inconsistent') row.verdict = 'inconsistent_run'
+          const qa = taskSetPoints(ea, ca, tasks)
+          const qb = taskSetPoints(eb, cb, tasks)
+          if (qa && qb) {
+            const r = ratioRange(qa, qb)
+            row.ratio = { lo: r.lo, median: r.median, hi: r.hi }
+            // As for the tier checks: a verdict of "more" or "less" needs the 99 percent range.
+            if (r.lo99 > 1) row.verdict = 'uses_more'
+            else if (r.hi99 < 1) row.verdict = 'uses_less'
+            else if (r.lo <= 1 && 1 <= r.hi && r.hi / r.lo <= 1.5) row.verdict = 'about_the_same'
+            else row.verdict = 'not_yet_resolved'
+          } else if (ea.status === 'estimate' && eb.status === 'estimate') row.verdict = 'tasks_not_comparable'
+          surfaceChecks.push(row)
+        }
+      }
+    }
+  }
+
+  return { series, tier_checks: tierChecks, surface_checks: surfaceChecks, n_results: results.length }
 }
