@@ -104,7 +104,7 @@ Source: `bench/adapters/antigravity.mjs`.
 | `config_dir` | none | Not supported. The login check reports it as a problem. Use one user of the operating system for each login. |
 | `scrub_env` | `true` | Remove the variables that move a run to an API key or to another billing route. `false` passes them through, and the result gets the flag `env_not_scrubbed`. |
 | `keep_env` | `[]` | Variable names to keep although `scrub_env` removes them. |
-| `print_timeout` | none | The value for `--print-timeout`. Without it the adapter leaves the flag out. |
+| `print_timeout` | the unit time limit less one minute | The value for `--print-timeout`, such as `14m`. Without it the adapter passes the unit time limit less one minute, in whole minutes. A unit time limit under two minutes gets no flag. |
 | `conversations_dir` | `~/.gemini/antigravity-cli/conversations` | The folder that the idle gate scans for recent use of the login. |
 | `meter.reads` | `1` | Reads for one reading while the value does not change. From 1 to 15. |
 | `meter.reads_on_change` | `3` | Reads in all when a read differs from the reading before it, and for the first reading of a run. The reading is the median. From 1 to 15. |

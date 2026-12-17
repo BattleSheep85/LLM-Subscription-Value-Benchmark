@@ -193,9 +193,13 @@ async function main() {
     // A --settings file is checked against the settings schema. The fake knows the keys
     // the adapter may write.
     if (settings && typeof settings === 'object') {
-      const unknown = Object.keys(settings).filter(k => !['agentMode', 'permissions', 'useG1Credits'].includes(k))
+      const unknown = Object.keys(settings).filter(k => !['agentMode', 'permissions', 'useG1Credits', 'toolPermission'].includes(k))
       if (unknown.length) {
         process.stderr.write(`AGY_ERROR: {"status":"INVALID_ARGUMENT","message":"unknown settings key ${unknown[0]}"}\n`)
+        return 2
+      }
+      if ('toolPermission' in settings && !['request-review', 'proceed-in-sandbox', 'always-proceed', 'strict'].includes(settings.toolPermission)) {
+        process.stderr.write(`AGY_ERROR: {"status":"INVALID_ARGUMENT","message":"unknown toolPermission ${settings.toolPermission}"}\n`)
         return 2
       }
     }

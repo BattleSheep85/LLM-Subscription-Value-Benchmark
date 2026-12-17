@@ -529,7 +529,7 @@ test('the notes of a figure name what a reader must know', async () => {
   // Wherever a change is shown, the page says what a change in one run can also be.
   const usage = text(section(index, 'usage'))
   const NOTE = 'A run that differs can also be usage from outside the benchmark during that run. The next run with a narrow range for this model settles it.'
-  assert.ok(usage.includes(`Until then it reports a possible change. ${NOTE.replace('this model', 'that model')}`))
+  assert.ok(usage.includes(`A weaker sign is a possible change. ${NOTE.replace('this model', 'that model')}`))
   // Every possible change on the page carries that statement, and a clear change does not.
   // The sample may hold no possible change, so one is added to a copy: the clear change of
   // b-small, marked as possible.

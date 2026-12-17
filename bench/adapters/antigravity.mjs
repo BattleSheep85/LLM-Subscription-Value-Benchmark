@@ -106,10 +106,20 @@
 //                     1.5.7 where it is available) is never used: it runs some commands with
 //                     no approval. Rules saved in the user's own settings may still apply.
 //                     The probe counts them and flags the run.
+//                     The settings file also sets `toolPermission` to its documented default
+//                     "request-review", so a preset in the user's own settings ("always-
+//                     proceed" or "strict") does not change the rights of a task.
 //   Tool set          Units run with the default tool set of the CLI. No flag and no setting
 //                     of this adapter removes a tool, and no deny rule is set, so read and
 //                     edit tasks see the same tools. Rights are limited by the mode and the
 //                     allow rule above only.
+//   Sandbox           Every unit passes `--sandbox`, so an approved command runs in the
+//                     terminal sandbox, inside the work folder and with no unapproved
+//                     network. The page on unattended runs says "Keep the sandbox on"
+//                     (docs/learn/permissions-and-unattended-runs, read 2026-12-17). The
+//                     reference says the flag has no effect where the machine has no
+//                     sandbox. Whether `node --test` works inside it on Windows is not
+//                     verified.
 //   Isolation         `--disable-slash-commands`, a fresh work folder and a fresh conversation
 //                     per unit, no `--agent` (a custom agent was billed at a 4x quota rate for
 //                     a time), no Orchestrator unless a cell names it. The CLI has no
@@ -119,9 +129,11 @@
 //                     the run if they do. The login sits in the OS keyring and has no
 //                     documented way to move, so one OS user holds one Google account and
 //                     config_dir is refused.
-//   Time limit        The process is ended at the unit time limit. `--print-timeout` is passed
-//                     only when the account sets print_timeout. The documents show values
-//                     such as 15m and 10m and the default 0s.
+//   Time limit        The process is ended at the unit time limit. The page on unattended
+//                     runs says to pass `--print-timeout` because there is no default
+//                     timeout. The adapter passes the account's print_timeout, or else the
+//                     unit time limit less one minute in whole minutes (14m for 15 minutes).
+//                     The documents show values such as 15m and 10m and the default 0s.
 //   Token mapping     The JSON result has one `usage` object: input_tokens, output_tokens,
 //                     thinking_tokens, cache_read_tokens, total_tokens (docs/cli/headless,
 //                     read 2026-12-17). The page states no meaning for each count, but its
@@ -192,6 +204,18 @@ export const CONFIG_KEYS = {
 export const SOURCE = 'agy_usage_json'
 
 export const MIN_VERSION = '1.5.28'
+// The documented default of the setting toolPermission (docs/cli/reference, read 2026-12-17).
+const TOOL_PERMISSION = 'request-review'
+
+// The CLI has no print timeout by default, and the page on unattended runs says to pass
+// one. The default ends the turn one minute before the unit time limit, in the minute
+// form the documents show. A limit under two minutes gets none.
+export function defaultPrintTimeout(timeoutMs) {
+  if (!Number.isFinite(timeoutMs)) return null
+  const minutes = Math.floor(timeoutMs / 60_000) - 1
+  return minutes >= 1 ? `${minutes}m` : null
+}
+
 // The changelog page marked v1.5.30 as the latest version on 2026-12-17.
 export const NEWEST_CHECKED_VERSION = '1.5.30'
 
@@ -566,6 +590,10 @@ export function createAdapter(account, ctx = {}) {
     const content = {
       permissions: profile === 'edit' ? { allow: [TEST_COMMAND_RULE], deny: [] } : { allow: [], deny: [] },
       [CREDIT_SETTING]: false,
+      // The documented default preset. A preset in the user's own settings would change
+      // the rights of a task: "always-proceed" runs commands with no approval, and
+      // "strict" asks before every file read.
+      toolPermission: TOOL_PERMISSION,
     }
     // Read tasks run in the default mode, which the documents name as agentMode "".
     if (profile !== 'edit') content.agentMode = ''
@@ -753,8 +781,9 @@ export function createAdapter(account, ctx = {}) {
     const args = ['--output-format', 'json', '--model', cell.model]
     if (cell.effort) args.push('--effort', cell.effort)
     if (editing) args.push('--mode', 'accept-edits')
-    args.push('--settings', settings, '--disable-slash-commands')
-    if (printTimeout) args.push('--print-timeout', printTimeout)
+    args.push('--settings', settings, '--disable-slash-commands', '--sandbox')
+    const timeout = printTimeout ?? defaultPrintTimeout(timeoutMs)
+    if (timeout) args.push('--print-timeout', timeout)
     args.push('--print')
     const r = await run(args, { cwd, input: prompt, timeoutMs })
     const env0 = parseOutputJson(r.stdout)

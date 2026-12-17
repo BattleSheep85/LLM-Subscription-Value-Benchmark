@@ -882,7 +882,7 @@ function windowMarks(x, c, w, { main = false, runAt = {} } = {}) {
     const size = ch.ratio ? `The new rate is ${fmtRange(ch.ratio, fmt.num)} times the earlier one.` : 'The runs do not bound the size of the change.'
     const earlier = ch.earlier_pp_per_suite ? ` Earlier figure: ${fmtRange(ch.earlier_pp_per_suite, unit)}.` : ''
     const odds = !w.rate_changed && isNum(ch.odds) ? ` The odds for a change are about ${fmt.num(ch.odds)} to 1.` : ''
-    // A change is "possible" until more than one run on each side carries the difference.
+    // A change is "possible" until it meets the clear rule of the reading guide.
     // The page says what else it can be wherever it shows one.
     const note = w.rate_changed ? (w.n_runs + w.spare_run_ids.length <= 1 ? ' This model has one run since the change.' : '') : ` ${POSSIBLE_CHANGE_NOTE}`
     const label = w.rate_changed ? `Rate changed since ${fmt.date(ch.since)}` : `Possible change since ${fmt.date(ch.since)}`
@@ -1058,7 +1058,7 @@ function sectionUsage(S) {
   return `${sectionOpen('usage')}
 <p>Each row is one model at one effort setting on one plan. The first figure is the share of the main usage window that one suite uses. The value in brackets is its 95% range. The next three figures follow from it: the number of suites that fit in one window, in one month and in one dollar of the plan price. Those three use no API price.</p>
 <p>The series are in order of vendor name, then plan price, then account label. The order is not a ranking.</p>
-<p>The page reports a rate change only when more than one run on each side of it carries the difference. Until then it reports a possible change. ${esc(possibleChangeNote('that'))}</p>
+<p>The page reports a rate change only when the difference is clear, by the rule under "A rate change" in the reading guide. A weaker sign is a possible change. ${esc(possibleChangeNote('that'))}</p>
 ${body}
 </section>`
 }

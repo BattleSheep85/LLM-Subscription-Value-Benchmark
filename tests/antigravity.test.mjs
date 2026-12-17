@@ -20,6 +20,7 @@ import {
   MIN_VERSION,
   CONFIG_KEYS,
   SOURCE,
+  defaultPrintTimeout,
 } from '../bench/adapters/antigravity.mjs'
 import { ADAPTER_CONFIG_KEYS } from '../bench/adapters/index.mjs'
 import { stepTracker } from '../bench/adapters/common.mjs'
@@ -730,7 +731,9 @@ test('runUnit: prompt on stdin, pinned flags, read-only rights, usage mapped, va
     assert.ok(!call.argv.includes('--agent'))
     assert.deepEqual(call.settings.permissions, { allow: [], deny: [] })
     assert.equal(call.settings.useG1Credits, false)
-    assert.deepEqual(Object.keys(call.settings).sort(), ['agentMode', 'permissions', 'useG1Credits'])
+    assert.equal(call.settings.toolPermission, 'request-review')
+    assert.ok(call.argv.includes('--sandbox'))
+    assert.deepEqual(Object.keys(call.settings).sort(), ['agentMode', 'permissions', 'toolPermission', 'useG1Credits'])
     assert.equal(path.resolve(call.cwd), path.resolve(t.work))
     assert.deepEqual(validateEvents([{ kind: 'unit', r }]), [])
   } finally {
@@ -751,6 +754,24 @@ test('runUnit: edit tasks get accept-edits and only the test command; print_time
     assert.equal(call.argv[call.argv.indexOf('--print-timeout') + 1], '14m')
     assert.deepEqual(call.settings.permissions, { allow: ['command(node --test)'], deny: [] })
     assert.equal(call.settings.agentMode, undefined)
+    assert.equal(call.settings.toolPermission, 'request-review')
+    assert.ok(call.argv.includes('--sandbox'))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('runUnit: without print_timeout the turn ends one minute before the unit time limit', async () => {
+  assert.equal(defaultPrintTimeout(900_000), '14m')
+  assert.equal(defaultPrintTimeout(150_000), '1m')
+  assert.equal(defaultPrintTimeout(119_000), null)
+  assert.equal(defaultPrintTimeout(undefined), null)
+  const t = await setup()
+  try {
+    const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 900_000 })
+    assert.equal(r.ok, true, r.error)
+    const call = (await t.calls()).find(c => c.stdin != null)
+    assert.equal(call.argv[call.argv.indexOf('--print-timeout') + 1], '14m')
   } finally {
     await t.cleanup()
   }
