@@ -282,6 +282,13 @@ export function windowsFromBuckets(buckets, stepPp = 1) {
   return { windows, countOnly }
 }
 
+// A reset time that drifts by a few seconds between reads is the same window.
+function sameReset(a, b) {
+  if (a == null || b == null) return (a ?? null) === (b ?? null)
+  const d = Math.abs(Date.parse(a) - Date.parse(b))
+  return Number.isFinite(d) ? d <= 120_000 : a === b
+}
+
 function median(xs) {
   const s = [...xs].sort((a, b) => a - b)
   const n = s.length
@@ -604,7 +611,7 @@ export function createAdapter(account, ctx = {}) {
       if (ws.length !== lastReading.size) return true
       return ws.some(w => {
         const prev = lastReading.get(w.id)
-        return !prev || Math.abs(w.used_pp - prev.used_pp) > 1e-9 || (prev.resets_at ?? null) !== (w.resets_at ?? null)
+        return !prev || Math.abs(w.used_pp - prev.used_pp) > 1e-9 || !sameReset(prev.resets_at, w.resets_at)
       })
     }
     let wanted = reads
