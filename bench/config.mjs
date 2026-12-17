@@ -70,6 +70,15 @@ function checkLimits(acct, where, problems) {
   if (!int(m.every_units, 1, 1000)) bad('meter.every_units', 'a whole number, 1 or more')
   if (!num(m.settle_seconds, 0, 600)) bad('meter.settle_seconds', 'a number from 0 to 600')
   if (!num(m.final_wait_seconds, 0, 3600)) bad('meter.final_wait_seconds', 'a number from 0 to 3600')
+  // Optional keys that only some adapters read. A wrong value must not pass in silence.
+  const opt = (key, ok, rule) => {
+    if (m[key] !== undefined && !ok(m[key])) bad(`meter.${key}`, rule)
+  }
+  opt('reads', v => int(v, 1, 15), 'a whole number from 1 to 15')
+  opt('reads_on_change', v => int(v, 1, 15), 'a whole number from 1 to 15')
+  opt('read_gap_seconds', v => num(v, 0, 600), 'a number from 0 to 600')
+  opt('read_timeout_seconds', v => num(v, 1, 600), 'a number from 1 to 600')
+  opt('step_pp', v => num(v, 0.0001, 100), 'a number above 0, up to 100')
   const i = acct.idle ?? {}
   if (!num(i.wait_seconds, 0, 3600)) bad('idle.wait_seconds', 'a number from 0 to 3600')
   if (!int(i.attempts, 1, 100)) bad('idle.attempts', 'a whole number, 1 or more')

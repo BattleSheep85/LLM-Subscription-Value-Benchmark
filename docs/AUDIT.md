@@ -38,6 +38,7 @@ Each item names the direction of the possible error where it is known.
 
 - Resolution differs. Claude Code reports whole percent on every response, and a finer report where the login allows it. The Codex app-server reports whole percent. The step of the Antigravity meter is unknown until a live run. A coarse meter needs more plan allowance for the same precision.
 - Reading cost differs. Claude Code shows its meter on a model response, so a reading costs one very small request. In the live test that request cost about $0.00004 at API prices. The Codex and Antigravity readings use no allowance. The analysis counts every probe request as own usage, so the probe does not bias the figure.
+- The number of reads per reading differs. A Claude Code or Codex reading is one read. An Antigravity reading is one read when it equals the reading before it. When it differs, and for the first reading of a run, the adapter takes three reads and reports the median. The reason is a user report of one-point bounces between reads of that meter. Nobody verified the report. The setting `meter.reads_on_change` of 1 turns the extra reads off.
 - A harness may round the meter in its own way. The estimator does not need the rule. It does assume that the rule stays the same during a run.
 
 ### Tokens and prices
@@ -55,6 +56,19 @@ Each item names the direction of the possible error where it is known.
 - Effort names are not comparable across vendors. "high" on one model is not "high" on another. The site never puts two vendors' effort levels on one scale.
 - Speed tiers and extra agents can change what a harness charges. The Codex adapter asks for the default service tier and turns subagents off. The Claude Code adapter turns off connectors, slash commands and session storage.
 - Harnesses update themselves. Every result records the harness version. A change between weeks may come from the harness and not from the plan.
+
+### The Antigravity adapter
+
+The Antigravity CLI is closed source. The adapter in `bench/adapters/antigravity.mjs` rests on the public changelog of the CLI and on user reports. It differs from the other dedicated adapters in these ways.
+
+- User rule files. The CLI has no documented switch to skip the rule files of the user (for example `~/.gemini/GEMINI.md`). The adapter checks only whether such files exist, and sets the flag `user_rules_present` if they do. Such files add tokens to every unit, so the plan looks smaller. The Claude Code adapter (`--safe-mode`) and the Codex adapter (`project_doc_max_bytes=0`) turn such files off.
+- Saved permission rules. Rules in the settings of the user can still apply. The adapter counts them and sets the flag `user_permission_rules_present`.
+- Tool rights. Read tasks run in the default mode with a rule that denies every command. Edit tasks run in the accept-edits mode with one allowed command, `node --test`. The adapter never uses the Auto mode, because that mode sends some commands to a second agent for review.
+- Token classes. The result has one usage object. The documentation does not say whether thinking tokens are inside the output count, or whether cache reads are inside the input count. The adapter tests each reading against the reported total and keeps one that fits. If none fits, it uses the smallest reading, so no token counts twice. That can make the cost too low. A run flag that starts with `token_arithmetic_` marks a run where the test did not give one clear answer.
+- One model per unit. The result has no split by model, so all tokens go to the model of the cell.
+- Billing proof. Billing is "subscription" only if the login status, the usage output and the active settings all agree, and the AI credit setting shows as off. If the adapter cannot find the credit setting, billing is "unknown" and the run has the flag `ai_credit_setting_unverified`.
+- Accounts. The login is in the keyring of the operating system. So one operating system user holds one Google account, and the adapter refuses `config_dir`.
+- Slash commands. The adapter passes `/config` and `/permissions` as the value of `-p`. The changelog says that these two commands start no agent turn and use no allowance.
 
 ### The generic adapter
 
@@ -85,7 +99,7 @@ The harness uses only the official, unmodified program of each vendor, in a docu
 - Anthropic says of headless use: "the Claude Agent SDK and claude -p still draw from your subscription limits", and the same page says "For now, nothing has changed" (https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan, read 2026-12-17). The words "for now" mean this can change.
 - The Consumer Terms of Anthropic prohibit access "through automated or non-human means, whether through a bot, script, or otherwise". The exception reads: "Except when you are accessing our Services via an Anthropic API Key or where we otherwise explicitly permit it" (https://www.anthropic.com/legal/consumer-terms, read 2026-12-17). The benchmark relies on the documented headless mode as the permitted route. An account owner who reads this differently should not schedule runs.
 - Google: a repository collaborator wrote in issue 2053 of `google-antigravity/antigravity-cli` on 2026-11-30. The advice was to "avoid unattended periodic background polling because each run triggers a live backend quota refresh". The same reply says that GitHub replies cannot change the terms. The research read this issue through a page-extraction tool, not as raw HTML.
-- Nobody read the Antigravity terms page for this project, because the build environment did not open that host. So each account has an `unattended` switch, and the example configuration sets it to `false` for the Antigravity account. The harness also reads that meter as few times as the method allows.
+- Nobody read the Antigravity terms page for this project, because the build environment did not open that host. So each account has an `unattended` switch, and the example configuration sets it to `false` for the Antigravity account. The adapter also keeps the number of meter reads low: one read while the meter does not change, three reads when it does.
 - OpenAI: nobody read the terms for this project. The same `unattended` switch applies.
 - xAI: search results report a clause in its consumer terms. The clause limits publication of benchmark results unless the results let others replicate the tests. Nobody read that page first-hand. This repository publishes the code, the tasks and the raw readings, and that is what such a clause asks for.
 
@@ -102,7 +116,7 @@ The harness uses only the official, unmodified program of each vendor, in a docu
 
 1. Run `node --test "tests/*.test.mjs"`. The statistics tests build meters whose true rate is known and check that the bounds contain it.
 2. Run `node bench/cli.mjs validate`. It checks every published result file, the price table and the plan table.
-3. Rebuild the site from the raw result files and compare it with the published site. The site holds no number that is not computed from `results/`, `data/pricing.json` and `data/plans.json`.
+3. Rebuild the site from the raw result files and compare it with the published site. The site holds no number that is not computed from `data/results/`, `data/pricing.json` and `data/plans.json`.
 4. Read the header of each file in `bench/adapters/`. Compare the flags and settings between vendors.
 5. Read the raw events of a result file. Each unit has its token counts per model, and each reading has the displayed meter values. Recompute a figure by hand with the formulas in `docs/METHODOLOGY.md`.
 6. Run the benchmark on your own account and submit the result. A second submitter is the strongest check there is.

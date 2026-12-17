@@ -1,0 +1,802 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import {
+  createAdapter,
+  parseVersion,
+  compareVersions,
+  mapBucket,
+  bucketsFromUsage,
+  windowsFromBuckets,
+  combineReads,
+  normalizeUsage,
+  inspectConfig,
+  countAllowRules,
+  agyErrorFrom,
+  parseOutputJson,
+  MIN_VERSION,
+} from '../bench/adapters/antigravity.mjs'
+import { runAccount, unitEvent } from '../bench/runner.mjs'
+import { normalizeConfig } from '../bench/config.mjs'
+import { validateResult, findPrivateData, SCHEMA_VERSION, PROTOCOL_VERSION } from '../shared/schema.mjs'
+import { validateUsage } from '../shared/cost.mjs'
+import { fakeClock } from './fakes/sim-adapter.mjs'
+
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes', 'fake-agy.mjs')
+const CELL = { model: 'gemini-4-carbon', effort: 'high' }
+
+async function setup({ scenario = '', version = '1.5.32', extraEnv = {}, account = {}, meter = {} } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agy-test-'))
+  const home = path.join(root, 'home')
+  const scratch = path.join(root, 'scratch')
+  const work = path.join(root, 'work')
+  const state = path.join(root, 'state')
+  await mkdir(home, { recursive: true })
+  await mkdir(scratch, { recursive: true })
+  await mkdir(work, { recursive: true })
+  const logFile = path.join(root, 'calls.jsonl')
+  const env = { ...process.env, FAKE_AGY_SCENARIO: scenario, FAKE_AGY_VERSION: version, FAKE_AGY_LOG: logFile, FAKE_AGY_STATE: state, ...extraEnv }
+  const acct = {
+    id: 'agy-a',
+    adapter: 'antigravity',
+    plan: 'google/test',
+    command: ['node', FAKE],
+    cells: [CELL],
+    meter: { read_gap_seconds: 0, ...meter },
+    ...account,
+  }
+  const adapter = createAdapter(acct, { env, scratchDir: scratch, homeDir: home })
+  const calls = async () => {
+    try {
+      return (await readFile(logFile, 'utf8')).split('\n').filter(Boolean).map(l => JSON.parse(l))
+    } catch {
+      return []
+    }
+  }
+  const cleanup = () => rm(root, { recursive: true, force: true })
+  return { adapter, home, scratch, work, calls, cleanup, root, acct, env }
+}
+
+/** Wrap adapter outputs in a minimal result file and validate it. */
+function validateEvents(parts) {
+  let seq = 0
+  const at = '2026-12-17T10:00:00Z'
+  const events = []
+  for (const p of parts) {
+    if (p.kind === 'meter') {
+      const e = { seq: seq++, type: 'meter', at, windows: p.m.windows, source: p.m.source }
+      if (p.m.free) e.free = true
+      if (p.m.note) e.note = p.m.note
+      events.push(e)
+    } else {
+      events.push({ seq: seq++, ...unitEvent(at, 'suite', p.cell ?? CELL, 'explain', p.r, null) })
+    }
+  }
+  const result = {
+    schema_version: SCHEMA_VERSION,
+    protocol_version: PROTOCOL_VERSION,
+    run_id: 'test-run-agy',
+    kind: 'manual',
+    status: 'partial',
+    submitter: 'tester',
+    account: { id: 'agy-a', plan: 'google/test', vendor: 'google' },
+    harness: { adapter: 'antigravity', surface: 'cli', version: '1.5.32', os: process.platform, bench_version: '0.0.0' },
+    started_at: at,
+    finished_at: at,
+    events,
+    flags: [],
+  }
+  return validateResult(result)
+}
+
+// ---------------------------------------------------------------------------------------
+// Pure helpers
+
+test('version parsing and the minimum version', () => {
+  assert.equal(parseVersion('agy 1.5.32\n'), '1.5.32')
+  assert.equal(parseVersion('Antigravity CLI version 1.10.2 (abc)'), '1.10.2')
+  assert.equal(parseVersion('no version'), null)
+  assert.equal(compareVersions('1.5.27', MIN_VERSION), -1)
+  assert.equal(compareVersions('1.5.28', MIN_VERSION), 0)
+  assert.equal(compareVersions('1.10.0', '1.5.32'), 1)
+})
+
+test('bucket ids map to neutral ids; own-model weekly is primary; others are scoped or kept', () => {
+  assert.deepEqual(mapBucket('gemini-5h'), { id: 'session', kind: 'session' })
+  assert.deepEqual(mapBucket('gemini-weekly'), { id: 'weekly', kind: 'weekly', primary: true })
+  assert.deepEqual(mapBucket('3p-5h'), { id: 'session:3p', kind: 'session', scope: '3p' })
+  assert.deepEqual(mapBucket('3p-weekly'), { id: 'weekly:3p', kind: 'weekly', scope: '3p' })
+  assert.deepEqual(mapBucket('gemini-argon-wtu-weekly'), { id: 'weekly:gemini-argon-wtu', kind: 'weekly', scope: 'gemini-argon-wtu' })
+  // No suffix: the window field decides. No window either: kept under a generic id.
+  assert.deepEqual(mapBucket('flash-pool', 'weekly'), { id: 'weekly:flash-pool', kind: 'weekly', scope: 'flash-pool' })
+  assert.deepEqual(mapBucket('mystery-pool'), { id: 'other:mystery-pool', kind: 'other', scope: 'mystery-pool' })
+})
+
+test('usage parsing does not depend on the nesting: groups, a quota map and camelCase', () => {
+  const nested = {
+    status: 'SUCCESS',
+    command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.92, reset_time: '2026-12-05T11:36:33Z' }] }] } },
+  }
+  const a = bucketsFromUsage(nested)
+  assert.equal(a.status, 'SUCCESS')
+  assert.deepEqual(a.buckets, [{ vendorId: 'gemini-weekly', window: 'weekly', fraction: 0.92, amount: null, resetsAt: '2026-12-05T11:36:33Z', disabled: false }])
+  const flat = { quota: { 'gemini-weekly': { remaining_fraction: 0.9378, reset_time: '2026-12-20T00:00:00Z', reset_in_seconds: 560580 } } }
+  assert.equal(bucketsFromUsage(flat).buckets[0].vendorId, 'gemini-weekly')
+  const camel = { buckets: [{ id: 'gemini-5h', remainingFraction: 0.5, resetTime: '2026-12-17T15:00:00Z' }] }
+  assert.equal(bucketsFromUsage(camel).buckets[0].fraction, 0.5)
+})
+
+test('windows: remaining becomes used, an epoch reset is dropped, count buckets are set apart', () => {
+  const { buckets } = bucketsFromUsage({
+    groups: [
+      { buckets: [{ id: 'gemini-5h', remaining_fraction: 0.996936, reset_time: '2026-12-17T15:00:00Z' }, { id: 'gemini-weekly', remaining_fraction: 0.999234 }] },
+      { buckets: [{ id: '3p-5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }, { id: 'img-count', remaining_amount: '40' }] },
+    ],
+  })
+  const { windows, countOnly } = windowsFromBuckets(buckets, 1)
+  assert.deepEqual(countOnly, ['img-count'])
+  const s = windows.find(w => w.id === 'session')
+  assert.equal(s.used_pp, 0.3064)
+  assert.equal(s.step_pp, 1)
+  assert.equal(s.resets_at, '2026-12-17T15:00:00Z')
+  assert.equal(windows.find(w => w.id === 'weekly').used_pp, 0.0766)
+  const p3 = windows.find(w => w.id === 'session:3p')
+  assert.equal(p3.used_pp, 0)
+  assert.equal(p3.resets_at, undefined)
+})
+
+test('combineReads: median and spread; a reset that moves and a missing window are noted', () => {
+  const w = (id, used, resets = '2026-12-17T15:00:00Z') => ({ id, kind: 'session', used_pp: used, step_pp: 1, resets_at: resets })
+  const { windows, notes } = combineReads([[w('session', 10)], [w('session', 11)], [w('session', 10.2)]])
+  assert.equal(windows[0].used_pp, 10.2)
+  assert.equal(windows[0].spread_pp, 1)
+  assert.deepEqual(notes, [])
+  // Non-monotonic: a reading that goes back down does not pull the median with it.
+  const b = combineReads([[w('session', 30)], [w('session', 29)], [w('session', 30)]])
+  assert.equal(b.windows[0].used_pp, 30)
+  assert.equal(b.windows[0].spread_pp, 1)
+  // Even count: mean of the middle two.
+  assert.equal(combineReads([[w('session', 1)], [w('session', 2)]]).windows[0].used_pp, 1.5)
+  const c = combineReads([[w('session', 5, '2026-12-17T15:00:00Z'), w('weekly', 2)], [w('session', 5, '2026-12-17T18:00:00Z')]])
+  assert.match(c.notes.join(' '), /reset time changed between reads: session/)
+  assert.match(c.notes.join(' '), /missing in some reads: weekly/)
+})
+
+test('token mapping: the docs example fits "both inside"; the SDK convention fits "thinking outside"', () => {
+  const docs = normalizeUsage({ input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
+  assert.equal(docs.check, 'fits')
+  assert.deepEqual(docs.reading, { thinking: 'inside', cache: 'inside' })
+  assert.deepEqual(
+    { input: docs.usage.input, cache_read: docs.usage.cache_read, output: docs.usage.output, reasoning: docs.usage.reasoning },
+    { input: 2302, cache_read: 8113, output: 657, reasoning: 616 },
+  )
+  // Same work reported with thinking apart from output: total = input + output + thinking.
+  const sdk = normalizeUsage({ input_tokens: 10415, output_tokens: 41, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
+  assert.equal(sdk.check, 'fits')
+  assert.deepEqual(sdk.reading, { thinking: 'outside', cache: 'inside' })
+  assert.deepEqual(sdk.usage, docs.usage)
+  // Same work reported with cache reads apart from input.
+  const apart = normalizeUsage({ input_tokens: 2302, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
+  assert.equal(apart.check, 'fits')
+  assert.deepEqual(apart.reading, { thinking: 'inside', cache: 'outside' })
+  assert.deepEqual(apart.usage, docs.usage)
+  for (const r of [docs, sdk, apart]) assert.deepEqual(validateUsage(r.usage), [])
+})
+
+test('token mapping: no fit, no total and two different fits are flagged and never double count', () => {
+  const bad = normalizeUsage({ input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 99999 })
+  assert.equal(bad.check, 'mismatch')
+  assert.equal(bad.usage.input + bad.usage.cache_read + bad.usage.output, 11072)
+  const none = normalizeUsage({ input_tokens: 10415, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113 })
+  assert.equal(none.check, 'unchecked')
+  assert.equal(none.usage.output, 657)
+  const amb = normalizeUsage({ input_tokens: 1000, output_tokens: 300, thinking_tokens: 200, cache_read_tokens: 200, total_tokens: 1500 })
+  assert.equal(amb.check, 'ambiguous')
+  assert.equal(amb.usage.input + amb.usage.cache_read + amb.usage.output, 1500)
+  // A part larger than its container cannot be inside it.
+  const big = normalizeUsage({ input_tokens: 100, output_tokens: 10, thinking_tokens: 50, cache_read_tokens: 500 })
+  assert.deepEqual(big.reading, { thinking: 'outside', cache: 'outside' })
+  assert.equal(big.usage.output, 60)
+  assert.equal(big.usage.input, 100)
+  // Zero parts: every reading gives the same numbers.
+  const plain = normalizeUsage({ input_tokens: 100, output_tokens: 10, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 110 })
+  assert.equal(plain.check, 'fits')
+  // No thinking field: reasoning stays unknown.
+  assert.equal(normalizeUsage({ input_tokens: 5, output_tokens: 5, total_tokens: 10 }).usage.reasoning, null)
+  for (const r of [bad, none, amb, big, plain]) assert.deepEqual(validateUsage(r.usage), [])
+})
+
+test('settings snapshots: only the credit setting, the provider and an allow count are read', () => {
+  assert.deepEqual(inspectConfig({ settings: { UseG1Credits: false, account: { email: 'x@y.com' } } }), { credits: false, provider: null, providerSeen: false })
+  assert.equal(inspectConfig({ settings: { use_ai_credits: true } }).credits, true)
+  assert.equal(inspectConfig({ rows: [{ name: 'Use AI Credits', value: 'off' }] }).credits, false)
+  assert.equal(inspectConfig({ rows: [{ name: 'Enable AI credit overages', value: 'on' }] }).credits, true)
+  // On anywhere wins over off elsewhere.
+  assert.equal(inspectConfig({ a: { UseG1Credits: true }, b: { use_ai_credits: false } }).credits, true)
+  assert.equal(inspectConfig({ theme: 'dark' }).credits, null)
+  assert.equal(inspectConfig({ modelProvider: 'gemini' }).provider, 'gemini')
+  assert.equal(countAllowRules({ permissions: { allow: ['command(ls)'], deny: [] } }), 1)
+  assert.equal(countAllowRules({ x: 1 }), null)
+})
+
+test('AGY_ERROR lines are reduced and scrubbed; output JSON is found in noisy text', () => {
+  const e = agyErrorFrom('warn\nAGY_ERROR: {"status":"UNAVAILABLE","code":503,"message":"overloaded for a@b.com"}\n')
+  assert.match(e, /UNAVAILABLE 503/)
+  assert.ok(!e.includes('a@b.com'))
+  assert.equal(agyErrorFrom('nothing here'), null)
+  assert.deepEqual(parseOutputJson('Loading…\n{"a":1}\n'), { a: 1 })
+  assert.deepEqual(parseOutputJson('{\n  "a": 2\n}\n'), { a: 2 })
+  assert.equal(parseOutputJson('quota info unavailable'), null)
+})
+
+// ---------------------------------------------------------------------------------------
+// probe
+
+test('probe: signed-in plan login with credits off is the subscription; nothing private is returned', async () => {
+  const t = await setup({ extraEnv: { GEMINI_API_KEY: 'AIzaSyFAKEFAKEFAKEFAKEFAKEFAKE', AGY_ADC_AUTH: 'true' } })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true, p.problems.join('; '))
+    assert.equal(p.version, '1.5.32')
+    assert.equal(p.billing, 'subscription')
+    assert.equal(p.info.ai_credits_setting, 'off')
+    assert.equal(p.info.model_provider, 'default')
+    assert.equal(p.info.login, 'signed_in')
+    assert.deepEqual(p.info.meter_windows, ['session', 'weekly', 'session:3p', 'weekly:3p'])
+    assert.equal(p.info.env_removed, 2)
+    const text = JSON.stringify(p)
+    assert.ok(!text.includes('person@example.com'))
+    assert.ok(!text.includes('/home/someone'))
+    const calls = await t.calls()
+    assert.ok(calls.every(c => !c.env.GEMINI_API_KEY && !c.env.AGY_ADC_AUTH), 'API key and ADC variables are removed')
+    // The documented form for the read-only slash commands; no prompt goes on argv.
+    assert.ok(calls.some(c => c.argv.join(' ') === '-p /config --output-format json'))
+    assert.ok(calls.some(c => c.argv.join(' ') === 'usage --json'))
+    assert.deepEqual(t.adapter.flags, [])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: credits on, credits not shown, and modelProvider gemini fail closed', async () => {
+  let t = await setup({ scenario: 'credits_on' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.notEqual(p.billing, 'subscription')
+    assert.match(p.problems.join(' '), /AI credit overage is on/)
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ scenario: 'credits_missing' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true)
+    assert.equal(p.billing, 'unknown')
+    assert.equal(p.info.ai_credits_setting, 'unknown')
+    assert.ok(t.adapter.flags.includes('ai_credit_setting_unverified'))
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ scenario: 'credits_rows' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.billing, 'subscription')
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ scenario: 'provider_gemini' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.equal(p.billing, 'api_key')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: logged out, API-key usage exit 2, an old version and config_dir fail closed', async () => {
+  let t = await setup({ scenario: 'logged_out' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.equal(p.billing, 'unknown')
+    assert.match(p.problems[0], /not signed in/)
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ scenario: 'api_key_usage' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.equal(p.billing, 'api_key')
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ version: '1.5.27' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.match(p.problems[0], /older than 1\.5\.28/)
+    assert.equal((await t.calls()).length, 1, 'nothing else runs on an old version')
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ account: { config_dir: '/tmp/somewhere' } })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.match(p.problems[0], /config_dir is not supported/)
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ account: { command: ['node', path.join(os.tmpdir(), 'no-such-agy-fake.mjs')] } })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.equal(p.version, null)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: an API key kept on purpose is reported as api_key; a newer version is noted', async () => {
+  let t = await setup({ extraEnv: { GEMINI_API_KEY: 'x' }, account: { scrub_env: false } })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, false)
+    assert.equal(p.billing, 'api_key')
+    assert.equal(t.adapter.envScrubbed, false)
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ version: '1.6.0' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true)
+    assert.match(p.info.note, /newer than the newest version checked/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: user rule files and saved allow rules are counted and flagged, not read', async () => {
+  const t = await setup({ scenario: 'allow_rules' })
+  try {
+    await mkdir(path.join(t.home, '.gemini', 'config'), { recursive: true })
+    await writeFile(path.join(t.home, '.gemini', 'GEMINI.md'), 'secret rule text')
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true)
+    assert.equal(p.info.user_rule_files, 1)
+    assert.equal(p.info.user_allow_rules, 2)
+    assert.ok(t.adapter.flags.includes('user_rules_present'))
+    assert.ok(t.adapter.flags.includes('user_permission_rules_present'))
+    assert.ok(!JSON.stringify(p).includes('secret rule text'))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------------------
+// readMeter
+
+test('readMeter: three free reads, median and spread, neutral ids, valid against the schema', async () => {
+  const t = await setup({ extraEnv: { FAKE_AGY_5H: '0.90,0.89,0.905' } })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, true, m.error)
+    assert.equal(m.free, true)
+    assert.equal(m.source, 'agy_usage_json')
+    assert.equal(m.probeUnit, undefined)
+    const s = m.windows.find(w => w.id === 'session')
+    assert.equal(s.used_pp, 10)
+    assert.equal(s.spread_pp, 1.5)
+    assert.equal(s.step_pp, 1)
+    const wk = m.windows.find(w => w.id === 'weekly')
+    assert.equal(wk.primary, true)
+    assert.equal(wk.spread_pp, 0)
+    assert.equal(m.windows.find(w => w.id === 'weekly:3p').scope, '3p')
+    assert.match(m.note, /median of 3 reads/)
+    assert.equal((await t.calls()).filter(c => c.argv[0] === 'usage').length, 3)
+    assert.deepEqual(validateEvents([{ kind: 'meter', m }]), [])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: non-monotonic single reads do not move the median', async () => {
+  const t = await setup({ scenario: 'bounce' })
+  try {
+    const a = await t.adapter.readMeter()
+    const b = await t.adapter.readMeter()
+    const sa = a.windows.find(w => w.id === 'session')
+    const sb = b.windows.find(w => w.id === 'session')
+    assert.equal(sa.used_pp, 10)
+    assert.equal(sb.used_pp, 10)
+    assert.equal(sa.spread_pp, 1)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: a quiet meter costs one read after the first reading of a run', async () => {
+  const t = await setup({})
+  try {
+    const usageCalls = async () => (await t.calls()).filter(c => c.argv[0] === 'usage').length
+    const a = await t.adapter.readMeter()
+    assert.equal(await usageCalls(), 3)
+    assert.match(a.note, /median of 3 reads/)
+    const b = await t.adapter.readMeter()
+    const c = await t.adapter.readMeter()
+    assert.equal(await usageCalls(), 5)
+    assert.equal(b.note, undefined)
+    assert.equal(c.windows.find(w => w.id === 'session').used_pp, 10)
+    assert.equal(c.windows.find(w => w.id === 'session').spread_pp, 0)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: a changed read is read again; a bounce is rejected and a real step is kept', async () => {
+  // Reads 1 to 3 are the first reading. Read 4 bounces up one point, reads 5 and 6 do not.
+  let t = await setup({ extraEnv: { FAKE_AGY_5H: '0.90,0.90,0.90,0.89,0.90,0.90' } })
+  try {
+    await t.adapter.readMeter()
+    const b = await t.adapter.readMeter()
+    const s = b.windows.find(w => w.id === 'session')
+    assert.equal(s.used_pp, 10)
+    assert.equal(s.spread_pp, 1)
+    assert.match(b.note, /median of 3 reads/)
+    assert.equal((await t.calls()).filter(c => c.argv[0] === 'usage').length, 6)
+  } finally {
+    await t.cleanup()
+  }
+  // The same, but the meter really stepped by two points.
+  t = await setup({ extraEnv: { FAKE_AGY_5H: '0.90,0.90,0.90,0.88,0.88,0.88' } })
+  try {
+    await t.adapter.readMeter()
+    const b = await t.adapter.readMeter()
+    const s = b.windows.find(w => w.id === 'session')
+    assert.equal(s.used_pp, 12)
+    assert.equal(s.spread_pp, 0)
+  } finally {
+    await t.cleanup()
+  }
+  // reads_on_change 1 turns the extra reads off: every reading is one read.
+  t = await setup({ meter: { reads_on_change: 1 }, extraEnv: { FAKE_AGY_5H: '0.90,0.89' } })
+  try {
+    const a = await t.adapter.readMeter()
+    const b = await t.adapter.readMeter()
+    assert.equal(a.windows.find(w => w.id === 'session').used_pp, 10)
+    assert.equal(b.windows.find(w => w.id === 'session').used_pp, 11)
+    assert.equal((await t.calls()).filter(c => c.argv[0] === 'usage').length, 2)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: reads count, step and gap come from the account', async () => {
+  const slept = []
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agy-test-'))
+  try {
+    const env = { ...process.env, FAKE_AGY_STATE: path.join(root, 'state'), FAKE_AGY_SCENARIO: '' }
+    const adapter = createAdapter(
+      { id: 'agy-b', adapter: 'antigravity', plan: 'google/test', command: ['node', FAKE], meter: { reads: 5, read_gap_seconds: 3, step_pp: 0.01 } },
+      { env, scratchDir: root, homeDir: root, sleep: async ms => slept.push(ms) },
+    )
+    const m = await adapter.readMeter()
+    assert.equal(m.ok, true)
+    assert.deepEqual(slept, [3000, 3000, 3000, 3000])
+    assert.ok(m.windows.every(w => w.step_pp === 0.01))
+    assert.match(m.note, /median of 5 reads/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('readMeter: unknown buckets are kept, count buckets are named, epoch resets dropped, flat shape works', async () => {
+  let t = await setup({ scenario: 'unknown_bucket,count_bucket,epoch_reset' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, true)
+    const ids = m.windows.map(w => w.id)
+    assert.ok(ids.includes('weekly:gemini-argon-wtu'))
+    assert.ok(ids.includes('other:mystery-pool'))
+    assert.equal(m.windows.find(w => w.id === 'session:3p').resets_at, undefined)
+    assert.match(m.note, /count buckets not converted: image-daily-count/)
+    assert.deepEqual(validateEvents([{ kind: 'meter', m }]), [])
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ scenario: 'flat_quota' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, true)
+    assert.deepEqual(m.windows.map(w => w.id), ['session', 'weekly', 'session:3p', 'weekly:3p'])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: a window that rolls between reads is noted; failed reads are counted', async () => {
+  let t = await setup({ scenario: 'reset_rolls' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.match(m.note, /reset time changed between reads: session/)
+  } finally {
+    await t.cleanup()
+  }
+  t = await setup({ scenario: 'usage_flaky' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, true)
+    assert.match(m.note, /median of 2 reads/)
+    assert.match(m.note, /1 of 3 reads failed/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: failures report not ok; exit code 2 reports api_key after one try', async () => {
+  for (const scenario of ['usage_bad', 'usage_status_error']) {
+    const t = await setup({ scenario })
+    try {
+      const m = await t.adapter.readMeter()
+      assert.equal(m.ok, false, scenario)
+      assert.ok(m.error, scenario)
+      assert.equal(m.billing, undefined)
+    } finally {
+      await t.cleanup()
+    }
+  }
+  const t = await setup({ scenario: 'api_key_usage' })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, false)
+    assert.equal(m.billing, 'api_key')
+    assert.equal((await t.calls()).filter(c => c.argv[0] === 'usage').length, 1)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: output that lingers after the JSON is still read within the time limit', async () => {
+  const t = await setup({ scenario: 'usage_linger', meter: { reads: 1, read_timeout_seconds: 1.5 } })
+  try {
+    const m = await t.adapter.readMeter()
+    assert.equal(m.ok, true, m.error)
+    assert.equal(m.windows.find(w => w.id === 'session').used_pp, 10)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('readMeter: a falling AI credit figure is reported as overage; credits off gives false', async () => {
+  const t = await setup({ scenario: 'credits_balance' })
+  try {
+    await t.adapter.probe()
+    const a = await t.adapter.readMeter()
+    assert.equal(a.overage, false)
+    await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    const b = await t.adapter.readMeter()
+    assert.equal(b.overage, true)
+    assert.match(b.note, /AI credit figure fell/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------------------
+// runUnit
+
+test('runUnit: prompt on stdin, pinned flags, read-only rights, usage mapped, valid unit', async () => {
+  const t = await setup()
+  try {
+    await t.adapter.probe()
+    const prompt = 'Explain the pricing module. Use "quotes" & %PATH% safely.'
+    const r = await t.adapter.runUnit({ prompt, profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, true, r.error)
+    assert.equal(r.billing, 'subscription')
+    assert.equal(r.overage, false)
+    assert.equal(r.turns, 4)
+    assert.equal(r.token_check, 'fits')
+    assert.deepEqual(r.usage_by_model, { 'gemini-4-carbon': { input: 2302, cache_read: 8113, cache_write_5m: 0, cache_write_1h: 0, output: 657, reasoning: 616, requests: null, max_prompt_tokens: null } })
+    const call = (await t.calls()).find(c => c.stdin != null)
+    assert.equal(call.stdin, prompt)
+    assert.ok(!call.argv.some(a => a.includes('Explain')), 'the prompt is not an argument')
+    assert.equal(call.argv[call.argv.length - 1], '--print')
+    const flagVal = f => call.argv[call.argv.indexOf(f) + 1]
+    assert.equal(flagVal('--model'), 'gemini-4-carbon')
+    assert.equal(flagVal('--effort'), 'high')
+    assert.equal(flagVal('--mode'), 'default')
+    assert.equal(flagVal('--output-format'), 'json')
+    assert.ok(call.argv.includes('--disable-slash-commands'))
+    assert.ok(!call.argv.includes('--print-timeout'))
+    assert.ok(!call.argv.includes('--agent'))
+    assert.deepEqual(call.settings.permissions, { allow: [], deny: ['command(*)'] })
+    assert.equal(call.settings.UseG1Credits, false)
+    assert.equal(path.resolve(call.cwd), path.resolve(t.work))
+    assert.deepEqual(validateEvents([{ kind: 'unit', r }]), [])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('runUnit: edit tasks get accept-edits and only the test command; print_timeout is passed when set', async () => {
+  const t = await setup({ account: { print_timeout: '14m' } })
+  try {
+    const r = await t.adapter.runUnit({ prompt: 'fix it', profile: 'edit', cell: { model: 'gemini-4-neon', effort: null }, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(r.ok, true, r.error)
+    assert.equal(r.billing, 'unknown', 'no probe yet: billing is not assumed')
+    assert.equal(r.overage, null)
+    const call = (await t.calls()).find(c => c.stdin != null)
+    assert.equal(call.argv[call.argv.indexOf('--mode') + 1], 'accept-edits')
+    assert.ok(!call.argv.includes('--effort'))
+    assert.equal(call.argv[call.argv.indexOf('--print-timeout') + 1], '14m')
+    assert.deepEqual(call.settings.permissions, { allow: ['command(node --test)'], deny: [] })
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('runUnit: both token conventions give the same normalized usage; odd arithmetic flags the run', async () => {
+  const results = {}
+  for (const scenario of ['tokens_outside', 'tokens_cache_outside', 'tokens_mismatch', 'tokens_ambiguous', 'tokens_no_total']) {
+    const t = await setup({ scenario })
+    try {
+      const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+      assert.equal(r.ok, true, `${scenario}: ${r.error}`)
+      assert.deepEqual(validateEvents([{ kind: 'unit', r }]), [], scenario)
+      results[scenario] = { r, flags: [...t.adapter.flags] }
+    } finally {
+      await t.cleanup()
+    }
+  }
+  const u = s => results[s].r.usage_by_model['gemini-4-carbon']
+  assert.deepEqual(u('tokens_outside'), u('tokens_cache_outside'))
+  assert.equal(results.tokens_outside.r.token_check, 'fits')
+  assert.deepEqual(results.tokens_outside.flags, [])
+  assert.equal(results.tokens_mismatch.r.token_check, 'mismatch')
+  assert.deepEqual(results.tokens_mismatch.flags, ['token_arithmetic_mismatch'])
+  assert.deepEqual(results.tokens_ambiguous.flags, ['token_arithmetic_ambiguous'])
+  assert.deepEqual(results.tokens_no_total.flags, ['token_arithmetic_unchecked'])
+})
+
+test('runUnit: failures are reported with scrubbed text; limits are recognised', async () => {
+  const cases = {
+    exit3: /exit 3: UNAVAILABLE 503/,
+    status_error: /harness reported status ERROR: model request failed/,
+    finished_timeout: /turn ended early: print_timeout/,
+    zero_usage: /zero tokens/,
+    no_usage: /no usage object/,
+    crash: /exit 1/,
+    limit: /RESOURCE_EXHAUSTED/,
+  }
+  for (const [scenario, re] of Object.entries(cases)) {
+    const t = await setup({ scenario })
+    try {
+      const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+      assert.equal(r.ok, false, scenario)
+      assert.match(r.error, re, scenario)
+      assert.equal(r.limited, scenario === 'limit', scenario)
+      assert.deepEqual(findPrivateData(r), [], scenario)
+      assert.deepEqual(validateEvents([{ kind: 'unit', r }]), [], scenario)
+    } finally {
+      await t.cleanup()
+    }
+  }
+})
+
+test('runUnit: a model named in the result is used; unsafe names are refused without running', async () => {
+  const t = await setup({ scenario: 'reported_model' })
+  try {
+    const r = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    assert.deepEqual(Object.keys(r.usage_by_model), ['gemini-4-carbon-high'])
+    const before = (await t.calls()).length
+    const bad = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: { model: 'a b', effort: null }, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(bad.ok, false)
+    const bad2 = await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: { model: 'm', effort: '%x%' }, cwd: t.work, timeoutMs: 30_000 })
+    assert.equal(bad2.ok, false)
+    assert.equal((await t.calls()).length, before)
+    assert.deepEqual(validateEvents([{ kind: 'unit', r: bad }]), [])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------------------
+// localActivity
+
+test('localActivity sees other conversations and ignores the adapter own', async () => {
+  const t = await setup()
+  try {
+    const dir = path.join(t.home, '.gemini', 'antigravity-cli', 'conversations')
+    await mkdir(dir, { recursive: true })
+    assert.deepEqual(await t.adapter.localActivity(10), { active: false, minutes_since_last: null })
+    const old = path.join(dir, 'conv-old.pb')
+    await writeFile(old, 'x')
+    const past = new Date(Date.now() - 60 * 60_000)
+    await utimes(old, past, past)
+    let a = await t.adapter.localActivity(10)
+    assert.equal(a.active, false)
+    assert.equal(a.minutes_since_last, 60)
+    // A conversation this adapter started (conversation_id conv-1 from the fake) is skipped.
+    await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
+    await writeFile(path.join(dir, 'conv-1.pb'), 'x')
+    a = await t.adapter.localActivity(10)
+    assert.equal(a.active, false)
+    await writeFile(path.join(dir, 'someone-else.pb'), 'x')
+    a = await t.adapter.localActivity(10)
+    assert.equal(a.active, true)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------------------
+// Whole run
+
+test('a full run with the fake harness produces a valid, private-data-free result', async () => {
+  const t = await setup({ scenario: 'bounce,tokens_outside' })
+  try {
+    const { config, problems } = normalizeConfig({
+      submitter: 'tester',
+      accounts: [
+        {
+          id: 'agy-a',
+          adapter: 'antigravity',
+          plan: 'google/test',
+          cells: [CELL],
+          filler: 'none',
+          budget: { max_pp: { session: 100, weekly: 100, other: 100 } },
+          meter: { read_gap_seconds: 0 },
+        },
+      ],
+    })
+    assert.deepEqual(problems, [])
+    const clock = fakeClock()
+    const workload = {
+      SUITE: ['explain', 'bugfix', 'feature'],
+      getTask: id => ({ id, prompt: `do ${id}`, profile: id === 'explain' ? 'read' : 'edit' }),
+      prepareFixture: async (id, dir) => {
+        await mkdir(dir, { recursive: true })
+        return { dir, before: {} }
+      },
+      checkTask: async () => ({ task_ok: true, reason: null }),
+    }
+    const result = await runAccount(config.accounts[0], {
+      adapter: t.adapter,
+      pricing: { schema_version: 1, currency: 'USD', unit: 'per_million_tokens', models: [] },
+      submitter: 'tester',
+      benchVersion: '0.0.0+test',
+      kind: 'manual',
+      workRoot: path.join(t.root, 'runs'),
+      sleep: clock.sleep,
+      now: clock.now,
+      workload,
+      processNames: () => [],
+    })
+    assert.deepEqual(validateResult(result), [])
+    assert.equal(result.status, 'ok', result.status_detail)
+    assert.equal(result.harness.version, '1.5.32')
+    assert.equal(result.harness.adapter, 'antigravity')
+    assert.equal(result.account.vendor, 'google')
+    const units = result.events.filter(e => e.type === 'unit')
+    assert.equal(units.length, 3)
+    assert.ok(units.every(u => u.billing === 'subscription' && u.overage === false))
+    const meters = result.events.filter(e => e.type === 'meter')
+    assert.ok(meters.every(m => m.free === true))
+    // The bounce scenario passes the idle check: the median does not move without work.
+    assert.equal(result.idle_check.moved, false)
+    const first = meters[0].windows.find(w => w.id === 'session').used_pp
+    const last = meters[meters.length - 1].windows.find(w => w.id === 'session').used_pp
+    assert.equal(Math.round((last - first) * 1000) / 1000, 9)
+    const text = JSON.stringify(result)
+    for (const secret of ['person@example.com', '/home/someone', t.home]) assert.ok(!text.includes(secret), secret)
+  } finally {
+    await t.cleanup()
+  }
+})

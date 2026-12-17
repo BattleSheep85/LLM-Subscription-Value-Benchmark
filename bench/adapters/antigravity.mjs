@@ -1,0 +1,751 @@
+// Adapter: Antigravity command line (`agy`), on a Google account login with a Google AI plan.
+//
+// Gemini CLI stopped serving Google AI Pro and Ultra accounts on 2026-06-18. Those plans use
+// this command line. The program is closed source. Every fact below comes from its public
+// changelog (google-antigravity/antigravity-cli, checked at 1.5.32) unless it is marked as
+// unverified. Unverified facts are detected and reported, never assumed.
+//
+// Vendor-specific choices made here (each one belongs in docs/AUDIT.md as well):
+//
+//   Harness version   `agy --version` is recorded. Versions older than 1.5.28 are refused:
+//                     `agy usage` exists from 1.5.22, `agy login --status` and the rule that
+//                     JSON leaves out a missing remaining value (instead of printing 0) from
+//                     1.5.28, and before 1.5.24 print mode could resume unrelated interrupted
+//                     conversations in the background and spend quota on them. A version
+//                     newer than 1.5.32 (the newest the research checked) is used and noted.
+//   Meter source      `agy usage --json`. The changelog says it reads quota "without starting
+//                     a conversation" and without spending quota, so every reading is free.
+//                     A Google collaborator advised against frequent polling of this
+//                     meter, because each read makes the server refresh the quota (issue
+//                     2053 of the CLI repository). Users also report readings that bounce by
+//                     about one point and are not always monotonic (not verified). The
+//                     adapter balances the two. A reading is one read (meter.reads) when it
+//                     equals the reading before it. When any window differs from the reading
+//                     before it, and for the first reading of a run, the adapter takes more
+//                     reads (up to meter.reads_on_change in all, default 3,
+//                     meter.read_gap_seconds apart, default 2). It reports the median as
+//                     used_pp and the largest minus the smallest read as spread_pp. So one
+//                     bounced read cannot look like a meter step, and a quiet meter costs
+//                     one read. used_pp = (1 - remaining_fraction) * 100.
+//   Meter step        The true display step is not verified: one user reports one-point steps
+//                     with a fixed offset, another reports values far finer than one point.
+//                     step_pp is 1 (the coarser reading, so the analysis is not too sure of
+//                     itself) unless the account sets meter.step_pp after a calibration run.
+//   Meter shape       Only one community sample of the nesting exists (groups[].buckets[]),
+//                     and a model drafted the issue it came from. The parser does not depend
+//                     on any nesting: it takes every object that carries a numeric
+//                     remaining_fraction, wherever it sits, with the bucket id from its `id`
+//                     field or from its key in a map (the status line payload shape).
+//   Windows           Bucket ids are community names: gemini-5h -> "session", gemini-weekly
+//                     -> "weekly" (primary). Other "<group>-5h" / "<group>-weekly" ids, such
+//                     as 3p-5h and 3p-weekly (third-party models), become "session:<group>" /
+//                     "weekly:<group>" with scope <group>. A `window` field is used when the id
+//                     has no suffix. Anything else is kept as "other:<id>". A bucket with only
+//                     a remaining count (remaining_amount) has no known limit, so it cannot be
+//                     converted to points; its id is named in the reading's note instead. A
+//                     reset_time at or before 1970-01-02 (seen at 100 % remaining) is dropped.
+//   Overage           Paid AI-credit overage exists. Its settings were named `UseG1Credits`,
+//                     `use_ai_credits` and, in /config, "Use AI Credits". The probe reads the
+//                     active settings with `agy -p /config --output-format json` (answered
+//                     with no agent turn and no quota, changelog 1.1.12). Billing is
+//                     "subscription" only when that output shows the credit setting off. If
+//                     the setting cannot be found, billing is "unknown" and the run carries
+//                     the flag ai_credit_setting_unverified. Both setting names are also set
+//                     to false in the per-run settings file, which has no proven effect.
+//                     A number under a key that names credits in the usage output is followed
+//                     during the run: a drop is reported as overage (field name unverified).
+//   Slash commands    `/config` and `/permissions` are fixed, documented read-only commands
+//                     and are passed as the value of -p, the documented form. They are not
+//                     sent on stdin, because a slash command the CLI did not recognise there
+//                     would go to the model as a prompt and spend quota.
+//   Billing           "subscription" only when all of these hold: no API key, ADC or gateway
+//                     variable reaches the program, `agy login --status` exits 0, `agy usage`
+//                     returns at least one bucket (under a Gemini API key it exits 2), /config
+//                     shows no `modelProvider` override and shows AI credits off. "api_key"
+//                     when usage exits 2, /config shows modelProvider "gemini", or an API key
+//                     variable is kept. Otherwise "unknown". A Workspace or Enterprise sign-in
+//                     also has account quota and cannot be told apart from a consumer plan by
+//                     any documented output; the plan id in the configuration names the plan.
+//   Prompt            On stdin, with `--print` as the last argument. The changelog documents a
+//                     prompt piped on stdin in print mode (1.1.1, 1.1.2). Whether `--print`
+//                     takes the prompt as its value is not documented, so it goes last.
+//   Rights            Read-only tasks run with `--mode default`: edits and commands need
+//                     approval, and print mode blocks anything unapproved. The per-run
+//                     settings file adds the deny rule `command(*)`. Edit tasks run with
+//                     `--mode accept-edits` (file edits in the workspace go ahead) and one
+//                     allow rule, `command(node --test)`; every other command needs approval
+//                     and is blocked. Auto mode (the default since 1.5.7) is never used: it
+//                     sends some commands to a second agent for review. Rules saved in the
+//                     user's own settings may still apply; the probe counts them and flags
+//                     the run.
+//   Isolation         `--disable-slash-commands`, a fresh work folder and a fresh conversation
+//                     per unit, no `--agent` (a custom agent was billed at a 4x quota rate for
+//                     a time), no Orchestrator unless a cell names it. The CLI has no
+//                     documented switch to skip user-level rules (~/.gemini/GEMINI.md,
+//                     ~/.gemini/AGENTS.md, ~/.gemini/config/, ~/.agents/skills), so the probe
+//                     checks only whether such files exist (no contents are read) and flags
+//                     the run if they do. The login sits in the OS keyring and has no
+//                     documented way to move, so one OS user holds one Google account and
+//                     config_dir is refused.
+//   Time limit        The process is ended at the unit time limit. `--print-timeout` is passed
+//                     only when the account sets print_timeout, because its value format is
+//                     not verified.
+//   Token mapping     The JSON result has one `usage` object: input_tokens, output_tokens,
+//                     thinking_tokens, cache_read_tokens, total_tokens (field names from the
+//                     docs, seen only in search excerpts; cache_read_tokens is in the
+//                     changelog). It is not stated whether thinking is inside output or
+//                     whether cache reads are inside input. Each result is checked against
+//                     total_tokens: of the four readings, the ones whose sum equals the total
+//                     are kept. One fit is used as is. Several fits that give the same
+//                     numbers are fine. Several fits that differ use the first one in a fixed
+//                     order (both inside, thinking outside, cache reads outside, both
+//                     outside). No fit, or no total, uses the smallest reading the numbers
+//                     allow (thinking inside output and cache reads inside input where they
+//                     fit), so nothing is counted twice. A run flag says which case
+//                     applied (the result file has no per-unit field for it). No per-model split is
+//                     reported, so all tokens go to the cell's model (or to a `model` field,
+//                     if the result has one). Google bills no cache writes, so those are 0.
+//   Unit errors       Exit code 3 or an `AGY_ERROR` line (model or agent error, print
+//                     timeout), a result `status` other than SUCCESS, a `finished_reason`
+//                     (the field is left out when a turn ends normally), or a result with no
+//                     tokens at all fail the unit. Limit messages ("usage limit reached",
+//                     "quota reached", "balance is too low") set `limited`.
+//   Environment       GEMINI_API_KEY, GOOGLE_API_KEY, AGY_ADC_AUTH, GOOGLE_GEMINI_BASE_URL,
+//                     GOOGLE_APPLICATION_CREDENTIALS and AGY_LLM_GATEWAY_MODELS are removed
+//                     (each one moves a run to another billing route). GOOGLE_GENAI_USE_VERTEXAI
+//                     and GOOGLE_CLOUD_PROJECT are removed as a precaution; the research did
+//                     not establish that this program reads them.
+//   Local activity    Modification times of files under ~/.gemini/antigravity-cli/
+//                     conversations, ignoring the conversations this adapter started. No
+//                     file contents are read.
+//   Privacy           From /config, /permissions and usage output only booleans, counts,
+//                     bucket ids and numbers are kept. Error text is scrubbed and clipped.
+
+import os from 'node:os'
+import path from 'node:path'
+import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { runCommand, buildEnv, parseJsonLines, sleep as realSleep } from '../proc.mjs'
+import { emptyUsage } from '../../shared/cost.mjs'
+import { toIso, slug, makeWindow, round, commandParts, describeFailure, clip, scrub } from './common.mjs'
+
+export const ID = 'antigravity'
+export const VENDOR = 'google'
+
+export const MIN_VERSION = '1.5.28'
+export const NEWEST_CHECKED_VERSION = '1.5.32'
+
+const ENV_REMOVE = [
+  'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_APPLICATION_CREDENTIALS',
+  'AGY_LLM_GATEWAY_MODELS', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_CLOUD_PROJECT',
+]
+// Variables that are known to bill an API key instead of the plan.
+const API_KEY_ENV = ['GEMINI_API_KEY', 'GOOGLE_API_KEY']
+// Variables that move the run to another billing route (ADC, gateway, Vertex).
+const OTHER_ROUTE_ENV = ['AGY_ADC_AUTH', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_APPLICATION_CREDENTIALS', 'AGY_LLM_GATEWAY_MODELS', 'GOOGLE_GENAI_USE_VERTEXAI']
+
+const TEST_COMMAND_RULE = 'command(node --test)'
+// Setting names for AI-credit overage seen in the changelog. Effect under --settings unverified.
+const CREDIT_SETTING_NAMES = ['UseG1Credits', 'use_ai_credits']
+const CREDIT_KEYS = new Set(['useg1credits', 'useaicredits', 'enableaicreditoverages', 'aicreditoverages', 'aicreditoverage'])
+
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,95}$/
+const LIMIT_TEXT = /usage limit reached|quota reached|quota exhausted|weekly quota|balance is too low/i
+
+// ---------------------------------------------------------------------------------------
+// Versions
+
+export function parseVersion(text) {
+  const m = String(text ?? '').match(/(\d+)\.(\d+)\.(\d+)/)
+  return m ? `${m[1]}.${m[2]}.${m[3]}` : null
+}
+
+export function compareVersions(a, b) {
+  const x = a.split('.').map(Number)
+  const y = b.split('.').map(Number)
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1
+  return 0
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON helpers
+
+/** Parse one JSON value from a command's output: the whole text, or the last JSON line. */
+export function parseOutputJson(text) {
+  const t = String(text ?? '').trim()
+  if (!t) return null
+  try {
+    return JSON.parse(t)
+  } catch {
+    /* not one JSON document */
+  }
+  const lines = parseJsonLines(t)
+  if (lines.length) return lines[lines.length - 1]
+  const a = t.indexOf('{')
+  const b = t.lastIndexOf('}')
+  if (a >= 0 && b > a) {
+    try {
+      return JSON.parse(t.slice(a, b + 1))
+    } catch {
+      /* give up */
+    }
+  }
+  return null
+}
+
+const normKey = k => String(k).toLowerCase().replace(/[^a-z0-9]/g, '')
+
+function walk(value, visit, key = null, parent = null, depth = 0) {
+  if (depth > 12 || value == null) return
+  visit(value, key, parent)
+  if (Array.isArray(value)) value.forEach(v => walk(v, visit, key, parent, depth + 1))
+  else if (typeof value === 'object') for (const [k, v] of Object.entries(value)) walk(v, visit, k, value, depth + 1)
+}
+
+// ---------------------------------------------------------------------------------------
+// Meter
+
+/** Neutral id, kind, scope and primary flag for one vendor bucket. */
+export function mapBucket(id, windowField = null) {
+  const raw = String(id ?? '').trim()
+  const lower = raw.toLowerCase()
+  let kind = null
+  let group = null
+  const m = lower.match(/^(.+?)[-_](5h|weekly)$/)
+  if (m) {
+    group = m[1]
+    kind = m[2] === '5h' ? 'session' : 'weekly'
+  } else if (windowField != null) {
+    const w = normKey(windowField)
+    if (w === '5h' || w === 'fivehour' || w === '5hour' || w === '5hours') kind = 'session'
+    else if (w === 'weekly' || w === 'week' || w === '7d') kind = 'weekly'
+    group = lower
+  }
+  if (!kind || !group) return { id: `other:${slug(raw || 'bucket')}`, kind: 'other', scope: slug(raw || 'bucket') }
+  if (group === 'gemini') return kind === 'weekly' ? { id: 'weekly', kind: 'weekly', primary: true } : { id: 'session', kind: 'session' }
+  const s = slug(group)
+  return { id: `${kind}:${s}`, kind, scope: s }
+}
+
+function resetIso(b) {
+  const iso = toIso(b.reset_time ?? b.resetTime ?? null)
+  // A reset time at the Unix epoch is reported for full buckets. It means "no reset known".
+  if (!iso || Date.parse(iso) < 86_400_000) return null
+  return iso
+}
+
+/**
+ * Buckets in one `agy usage --json` answer, wherever they sit.
+ * @returns {{ buckets: {vendorId: string, window: string|null, fraction: number|null, amount: number|null, resetsAt: string|null, disabled: boolean}[], credits: number|null, status: string|null }}
+ */
+export function bucketsFromUsage(json) {
+  const buckets = []
+  let credits = null
+  walk(json, (v, key) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const hasFraction = typeof v.remaining_fraction === 'number' || typeof v.remainingFraction === 'number'
+      const amountRaw = v.remaining_amount ?? v.remainingAmount
+      const hasAmount = amountRaw != null && Number.isFinite(Number(amountRaw))
+      if (hasFraction || hasAmount) {
+        const vendorId = typeof v.id === 'string' ? v.id : typeof v.bucket_id === 'string' ? v.bucket_id : key != null && !/^\d+$/.test(String(key)) ? String(key) : 'bucket'
+        buckets.push({
+          vendorId,
+          window: typeof v.window === 'string' ? v.window : null,
+          fraction: hasFraction ? (v.remaining_fraction ?? v.remainingFraction) : null,
+          amount: hasAmount ? Number(amountRaw) : null,
+          resetsAt: resetIso(v),
+          disabled: v.disabled === true,
+        })
+      }
+    }
+    if (credits == null && key != null && typeof v === 'number' && Number.isFinite(v) && /credit/i.test(String(key))) credits = v
+  })
+  const status = json && typeof json === 'object' && typeof json.status === 'string' ? json.status : null
+  return { buckets, credits, status }
+}
+
+/** Windows for one read. Count-only buckets are listed apart: they have no known limit. */
+export function windowsFromBuckets(buckets, stepPp = 1) {
+  const windows = []
+  const countOnly = []
+  const used = new Set()
+  for (const b of buckets) {
+    if (b.fraction == null) {
+      countOnly.push(b.vendorId)
+      continue
+    }
+    const m = mapBucket(b.vendorId, b.window)
+    let id = m.id
+    for (let i = 2; used.has(id); i++) id = `${m.id}-${i}`
+    used.add(id)
+    windows.push(makeWindow({ ...m, id, used_pp: (1 - b.fraction) * 100, step_pp: stepPp, resets_at: b.resetsAt }))
+  }
+  return { windows, countOnly }
+}
+
+function median(xs) {
+  const s = [...xs].sort((a, b) => a - b)
+  const n = s.length
+  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2
+}
+
+/**
+ * Combine several quick reads into one reading: median used_pp, spread = max - min.
+ * @param {object[][]} reads  windows of each successful read, in order
+ * @returns {{ windows: object[], notes: string[] }}
+ */
+export function combineReads(reads) {
+  const order = []
+  const byId = new Map()
+  for (const ws of reads) {
+    for (const w of ws) {
+      if (!byId.has(w.id)) {
+        byId.set(w.id, [])
+        order.push(w.id)
+      }
+      byId.get(w.id).push(w)
+    }
+  }
+  const windows = []
+  const notes = []
+  const rolled = []
+  const partial = []
+  for (const id of order) {
+    const list = byId.get(id)
+    const values = list.map(w => w.used_pp)
+    const last = list[list.length - 1]
+    const resets = [...new Set(list.map(w => w.resets_at).filter(Boolean))]
+    const resetMs = resets.map(r => Date.parse(r))
+    if (resetMs.length > 1 && Math.max(...resetMs) - Math.min(...resetMs) > 60_000) rolled.push(id)
+    if (list.length < reads.length) partial.push(id)
+    const w = makeWindow({
+      id,
+      kind: last.kind,
+      used_pp: median(values),
+      step_pp: Math.max(...list.map(x => x.step_pp)),
+      resets_at: last.resets_at ?? resets[resets.length - 1] ?? null,
+      scope: last.scope ?? null,
+      primary: last.primary ?? null,
+      unit: last.unit ?? null,
+    })
+    w.spread_pp = round(Math.max(...values) - Math.min(...values), 6)
+    windows.push(w)
+  }
+  if (rolled.length) notes.push(`reset time changed between reads: ${rolled.join(', ')}`)
+  if (partial.length) notes.push(`missing in some reads: ${partial.join(', ')}`)
+  return { windows, notes }
+}
+
+// ---------------------------------------------------------------------------------------
+// Settings snapshots (/config, /permissions)
+
+/** What the /config answer says about AI credits and the model provider. Nothing else is kept. */
+export function inspectConfig(json) {
+  let credits = null // true = on, false = off, null = not found
+  let provider = null // null = not set, otherwise the value
+  let providerSeen = false
+  const truthy = v => v === true || (typeof v === 'string' && /^(true|on|enabled|always|yes)$/i.test(v.trim()))
+  const falsy = v => v === false || (typeof v === 'string' && /^(false|off|disabled|never|no)$/i.test(v.trim()))
+  walk(json, (v, key) => {
+    if (key != null && CREDIT_KEYS.has(normKey(key)) && (truthy(v) || falsy(v))) credits = credits === true ? true : truthy(v)
+    if (key != null && normKey(key) === 'modelprovider' && (typeof v === 'string' || v == null)) {
+      providerSeen = true
+      if (typeof v === 'string' && v.trim()) provider = v.trim()
+    }
+    // A row shape such as { name: "Use AI Credits", value: true }.
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const label = v.name ?? v.label ?? v.key ?? v.setting
+      if (typeof label === 'string' && CREDIT_KEYS.has(normKey(label))) {
+        const val = v.value ?? v.enabled ?? v.state
+        if (truthy(val) || falsy(val)) credits = credits === true ? true : truthy(val)
+      }
+      if (typeof label === 'string' && normKey(label) === 'modelprovider') {
+        providerSeen = true
+        if (typeof v.value === 'string' && v.value.trim()) provider = v.value.trim()
+      }
+    }
+  })
+  return { credits, provider, providerSeen }
+}
+
+/** Number of allow rules in the /permissions answer, or null when none can be found. */
+export function countAllowRules(json) {
+  let n = null
+  walk(json, (v, key) => {
+    if (key != null && normKey(key) === 'allow' && Array.isArray(v)) n = (n ?? 0) + v.filter(x => typeof x === 'string').length
+  })
+  return n
+}
+
+// ---------------------------------------------------------------------------------------
+// Headless result
+
+const READINGS = [
+  { thinking: 'inside', cache: 'inside' },
+  { thinking: 'outside', cache: 'inside' },
+  { thinking: 'inside', cache: 'outside' },
+  { thinking: 'outside', cache: 'outside' },
+]
+
+/**
+ * Normalized usage from the result's `usage` object, with an arithmetic check.
+ * @returns {{ usage: object, check: 'fits'|'ambiguous'|'mismatch'|'unchecked', reading: {thinking: string, cache: string} }}
+ */
+export function normalizeUsage(u) {
+  const int = v => (Number.isFinite(v) && v >= 0 ? Math.round(v) : null)
+  const I = int(u?.input_tokens) ?? 0
+  const O = int(u?.output_tokens) ?? 0
+  const T = int(u?.thinking_tokens)
+  const C = int(u?.cache_read_tokens) ?? 0
+  const total = int(u?.total_tokens)
+  const t = T ?? 0
+  // Readings the numbers allow at all: a part can only be inside a count that holds it.
+  const allowed = READINGS.filter(r => (r.thinking === 'outside' || t <= O) && (r.cache === 'outside' || C <= I))
+  const build = r => {
+    const n = emptyUsage()
+    n.input = r.cache === 'inside' ? I - C : I
+    n.cache_read = C
+    n.output = r.thinking === 'inside' ? O : O + t
+    n.reasoning = T == null ? null : t
+    return n
+  }
+  const sum = r => I + (r.cache === 'inside' ? 0 : C) + O + (r.thinking === 'inside' ? 0 : t)
+  if (total == null) return { usage: build(allowed[0]), check: 'unchecked', reading: allowed[0] }
+  const fits = allowed.filter(r => sum(r) === total)
+  if (!fits.length) return { usage: build(allowed[0]), check: 'mismatch', reading: allowed[0] }
+  const shapes = new Set(fits.map(r => JSON.stringify(build(r))))
+  if (shapes.size === 1) return { usage: build(fits[0]), check: 'fits', reading: fits[0] }
+  // Several readings fit with different numbers: take the first in the fixed order.
+  return { usage: build(fits[0]), check: 'ambiguous', reading: fits[0] }
+}
+
+/** The structured `AGY_ERROR: {...}` line on stderr, reduced to safe fields. */
+export function agyErrorFrom(stderr) {
+  for (const line of String(stderr ?? '').split(/\r?\n/).reverse()) {
+    const i = line.indexOf('AGY_ERROR')
+    if (i < 0) continue
+    const rest = line.slice(i + 'AGY_ERROR'.length).replace(/^[:\s]+/, '')
+    try {
+      const j = JSON.parse(rest)
+      const parts = [j.status, j.code, j.message].filter(x => x != null && x !== '').map(String)
+      return clip(scrub(parts.join(' ') || 'agent error'), 200)
+    } catch {
+      return clip(scrub(rest || 'agent error'), 200)
+    }
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------------------
+
+export function createAdapter(account, ctx = {}) {
+  const { cmd, pre } = commandParts(account.command, 'agy')
+  const scrubEnv = account.scrub_env !== false
+  const keep = new Set((account.keep_env ?? []).map(k => String(k).toUpperCase()))
+  const base = ctx.env ?? process.env
+  const built = scrubEnv ? buildEnv(base, { remove: ENV_REMOVE.filter(k => !keep.has(k)) }) : buildEnv(base, {})
+  const env = built.env
+  const has = name => Object.keys(env).some(k => k.toUpperCase() === name && env[k] !== '')
+  const homeDir = ctx.homeDir ?? os.homedir()
+  const sleep = ctx.sleep ?? realSleep
+  const meterCfg = account.meter ?? {}
+  const reads = Number.isInteger(meterCfg.reads) && meterCfg.reads >= 1 ? Math.min(meterCfg.reads, 15) : 1
+  const readsOnChange = Number.isInteger(meterCfg.reads_on_change) && meterCfg.reads_on_change >= 1 ? Math.min(meterCfg.reads_on_change, 15) : 3
+  // The last reading returned, per window id, to notice a display that changed. Null
+  // until the first reading of the run.
+  let lastReading = null
+  const gapMs = Number.isFinite(meterCfg.read_gap_seconds) && meterCfg.read_gap_seconds >= 0 ? meterCfg.read_gap_seconds * 1000 : 2000
+  const stepPp = Number.isFinite(meterCfg.step_pp) && meterCfg.step_pp > 0 ? meterCfg.step_pp : 1
+  const readTimeoutMs = (Number.isFinite(meterCfg.read_timeout_seconds) ? meterCfg.read_timeout_seconds : 60) * 1000
+  const printTimeout = typeof account.print_timeout === 'string' && /^[0-9][0-9a-z.]{0,15}$/i.test(account.print_timeout) ? account.print_timeout : null
+  const settingsDir = ctx.scratchDir ?? path.join(os.tmpdir(), 'llm-sub-bench', 'agy')
+  const conversationsDir = account.conversations_dir ?? path.join(homeDir, '.gemini', 'antigravity-cli', 'conversations')
+
+  const flags = []
+  const addFlag = f => {
+    if (!flags.includes(f)) flags.push(f)
+  }
+  let probed = null // { billing, creditsOff }
+  let firstCredits = null
+  const ownConversations = new Set()
+  const settingsFiles = {}
+
+  const run = (args, opts) => runCommand(cmd, [...pre, ...args], { env, ...opts })
+
+  async function settingsFile(profile) {
+    if (settingsFiles[profile]) return settingsFiles[profile]
+    const content = {
+      permissions: profile === 'edit' ? { allow: [TEST_COMMAND_RULE], deny: [] } : { allow: [], deny: ['command(*)'] },
+    }
+    for (const k of CREDIT_SETTING_NAMES) content[k] = false
+    await mkdir(settingsDir, { recursive: true })
+    const file = path.join(settingsDir, `agy-settings-${profile}.json`)
+    await writeFile(file, `${JSON.stringify(content, null, 2)}\n`)
+    settingsFiles[profile] = file
+    return file
+  }
+
+  async function userRuleFiles() {
+    const candidates = [
+      ['.gemini', 'GEMINI.md'], ['.gemini', 'AGENTS.md'], ['.gemini', 'config', 'GEMINI.md'], ['.gemini', 'config', 'AGENTS.md'],
+    ]
+    let n = 0
+    for (const parts of candidates) {
+      try {
+        if ((await stat(path.join(homeDir, ...parts))).isFile()) n++
+      } catch {
+        /* absent */
+      }
+    }
+    for (const parts of [['.gemini', 'config', 'rules'], ['.agents', 'skills'], ['.gemini', 'config', 'plugins']]) {
+      try {
+        if ((await readdir(path.join(homeDir, ...parts))).length) n++
+      } catch {
+        /* absent */
+      }
+    }
+    return n
+  }
+
+  /** One `agy usage --json` read. */
+  async function readOnce() {
+    const r = await run(['usage', '--json'], { cwd: ctx.scratchDir, timeoutMs: readTimeoutMs })
+    if (r.spawnError) return { ok: false, error: describeFailure(r) }
+    if (r.code === 2) return { ok: false, apiKey: true, error: 'the usage command exited with code 2 (an API key login has no plan quota)' }
+    // The command is reported to linger after printing its JSON. Output that parses is used
+    // even when the process had to be stopped.
+    const json = parseOutputJson(r.stdout)
+    if (!json) return { ok: false, error: r.timedOut ? 'timed out' : describeFailure(r, 'no JSON from the usage command') }
+    const { buckets, credits, status } = bucketsFromUsage(json)
+    if (status && status.toUpperCase() !== 'SUCCESS') return { ok: false, error: clip(`the usage command reported status ${scrub(status)}`) }
+    if (!r.timedOut && r.code !== 0) return { ok: false, error: describeFailure(r) }
+    const { windows, countOnly } = windowsFromBuckets(buckets, stepPp)
+    if (!windows.length && !countOnly.length) return { ok: false, error: 'the usage command returned no quota buckets' }
+    return { ok: true, windows, countOnly, credits }
+  }
+
+  async function probe() {
+    const problems = []
+    const info = { env_scrubbed: scrubEnv, env_removed: built.removed.length }
+    const v = await run(['--version'], { timeoutMs: 30_000 })
+    if (v.spawnError || v.code !== 0) {
+      return { ok: false, version: null, billing: 'unknown', problems: [`cannot run the agy command (${describeFailure(v)})`], info }
+    }
+    const version = parseVersion(v.stdout)
+    if (!version) problems.push('could not read a version number from `agy --version`')
+    else if (compareVersions(version, MIN_VERSION) < 0) problems.push(`agy ${version} is older than ${MIN_VERSION}, the oldest version this adapter accepts (update with \`agy update\`)`)
+    else if (compareVersions(version, NEWEST_CHECKED_VERSION) > 0) info.note = `agy ${version} is newer than the newest version checked (${NEWEST_CHECKED_VERSION})`
+    if (account.config_dir) problems.push('config_dir is not supported: the CLI keeps its login in the OS keyring with no documented way to move it; use one OS user per Google account')
+    if (problems.length) return { ok: false, version, billing: 'unknown', problems, info }
+
+    let billing = 'unknown'
+    let apiKey = API_KEY_ENV.some(has)
+    const otherRoute = OTHER_ROUTE_ENV.some(has)
+    if (apiKey) problems.push('an API key variable reaches the CLI (scrub_env is off or keep_env keeps it)')
+    if (otherRoute) problems.push('an ADC, gateway or Vertex variable reaches the CLI')
+
+    const l = await run(['login', '--status'], { timeoutMs: 30_000 })
+    if (l.code === 0) info.login = 'signed_in'
+    else if (l.code === 1) {
+      info.login = 'signed_out'
+      problems.push('not signed in: run `agy login` once as this OS user')
+    } else {
+      info.login = 'unknown'
+      problems.push(`\`agy login --status\` failed (${describeFailure(l)})`)
+    }
+
+    const u = await readOnce()
+    if (u.apiKey) apiKey = true
+    if (!u.ok) problems.push(`cannot read the plan meter: ${u.error}`)
+    else {
+      info.meter_windows = u.windows.map(w => w.id)
+      if (u.countOnly.length) info.count_only_buckets = u.countOnly.map(x => slug(x))
+    }
+
+    // Settings snapshot (no agent turn, no quota). Only two facts are kept from it.
+    const c = await run(['-p', '/config', '--output-format', 'json'], { cwd: ctx.scratchDir, timeoutMs: 60_000 })
+    const cj = c.code === 0 ? parseOutputJson(c.stdout) : null
+    const cfg = cj ? inspectConfig(cj) : { credits: null, provider: null, providerSeen: false }
+    info.ai_credits_setting = cfg.credits === true ? 'on' : cfg.credits === false ? 'off' : 'unknown'
+    info.model_provider = cfg.provider == null ? (cj ? 'default' : 'unknown') : cfg.provider.toLowerCase() === 'gemini' ? 'api_key' : 'other'
+    if (cfg.credits === true) problems.push('AI credit overage is on: turn off "Use AI Credits" in agy /config, or the run can bill credits')
+    if (cfg.credits == null) addFlag('ai_credit_setting_unverified')
+    if (info.model_provider === 'api_key') {
+      apiKey = true
+      problems.push('settings select modelProvider "gemini" (the API key route)')
+    } else if (info.model_provider === 'other') problems.push('settings select a model provider other than the Google sign-in')
+
+    const p = await run(['-p', '/permissions', '--output-format', 'json'], { cwd: ctx.scratchDir, timeoutMs: 60_000 })
+    const allowRules = p.code === 0 ? countAllowRules(parseOutputJson(p.stdout)) : null
+    info.user_allow_rules = allowRules
+    if (allowRules) addFlag('user_permission_rules_present')
+
+    info.user_rule_files = await userRuleFiles()
+    if (info.user_rule_files) addFlag('user_rules_present')
+
+    if (apiKey) billing = 'api_key'
+    else if (!otherRoute && info.login === 'signed_in' && u.ok && info.model_provider === 'default' && cfg.credits === false) billing = 'subscription'
+    if (!scrubEnv) problems.push('scrub_env is false: API key and route variables are passed through (results are flagged)')
+    probed = { billing, creditsOff: cfg.credits === false }
+    const blocking = problems.filter(x => !x.startsWith('scrub_env'))
+    return { ok: blocking.length === 0, version, billing, problems, info }
+  }
+
+  async function readMeter() {
+    const good = []
+    const errors = []
+    const countOnly = new Set()
+    let credits = null
+    let apiKey = false
+    // A read that differs from the reading before it is either a real step or a bounce.
+    // More reads tell the two apart. The first reading of a run has nothing to compare
+    // with, and the idle check rests on it, so it gets the same number of reads.
+    const changed = ws => {
+      if (!lastReading) return true
+      if (ws.length !== lastReading.size) return true
+      return ws.some(w => {
+        const prev = lastReading.get(w.id)
+        return !prev || Math.abs(w.used_pp - prev.used_pp) > 1e-9 || (prev.resets_at ?? null) !== (w.resets_at ?? null)
+      })
+    }
+    let wanted = reads
+    let attempts = 0
+    for (let i = 0; i < wanted; i++) {
+      if (i > 0 && gapMs > 0) await sleep(gapMs)
+      attempts++
+      const r = await readOnce()
+      if (r.ok) {
+        good.push(r.windows)
+        r.countOnly.forEach(x => countOnly.add(slug(x)))
+        if (r.credits != null) credits = r.credits
+        if (r.windows.length && changed(r.windows)) wanted = Math.max(wanted, readsOnChange)
+      } else {
+        errors.push(r.error)
+        if (r.apiKey) apiKey = true
+        // An API key login will not change between reads.
+        if (r.apiKey) break
+      }
+    }
+    const goodReads = good.filter(ws => ws.length)
+    if (!goodReads.length) {
+      const out = { ok: false, windows: [], source: 'agy_usage_json', free: true, error: errors[0] ?? (countOnly.size ? 'only count buckets with no known limit' : 'no reading') }
+      if (apiKey) out.billing = 'api_key'
+      return out
+    }
+    const { windows, notes } = combineReads(goodReads)
+    if (goodReads.length > 1) notes.unshift(`median of ${goodReads.length} reads`)
+    if (errors.length) notes.push(`${errors.length} of ${attempts} reads failed`)
+    lastReading = new Map(windows.map(w => [w.id, { used_pp: w.used_pp, resets_at: w.resets_at ?? null }]))
+    if (countOnly.size) notes.push(`count buckets not converted: ${[...countOnly].join(', ')}`)
+    let overage = probed?.creditsOff ? false : null
+    if (credits != null) {
+      if (firstCredits == null) firstCredits = credits
+      else if (credits < firstCredits) {
+        overage = true
+        notes.push('the AI credit figure fell during the run')
+      }
+    }
+    const limited = windows.some(w => !w.scope && w.kind !== 'other' && w.used_pp >= 100)
+    return { ok: true, windows, source: 'agy_usage_json', free: true, overage, limited, note: notes.length ? clip(notes.join('; '), 280) : undefined }
+  }
+
+  async function runUnit({ prompt, profile, cell, cwd, timeoutMs }) {
+    const started = Date.now()
+    const editing = profile === 'edit'
+    const fail = error => ({ ok: false, usage_by_model: {}, turns: null, reported_cost_usd: null, billing: probed?.billing ?? 'unknown', overage: null, effort_effective: null, cache_ttl: null, error, duration_ms: Date.now() - started })
+    if (typeof cell?.model !== 'string' || !SAFE_NAME.test(cell.model)) return fail('the model name has characters this adapter does not pass to the CLI')
+    if (cell.effort != null && (typeof cell.effort !== 'string' || !SAFE_NAME.test(cell.effort))) return fail('the effort name has characters this adapter does not pass to the CLI')
+    const settings = await settingsFile(editing ? 'edit' : 'read')
+    const args = ['--output-format', 'json', '--model', cell.model]
+    if (cell.effort) args.push('--effort', cell.effort)
+    args.push('--mode', editing ? 'accept-edits' : 'default', '--settings', settings, '--disable-slash-commands')
+    if (printTimeout) args.push('--print-timeout', printTimeout)
+    args.push('--print')
+    const r = await run(args, { cwd, input: prompt, timeoutMs })
+    const env0 = parseOutputJson(r.stdout)
+    const envelope = env0 && typeof env0 === 'object' && !Array.isArray(env0) ? env0 : null
+    if (envelope && typeof envelope.conversation_id === 'string') ownConversations.add(envelope.conversation_id)
+
+    const byModel = {}
+    let check = null
+    let tokens = 0
+    if (envelope?.usage && typeof envelope.usage === 'object') {
+      const n = normalizeUsage(envelope.usage)
+      check = n.check
+      const model = typeof envelope.model === 'string' && SAFE_NAME.test(envelope.model) ? envelope.model : cell.model
+      byModel[model] = n.usage
+      tokens = n.usage.input + n.usage.cache_read + n.usage.output
+      if (check === 'mismatch') addFlag('token_arithmetic_mismatch')
+      else if (check === 'ambiguous') addFlag('token_arithmetic_ambiguous')
+      else if (check === 'unchecked') addFlag('token_arithmetic_unchecked')
+    }
+
+    const agyError = agyErrorFrom(r.stderr)
+    const status = typeof envelope?.status === 'string' ? envelope.status : null
+    const finished = typeof envelope?.finished_reason === 'string' ? envelope.finished_reason : null
+    const envError = typeof envelope?.error === 'string' ? envelope.error : envelope?.error ? JSON.stringify(envelope.error) : ''
+    let error = null
+    if (r.spawnError || r.timedOut) error = describeFailure(r)
+    else if (r.code !== 0) error = agyError ? clip(`exit ${r.code}: ${agyError}`) : describeFailure(r)
+    else if (!envelope) error = 'no JSON result in the output'
+    else if (status && status.toUpperCase() !== 'SUCCESS') error = clip(`harness reported status ${scrub(status)}${envError ? `: ${scrub(envError)}` : ''}`)
+    else if (finished) error = clip(`turn ended early: ${scrub(finished)}`)
+    else if (!envelope.usage) error = 'the result has no usage object'
+    else if (tokens === 0) error = 'the result reports zero tokens (empty response)'
+    const limited = LIMIT_TEXT.test(`${r.stderr ?? ''} ${envError}`)
+
+    let billing = probed?.billing ?? 'unknown'
+    if (!scrubEnv && API_KEY_ENV.some(has)) billing = 'api_key'
+    return {
+      ok: !error,
+      usage_by_model: byModel,
+      turns: Number.isInteger(envelope?.num_turns) ? envelope.num_turns : null,
+      reported_cost_usd: null,
+      billing,
+      overage: probed?.creditsOff ? false : null,
+      limited,
+      effort_effective: null,
+      cache_ttl: null,
+      error,
+      duration_ms: r.durationMs,
+      // Not part of the unit event yet (see the adapter notes): which token reading was used.
+      token_check: check,
+    }
+  }
+
+  // Has anything on this machine written a CLI conversation lately? Only modification times
+  // are read, and the conversations this adapter started are skipped.
+  async function localActivity(withinMinutes) {
+    const cutoff = Date.now() - withinMinutes * 60_000
+    let newest = 0
+    let scanned = 0
+    const own = p => [...ownConversations].some(id => id && p.includes(id))
+    const walkDir = async (dir, depth) => {
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const ent of entries) {
+        if (scanned > 20_000) return
+        const full = path.join(dir, ent.name)
+        if (own(full)) continue
+        if (ent.isDirectory()) {
+          if (depth < 3) await walkDir(full, depth + 1)
+        } else {
+          scanned++
+          try {
+            const st = await stat(full)
+            if (st.mtimeMs > newest) newest = st.mtimeMs
+          } catch {
+            /* file went away */
+          }
+        }
+      }
+    }
+    await walkDir(conversationsDir, 0)
+    return { active: newest > cutoff, minutes_since_last: newest ? Math.round((Date.now() - newest) / 60_000) : null }
+  }
+
+  return { id: ID, vendor: VENDOR, surface: 'cli', probe, readMeter, runUnit, localActivity, envScrubbed: scrubEnv, flags }
+}
