@@ -124,3 +124,22 @@ test('loadConfig reads a file, and reports a missing file, bad JSON and problems
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('limits are checked before a run can start', () => {
+  const base = { submitter: 'tester', accounts: [{ id: 'a', adapter: 'command', plan: 'tv/base', cells: [{ model: 'm' }] }] }
+  assert.deepEqual(normalizeConfig(base).problems, [])
+  const withAcct = over => normalizeConfig({ ...base, accounts: [{ ...base.accounts[0], ...over }] }).problems.join('\n')
+  assert.match(withAcct({ budget: { max_pp: { weekly: 250 } } }), /budget\.max_pp\.weekly must be a number from 0 to 100/)
+  assert.match(withAcct({ budget: { stop_at_used_pp: 120 } }), /stop_at_used_pp/)
+  assert.match(withAcct({ budget: { max_units: 2.5 } }), /max_units/)
+  assert.match(withAcct({ budget: { max_minutes: 'ten' } }), /max_minutes/)
+  assert.match(withAcct({ budget: { ignore_windows: 'weekly' } }), /ignore_windows/)
+  assert.match(withAcct({ meter: { every_units: 0 } }), /meter\.every_units/)
+  assert.match(withAcct({ idle: { attempts: 0 } }), /idle\.attempts/)
+  assert.match(withAcct({ unit_timeout_seconds: 1 }), /unit_timeout_seconds/)
+  assert.match(withAcct({ filler: 'always' }), /filler/)
+  assert.equal(withAcct({ filler: { model: 'm', effort: 'high' } }), '')
+  assert.equal(withAcct({ filler: 'none', budget: { max_pp: { weekly: 0.5 } } }), '')
+  // Defaults given at the top level are checked through each account too.
+  assert.match(normalizeConfig({ ...base, defaults: { budget: { max_pp: { session: -1 } } } }).problems.join('\n'), /max_pp\.session/)
+})

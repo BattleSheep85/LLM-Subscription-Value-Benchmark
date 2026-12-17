@@ -41,6 +41,34 @@ function merge(base, over) {
   return out
 }
 
+// A wrong limit must fail here, before a run uses any plan allowance.
+function checkLimits(acct, where, problems) {
+  const num = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
+  const int = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi
+  const bad = (key, rule) => problems.push(`${where}.${key} must be ${rule}`)
+  const b = acct.budget ?? {}
+  if (!b.max_pp || typeof b.max_pp !== 'object' || Array.isArray(b.max_pp)) bad('budget.max_pp', 'an object of window kind to points')
+  else for (const [k, v] of Object.entries(b.max_pp)) if (!num(v, 0, 100)) bad(`budget.max_pp.${k}`, 'a number from 0 to 100')
+  if (!num(b.stop_at_used_pp, 0, 100)) bad('budget.stop_at_used_pp', 'a number from 0 to 100')
+  if (!num(b.target_rel_half_width, 0, 1)) bad('budget.target_rel_half_width', 'a number from 0 to 1')
+  if (!int(b.max_units, 1, 10000)) bad('budget.max_units', 'a whole number from 1 to 10000')
+  if (!num(b.max_minutes, 1, 1440)) bad('budget.max_minutes', 'a number from 1 to 1440')
+  if (!Array.isArray(b.ignore_windows) || b.ignore_windows.some(x => typeof x !== 'string')) bad('budget.ignore_windows', 'a list of window ids')
+  const m = acct.meter ?? {}
+  if (!int(m.every_units, 1, 1000)) bad('meter.every_units', 'a whole number, 1 or more')
+  if (!num(m.settle_seconds, 0, 600)) bad('meter.settle_seconds', 'a number from 0 to 600')
+  if (!num(m.final_wait_seconds, 0, 3600)) bad('meter.final_wait_seconds', 'a number from 0 to 3600')
+  const i = acct.idle ?? {}
+  if (!num(i.wait_seconds, 0, 3600)) bad('idle.wait_seconds', 'a number from 0 to 3600')
+  if (!int(i.attempts, 1, 100)) bad('idle.attempts', 'a whole number, 1 or more')
+  if (!num(i.recent_activity_minutes, 0, 1440)) bad('idle.recent_activity_minutes', 'a number from 0 to 1440')
+  if (!int(acct.suites_per_cell, 0, 100)) bad('suites_per_cell', 'a whole number from 0 to 100')
+  if (!num(acct.unit_timeout_seconds, 10, 7200)) bad('unit_timeout_seconds', 'a number from 10 to 7200')
+  const f = acct.filler
+  const fillerOk = f === 'rotate' || f === 'none' || (f && typeof f === 'object' && typeof f.model === 'string' && ID_RE.test(f.model) && (f.effort == null || (typeof f.effort === 'string' && ID_RE.test(f.effort))))
+  if (!fillerOk) bad('filler', '"rotate", "none" or { "model": ..., "effort": ... }')
+}
+
 /** Validate a parsed configuration. Returns { config, problems }. */
 export function normalizeConfig(raw, baseDir = process.cwd()) {
   const problems = []
@@ -87,6 +115,7 @@ export function normalizeConfig(raw, baseDir = process.cwd()) {
       filler: a.filler ?? defaults.filler,
     }
     if (acct.config_dir) acct.config_dir = path.resolve(baseDir, acct.config_dir)
+    checkLimits(acct, where, problems)
     cfg.accounts.push(acct)
   }
   return { config: cfg, problems }
