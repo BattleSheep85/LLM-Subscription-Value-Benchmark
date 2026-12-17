@@ -23,7 +23,11 @@
 //
 // `probeUnit` is set when reading the meter itself used plan allowance (some harnesses show
 // the meter only on a model response). The runner records it as a unit of role
-// "meter_probe", so its tokens count as own usage like any other.
+// "meter_probe", so its tokens count as own usage like any other. Its `billing` is checked
+// on every reading, as for a unit: a value other than "subscription" or "unknown" ends the
+// run as "skipped_auth" before the first unit, and stops it with the flag
+// not_subscription_billing after that. The idle check allows the small rise of the meter
+// that the probe itself causes (PROBE_ALLOWANCE_PP in bench/runner.mjs).
 //
 // A failed readMeter may set `billing` (for example "api_key") when the failure itself shows
 // that the login is not the subscription. The runner then ends the run as "skipped_auth".
@@ -37,12 +41,13 @@
 //     percent, and its step comes from stepTracker().
 //
 // `overage` is true when paid overage is in use. `overage_enabled` is true when the harness
-// shows that paid overage is switched on and could start. The runner then skips the run
-// unless the account sets "allow_overage_enabled": true. Null means the harness does not say.
+// shows that paid overage is switched on and could start. The runner checks it on every
+// reading: it skips the run before the first unit, or stops it after that, unless the
+// account sets "allow_overage_enabled": true. Null means the harness does not say.
 
 import os from 'node:os'
 import path from 'node:path'
-import { scrub as scrubPrivate } from '../../shared/privacy.mjs'
+import { scrub as scrubPrivate, findPrivate } from '../../shared/privacy.mjs'
 
 /** Convert epoch seconds, epoch milliseconds or an ISO string to a UTC ISO string. */
 export function toIso(x) {
@@ -65,6 +70,17 @@ export function slug(s, max = 40) {
     .replace(/[^a-z0-9.]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, max) || 'x'
+}
+
+/**
+ * True when a name from a harness looks like private data (an e-mail address, a credential,
+ * a long id). The raw text is checked before slug(), because slug() turns "@" into "-" and
+ * an e-mail address would then pass every pattern. The slug is checked too, because it can
+ * form a pattern that the raw text does not have. Such a name must not become part of an id.
+ */
+export function looksPrivate(name) {
+  const s = String(name ?? '')
+  return findPrivate(s).length > 0 || findPrivate(slug(s)).length > 0
 }
 
 export function makeWindow({ id, kind, used_pp, step_pp, resets_at = null, scope = null, primary = null, unit = null }) {

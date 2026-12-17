@@ -46,6 +46,11 @@ export function createSimAdapter(opts = {}) {
     noTokens: opts.noTokens ?? false,
     windows: opts.windows ?? 'both', // 'both' | 'scoped' | 'count'
     modelIdSuffix: opts.modelIdSuffix ?? '',
+    // A paid meter probe: each reading first sends a small request that adds this many own
+    // weekly points (null: readings are free). The display shows it at once.
+    probePp: opts.probePp ?? null,
+    probeBilling: opts.probeBilling ?? null, // billing of the probe (default: state.billing)
+    declaredStep: opts.declaredStep ?? null, // the step a reading declares (default: step)
   }
   const now = opts.now ?? (() => new Date(0))
   let seed = opts.seed ?? 1
@@ -86,16 +91,24 @@ export function createSimAdapter(opts = {}) {
     },
     async readMeter() {
       state.reads++
+      let probeUnit = null
+      if (state.probePp != null) {
+        state.pp += state.probePp
+        state.visible.push({ at: now().getTime(), pp: state.probePp })
+        probeUnit = { cell: { model: 'sim-small', effort: null }, task: 'meter_probe', ok: true, usage_by_model: usage('sim-small', 4), billing: state.probeBilling ?? state.billing, duration_ms: 10 }
+      }
       state.foreign += state.foreignPerRead
       if (state.foreignAtRead && state.reads === state.foreignAtRead.read) state.foreign += state.foreignAtRead.pp
       const own = shown()
       const weekly = state.startPp + state.foreign + own
       const session = (state.foreign + own) * state.sessionRatio
-      const session5h = { id: 'session', kind: 'session', used_pp: display(session), step_pp: state.step, resets_at: '2030-01-01T05:00:00Z' }
-      const week = { id: 'weekly', kind: 'weekly', used_pp: display(weekly), step_pp: state.step, resets_at: '2030-01-07T00:00:00Z', primary: true }
+      const declared = state.declaredStep ?? state.step
+      const session5h = { id: 'session', kind: 'session', used_pp: display(session), step_pp: declared, resets_at: '2030-01-01T05:00:00Z' }
+      const week = { id: 'weekly', kind: 'weekly', used_pp: display(weekly), step_pp: declared, resets_at: '2030-01-07T00:00:00Z', primary: true }
       let windows = [session5h, week]
       if (state.windows === 'scoped') windows = [{ ...week, id: 'weekly-group-a', scope: 'group a', primary: null }, { id: 'weekly-group-b', kind: 'weekly', scope: 'group b', used_pp: display(3), step_pp: state.step, resets_at: '2030-01-07T00:00:00Z' }]
       if (state.windows === 'count') windows = [{ id: 'requests', kind: 'other', unit: 'count', used_pp: Math.floor(weekly * 10), step_pp: 1 }]
+      if (probeUnit) return { ok: true, free: false, source: 'sim', overage: false, overage_enabled: state.overageEnabled, windows, probeUnit }
       return { ok: true, free: true, source: 'sim', overage: false, overage_enabled: state.overageEnabled, windows }
     },
     async runUnit({ cell, prompt }) {

@@ -14,9 +14,13 @@
 //
 // Before the task starts, the same gates apply as for a command-line run (bench/runner.mjs,
 // steps 1 and 2): the billing rule, paid overage in use or switched on, the idle check with
-// local activity, and the "stop at this much used" limit. The statuses, texts and flags
-// are the same. A bracket has no points budget: it measures one task, and budget.max_pp
-// does not apply to it.
+// local activity, and the "stop at this much used" limit. Every reading of the idle check
+// must pass them. The statuses, texts and flags are the same. A bracket has no points
+// budget: it measures one task, and budget.max_pp does not apply to it.
+//
+// After the task, a reading whose meter probe was billed to something other than the plan,
+// that shows paid overage in use, or that shows paid overage switched on where the account
+// does not accept it, ends the run with no final reading.
 
 import os from 'node:os'
 import path from 'node:path'
@@ -25,7 +29,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { SCHEMA_VERSION, PROTOCOL_VERSION, validateResult } from '../shared/schema.mjs'
 import { sleep as realSleep } from './proc.mjs'
 import { clip, scrub } from './adapters/common.mjs'
-import { unitEvent, windowMoved, iso } from './runner.mjs'
+import { unitEvent, windowMoved, iso, paidProbe, readingBilling, billingDetail, PROBE_ALLOWANCE_PP } from './runner.mjs'
 import * as defaultWorkload from './workload/tasks.mjs'
 
 async function newestChange(dir) {
@@ -155,21 +159,55 @@ export async function runBracket(account, deps) {
   const fx = await workload.prepareFixture(task, dir)
   const preparedAt = await newestChange(dir)
 
+  // The gates that every reading of the idle check must pass, as in the runner. Returns the
+  // status and the text that end the run before the task, or null.
+  const idleGate = m => {
+    const billing = readingBilling(m)
+    if (billing) return ['skipped_auth', billingDetail(m, billing)]
+    if (!m.ok) return ['error', m.error ?? 'could not read the plan meter']
+    if (m.overage === true) return ['skipped_near_limit', 'paid overage is in use on this account']
+    // Paid overage that is switched on can bill money the moment a limit is reached. The
+    // desktop task starts only if the owner of the account accepts that in the configuration.
+    if (m.overage_enabled === true) {
+      flags.add('overage_enabled')
+      if (account.allow_overage_enabled !== true) {
+        return ['skipped_near_limit', 'paid overage is switched on for this account: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account']
+      }
+    }
+    return null
+  }
+
+  // The same gates for a reading after the task starts, as in the runner. Every flag the
+  // reading shows is kept. Returns the text that makes the run partial, or null. After
+  // billing that is not the plan, or paid overage in use, `noFinal` is set: a further reading
+  // would send one more probe, billed the same way.
+  let noFinal = false
+  const afterGate = m => {
+    let detail = null
+    const billing = readingBilling(m)
+    if (billing) {
+      flags.add('not_subscription_billing')
+      noFinal = true
+      detail = billingDetail(m, billing)
+    }
+    if (m.overage === true) {
+      flags.add('overage_in_use')
+      noFinal = true
+      detail ??= 'paid overage came into use'
+    }
+    if (m.overage_enabled === true) {
+      flags.add('overage_enabled')
+      if (account.allow_overage_enabled !== true) {
+        detail ??= 'paid overage was switched on during the run: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account'
+      }
+    }
+    return detail
+  }
+
   // 2. Idle gate, as for a command-line run.
   let first = await read('idle check')
-  if (!first.ok) {
-    const apiKey = first.billing === 'api_key' || first.probeUnit?.billing === 'api_key'
-    return finish(apiKey ? 'skipped_auth' : 'error', first.error ?? 'could not read the plan meter')
-  }
-  if (first.overage === true) return finish('skipped_near_limit', 'paid overage is in use on this account')
-  // Paid overage that is switched on can bill money the moment a limit is reached. The
-  // desktop task starts only if the owner of the account accepts that in the configuration.
-  if (first.overage_enabled === true) {
-    flags.add('overage_enabled')
-    if (account.allow_overage_enabled !== true) {
-      return finish('skipped_near_limit', 'paid overage is switched on for this account: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account')
-    }
-  }
+  const firstGate = idleGate(first)
+  if (firstGate) return finish(...firstGate)
   // One quiet wait is enough when nothing moved. After any movement two are needed.
   let idle = false
   let quiet = 0
@@ -180,8 +218,11 @@ export async function runBracket(account, deps) {
     log(`idle check ${idleInfo.attempts}: waiting ${account.idle.wait_seconds} s`)
     await sleep(account.idle.wait_seconds * 1000)
     const second = await read('idle check')
-    if (!second.ok) return finish('error', second.error ?? 'could not read the plan meter')
-    const meterMoved = windowMoved(first.windows, second.windows)
+    const gate = idleGate(second)
+    if (gate) return finish(...gate)
+    // The rise that the meter probes of the two readings can explain is not outside use.
+    const probed = paidProbe(first) || paidProbe(second)
+    const meterMoved = windowMoved(first.windows, second.windows, { probeAllowancePp: probed ? (account.idle.probe_allowance_pp ?? PROBE_ALLOWANCE_PP) : 0 })
     const local = adapter.localActivity ? await adapter.localActivity(account.idle.recent_activity_minutes) : null
     if (!meterMoved && !(local && local.active)) {
       quiet++
@@ -237,7 +278,8 @@ export async function runBracket(account, deps) {
     }
   }
   if (!seen) {
-    await read('final')
+    // No task ran, so the last reading of the idle check passed every gate.
+    afterGate(await read('final'))
     return finish('error', 'no desktop session ran in the work folder before the wait ended')
   }
 
@@ -256,8 +298,11 @@ export async function runBracket(account, deps) {
     }, check.task_ok),
   )
   await sleep(account.meter.settle_seconds * 1000)
-  await read()
+  const stopped = afterGate(await read())
+  if (stopped && noFinal) return finish('partial', stopped)
   await sleep(account.meter.final_wait_seconds * 1000)
-  await read('final')
+  // Nothing is left to stop, but the flags of this reading are kept, as in the runner.
+  afterGate(await read('final'))
+  if (stopped) return finish('partial', stopped)
   return finish('ok', null)
 }

@@ -4,7 +4,8 @@
 //   1. Check the login and the billing mode. Stop if the run would not use the plan.
 //   2. Idle gate: read the plan meter, wait, read it again. Start only if it did not move
 //      and nothing on this machine used the same login recently. After any movement, two
-//      quiet waits in a row are needed.
+//      quiet waits in a row are needed. Every reading of the gate must pass the billing
+//      rule and the paid overage rules, not only the first one.
 //   3. Standard suites: every configured (model, effort) cell runs the same three tasks,
 //      each in a fresh folder and a fresh session. The cell order rotates by week.
 //   4. Filler: one cell repeats the tasks until the budget is used or that cell's rate on
@@ -17,7 +18,8 @@
 //
 // The meter is read after every unit, and always where one cell ends and the next begins.
 // The run stops as soon as a budget is reached, a window nears its limit, the harness
-// reports paid overage, or the meter stops following the work.
+// reports paid overage in use or switched on, a unit or a meter probe is billed to
+// something other than the plan, or the meter stops following the work.
 //
 // This file contains no vendor names. Everything vendor-specific is behind the adapter.
 
@@ -29,6 +31,7 @@ import { addUsage, emptyUsage } from '../shared/cost.mjs'
 import { SCHEMA_VERSION, PROTOCOL_VERSION, validateResult } from '../shared/schema.mjs'
 import { listProcessNames, sleep as realSleep } from './proc.mjs'
 import { HARNESS_PROCESS_NAMES } from './adapters/index.mjs'
+import { DEFAULTS } from './config.mjs'
 import { clip, scrub } from './adapters/common.mjs'
 import * as defaultWorkload from './workload/tasks.mjs'
 
@@ -37,6 +40,7 @@ import * as defaultWorkload from './workload/tasks.mjs'
 // the meter and the local-activity check do.
 
 const iso = d => d.toISOString().replace(/\.\d{3}Z$/, 'Z')
+const isPercent = w => (w.unit ?? 'percent') === 'percent'
 
 /** Week number since the Unix epoch (weeks start on Thursday, 1970-01-01). Drives rotation. */
 export function weekIndex(date) {
@@ -49,14 +53,65 @@ export function rotate(list, by) {
   return [...list.slice(k), ...list.slice(0, k)]
 }
 
-function windowMoved(a, b) {
+// Some harnesses show the meter only on a model response, so a reading sends one small
+// request first (a meter probe). That request is own usage, and it raises every window by
+// its share. Between two readings of the idle check the rise is the probe of the later
+// reading, and the probe of the earlier one when the display trails. The idle check puts a
+// rise of up to this many percentage points on each window down to those probes. An account
+// can set another value with `idle.probe_allowance_pp`.
+//
+// The value is an assumption, not a measurement. A probe is one very small request, and one
+// request of another session costs many times more. If a probe uses more than this, the run
+// is skipped as not idle, so a wrong value never measures the wrong thing. The rule:
+//   - With a probe, a window moved when it rose by one display step or more AND by more
+//     than this allowance. On a display with a step of the allowance or less, a probe moves
+//     the display at almost every reading, and the allowance decides. On a coarser display
+//     one step still counts, as with no probe. A probe crosses a boundary of such a display
+//     only now and then, and that costs one more quiet wait, not the run.
+//   - A fall is never a probe: one step down counts as movement.
+//   - The allowance is in percentage points. A window that counts something else gets none.
+export const PROBE_ALLOWANCE_PP = DEFAULTS.idle.probe_allowance_pp
+
+/** Does a reading come with a meter probe, a request that used plan allowance? */
+export function paidProbe(m) {
+  return m?.probeUnit != null && typeof m.probeUnit === 'object'
+}
+
+/**
+ * Did any window move between two readings?
+ * @param {{probeAllowancePp?: number}} [opts]  the rise that meter probes can explain
+ */
+function windowMoved(a, b, { probeAllowancePp = 0 } = {}) {
   for (const wb of b) {
     const wa = a.find(w => w.id === wb.id)
     if (!wa) continue
     const step = Math.max(wa.step_pp, wb.step_pp)
-    if (Math.abs(wb.used_pp - wa.used_pp) >= step * 0.999) return true
+    const rise = wb.used_pp - wa.used_pp
+    if (-rise >= step * 0.999) return true
+    const allow = isPercent(wa) && isPercent(wb) ? probeAllowancePp : 0
+    // The small margin keeps a rise equal to the allowance on the probe side of the line
+    // when the subtraction is a hair off.
+    if (rise >= step * 0.999 && rise > allow + step * 0.001) return true
   }
   return false
+}
+
+/**
+ * The billing mode that a reading shows when it is not the plan, or null. A meter probe is a
+ * model request like a unit, so its billing is held to the same rule as a unit. A failed
+ * reading may name the billing of the login itself.
+ */
+export function readingBilling(m) {
+  for (const b of [m?.billing, m?.probeUnit?.billing]) {
+    if (typeof b === 'string' && b && b !== 'subscription' && b !== 'unknown') return b
+  }
+  return null
+}
+
+/** The text for a reading whose billing is not the plan. Only a probe's billing names the probe. */
+export function billingDetail(m, billing) {
+  if (m?.probeUnit?.billing === billing) return `a meter probe was billed as ${billing}, not to the subscription`
+  return `the harness reports billing as ${billing}, not the subscription${m?.error ? `: ${m.error}` : ''}`
 }
 
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,95}$/
@@ -129,8 +184,6 @@ function unitEvent(at, role, cell, task, r, taskOk, extra = {}) {
  */
 export { unitEvent, windowMoved, iso }
 
-const isPercent = w => (w.unit ?? 'percent') === 'percent'
-
 export async function runAccount(account, deps) {
   const { adapter, pricing, submitter, benchVersion, kind = 'scheduled' } = deps
   const sleep = deps.sleep ?? realSleep
@@ -144,6 +197,8 @@ export async function runAccount(account, deps) {
   const workDir = path.join(deps.workRoot ?? path.join(os.tmpdir(), 'llm-sub-bench'), runId)
   const events = []
   const flags = new Set()
+  // Set when a further reading could be billed to something other than the plan.
+  let noFinal = false
   let seq = 0
   let lastAt = iso(started)
   const stamp = () => {
@@ -248,6 +303,54 @@ export async function runAccount(account, deps) {
     return m
   }
 
+  // The gates that every reading of the idle check must pass, not only the first one: the
+  // billing rule, paid overage in use, and paid overage switched on. Returns the status and
+  // the text that end the run before any unit, or null.
+  function idleGate(m) {
+    const billing = readingBilling(m)
+    if (billing) return ['skipped_auth', billingDetail(m, billing)]
+    if (!m.ok) return ['error', m.error ?? 'could not read the plan meter']
+    if (m.overage === true) {
+      flags.add('overage_in_use')
+      return ['skipped_near_limit', 'paid overage is in use on this account']
+    }
+    // Paid overage that is switched on can bill money the moment a limit is reached, and a
+    // harness in a non-interactive mode may not ask first. The run starts only if the owner
+    // of the account accepts that in the configuration.
+    if (m.overage_enabled === true) {
+      flags.add('overage_enabled')
+      if (account.allow_overage_enabled !== true) {
+        return ['skipped_near_limit', 'paid overage is switched on for this account: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account']
+      }
+    }
+    return null
+  }
+
+  // The same gates for a reading during the run. Every flag a reading shows is kept. Returns
+  // the stop the reading asks for, or null. After billing that is not the plan, or paid
+  // overage in use, the run takes no final reading: its probe would be billed the same way.
+  function runGate(m) {
+    let stop = null
+    const billing = readingBilling(m)
+    if (billing) {
+      flags.add('not_subscription_billing')
+      noFinal = true
+      stop = { status: 'error', detail: billingDetail(m, billing) }
+    }
+    if (m.overage === true) {
+      flags.add('overage_in_use')
+      noFinal = true
+      stop ??= { status: 'near_limit', detail: 'paid overage came into use' }
+    }
+    if (m.overage_enabled === true) {
+      flags.add('overage_enabled')
+      if (account.allow_overage_enabled !== true) {
+        stop ??= { status: 'near_limit', detail: 'paid overage was switched on during the run: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account' }
+      }
+    }
+    return stop
+  }
+
   // Why the run must stop now, or null.
   function stopReason() {
     if (!lastWindows) return null
@@ -334,23 +437,8 @@ export async function runAccount(account, deps) {
   const names = processNames()
   idleInfo.other_processes = names ? names.filter(n => HARNESS_PROCESS_NAMES.includes(n)).length : 0
   let first = await read('idle check')
-  if (!first.ok) {
-    const apiKey = first.billing === 'api_key' || first.probeUnit?.billing === 'api_key'
-    return finish(apiKey ? 'skipped_auth' : 'error', first.error ?? 'could not read the plan meter')
-  }
-  if (first.overage === true) {
-    flags.add('overage_in_use')
-    return finish('skipped_near_limit', 'paid overage is in use on this account')
-  }
-  // Paid overage that is switched on can bill money the moment a limit is reached, and a
-  // harness in a non-interactive mode may not ask first. The run starts only if the owner
-  // of the account accepts that in the configuration.
-  if (first.overage_enabled === true) {
-    flags.add('overage_enabled')
-    if (account.allow_overage_enabled !== true) {
-      return finish('skipped_near_limit', 'paid overage is switched on for this account: turn it off in the settings of the vendor, or set "allow_overage_enabled": true on the account')
-    }
-  }
+  const firstGate = idleGate(first)
+  if (firstGate) return finish(...firstGate)
   let idle = false
   if (deps.skipIdleCheck) {
     // Manual override for tests of the set-up. The result says so.
@@ -366,8 +454,11 @@ export async function runAccount(account, deps) {
     log(`idle check ${idleInfo.attempts}: waiting ${account.idle.wait_seconds} s`)
     await sleep(account.idle.wait_seconds * 1000)
     const second = await read('idle check')
-    if (!second.ok) return finish('error', second.error ?? 'could not read the plan meter')
-    const meterMoved = windowMoved(first.windows, second.windows)
+    const gate = idleGate(second)
+    if (gate) return finish(...gate)
+    // The rise that the meter probes of the two readings can explain is not outside use.
+    const probed = paidProbe(first) || paidProbe(second)
+    const meterMoved = windowMoved(first.windows, second.windows, { probeAllowancePp: probed ? (account.idle.probe_allowance_pp ?? PROBE_ALLOWANCE_PP) : 0 })
     const local = adapter.localActivity ? await adapter.localActivity(account.idle.recent_activity_minutes) : null
     if (!meterMoved && !(local && local.active)) {
       quiet++
@@ -447,6 +538,7 @@ export async function runAccount(account, deps) {
       stop = { status: 'error', detail: `a unit was billed as ${r.billing}, not to the subscription` }
     } else if (r.overage === true) {
       flags.add('overage_in_use')
+      noFinal = true
       stop = { status: 'near_limit', detail: 'paid overage came into use' }
     } else if (r.limited) {
       stop = { status: 'near_limit', detail: 'the harness reported that a limit was reached' }
@@ -461,11 +553,11 @@ export async function runAccount(account, deps) {
     if (stop || boundary || unitsRun % every === 0) {
       await sleep(account.meter.settle_seconds * 1000)
       const m = await read()
+      const gate = runGate(m)
+      // A billing stop replaces any stop that is not an error.
+      if (gate?.status === 'error' && stop?.status !== 'error') stop = gate
       if (!m.ok && !stop) stop = { status: 'error', detail: m.error ?? 'could not read the plan meter' }
-      if (m.overage === true && !stop) {
-        flags.add('overage_in_use')
-        stop = { status: 'near_limit', detail: 'paid overage came into use' }
-      }
+      if (gate && !stop) stop = gate
     }
     if (!stop) stop = stopReason()
     if (!stop) stop = staleReason()
@@ -511,10 +603,12 @@ export async function runAccount(account, deps) {
   }
 
   // 5. One more reading after a longer wait, so that a meter that trails the usage has
-  //    time to show all of this run's work.
-  if (!stop || stop.status !== 'error') {
+  //    time to show all of this run's work. Not after an error, and not when the probe of
+  //    that reading could be billed as paid overage or outside the plan.
+  if ((!stop || stop.status !== 'error') && !noFinal) {
     await sleep(account.meter.final_wait_seconds * 1000)
-    await read('final')
+    // Nothing is left to stop, but the flags of this reading are kept.
+    runGate(await read('final'))
   }
 
   const meters = events.filter(e => e.type === 'meter').length

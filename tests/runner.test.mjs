@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import os from 'node:os'
 import path from 'node:path'
-import { runAccount, rotate, weekIndex } from '../bench/runner.mjs'
+import { runAccount, rotate, weekIndex, windowMoved, PROBE_ALLOWANCE_PP } from '../bench/runner.mjs'
 import { normalizeConfig } from '../bench/config.mjs'
 import { validateResult } from '../shared/schema.mjs'
 import { analyzeResult } from '../shared/analyze.mjs'
@@ -182,12 +182,58 @@ test('the run is skipped when a window is already near its limit', async () => {
   assert.equal(adapter.state.units, 0)
 })
 
-test('the run stops when paid overage comes into use', async () => {
+test('the run stops when paid overage comes into use, and takes no final reading', async () => {
   const adapter = createSimAdapter({ overageAfterUnits: 2, usdPerPp: 50 })
   const r = await go(account(), adapter)
   assert.equal(r.status, 'partial')
   assert.ok(r.flags.includes('overage_in_use'))
   assert.equal(adapter.state.units, 3)
+  // Two readings of the idle check and one after each unit. A final reading would send one
+  // more probe on a harness that reads its meter that way, billed as overage.
+  assert.equal(adapter.state.reads, 5)
+  assert.ok(!r.events.some(e => e.type === 'meter' && /final/.test(e.note ?? '')))
+  // The same when a reading, not a unit, shows the overage.
+  const b = createSimAdapter({ usdPerPp: 50 })
+  const orig = b.readMeter
+  b.readMeter = async () => {
+    const m = await orig()
+    if (b.state.reads === 4) m.overage = true
+    return m
+  }
+  const r2 = await go(account(), b)
+  assert.equal(r2.status, 'partial')
+  assert.equal(r2.status_detail, 'paid overage came into use')
+  assert.ok(r2.flags.includes('overage_in_use'))
+  assert.equal(b.state.reads, 4)
+})
+
+test('billing outside the plan on a failed reading with no probe names the harness, not a probe', async () => {
+  const adapter = createSimAdapter()
+  const orig = adapter.readMeter
+  adapter.readMeter = async () => {
+    const m = await orig()
+    if (adapter.state.reads === 3) return { ok: false, windows: [], free: true, billing: 'api_key', error: 'authentication required' }
+    return m
+  }
+  const r = await go(account(), adapter)
+  assert.equal(r.status_detail, 'the harness reports billing as api_key, not the subscription: authentication required')
+  assert.ok(r.flags.includes('not_subscription_billing'))
+  assert.equal(adapter.state.reads, 3, 'no final reading')
+})
+
+test('idle.probe_allowance_pp of the account replaces the default allowance', async () => {
+  // Probes of 0.2 points per reading: more than the default allowance, less than 0.5.
+  const probed = { ...PROBED, probePp: 0.2, sessionRatio: 1 }
+  let adapter = createSimAdapter(probed)
+  let r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'skipped_not_idle')
+  adapter = createSimAdapter(probed)
+  r = await go(account({ filler: 'none', idle: { probe_allowance_pp: 0.5 } }), adapter)
+  assert.ok(['ok', 'partial'].includes(r.status), `${r.status}: ${r.status_detail}`)
+  assert.equal(r.idle_check.attempts, 1)
+  // A value out of range is refused.
+  const { problems } = normalizeConfig({ submitter: 'tester', accounts: [{ id: 'sim-a', adapter: 'sim', plan: 'simvendor/base', cells: [SMALL], idle: { probe_allowance_pp: 9 } }] })
+  assert.ok(problems.some(p => p.includes('idle.probe_allowance_pp')), problems.join('; '))
 })
 
 test('a run does not start while paid overage is switched on, unless the account accepts it', async () => {
@@ -382,6 +428,156 @@ test('files that a task left behind are counted on the task', async () => {
   const workload = { ...simWorkload, checkTask: async () => ({ task_ok: true, reason: null, files_created: 2 }) }
   const r = await go(account({ filler: 'none' }), createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } }), { workload })
   assert.ok(unitsOf(r).every(u => u.files_created === 2))
+})
+
+// ---- Meter probes: a reading that sends a paid request ----
+
+// Every reading sends a small paid request first. It adds 0.0123 points to the weekly window
+// and four times that to the session window, on a display with four decimals that declares
+// a step of 0.01.
+const PROBED = { rates: { 'sim-small': 2, 'sim-large': 4 }, probePp: 0.0123, step: 0.0001, declaredStep: 0.01, sessionRatio: 4 }
+
+test('windowMoved: with a paid probe a rise counts above the allowance, a coarse display keeps its one step, and a fall always counts', () => {
+  const w = (used, step = 0.01, unit = null) => [{ id: 'weekly', kind: 'weekly', used_pp: used, step_pp: step, ...(unit ? { unit } : {}) }]
+  const probe = { probeAllowancePp: PROBE_ALLOWANCE_PP }
+  assert.equal(windowMoved(w(10), w(10.0123)), true, 'with no probe every step counts')
+  assert.equal(windowMoved(w(10), w(10.0123), probe), false)
+  assert.equal(windowMoved(w(10), w(10.1), probe), false, 'a rise equal to the allowance is the probe')
+  assert.equal(windowMoved(w(10.2), w(10.3), probe), false, 'also when the subtraction is a hair off')
+  assert.equal(windowMoved(w(10), w(10.11), probe), true, 'one step more than the probe can explain')
+  assert.equal(windowMoved(w(10.3), w(10.29), probe), true, 'a fall is never the probe')
+  // On a display coarser than the allowance one step still counts, as with no probe. The
+  // gate then only waits once more when a probe crosses a boundary.
+  assert.equal(windowMoved(w(10, 1), w(11, 1), probe), true)
+  assert.equal(windowMoved(w(10, 0.5), w(10.5, 0.5), probe), true)
+  assert.equal(windowMoved(w(10, 0.05), w(10.1, 0.05), probe), false)
+  assert.equal(windowMoved(w(10, 0.05), w(10.15, 0.05), probe), true)
+  // A larger allowance from the account.
+  assert.equal(windowMoved(w(10), w(10.3), { probeAllowancePp: 0.5 }), false)
+  assert.equal(windowMoved(w(10), w(10.51), { probeAllowancePp: 0.5 }), true)
+  // A window that counts something else gets no allowance in points.
+  assert.equal(windowMoved(w(10, 0.01, 'count'), w(10.05, 0.01, 'count'), probe), true)
+})
+
+test('the idle check allows the rise of the meter probe itself, and still sees outside use', async () => {
+  const adapter = createSimAdapter(PROBED)
+  const r = await go(account({ filler: 'none' }), adapter)
+  assert.ok(['ok', 'partial'].includes(r.status), `${r.status}: ${r.status_detail}`)
+  assert.equal(r.idle_check.moved, false)
+  assert.equal(r.idle_check.attempts, 1)
+  assert.equal(adapter.state.units, 6)
+  assert.ok(unitsOf(r).some(u => u.role === 'meter_probe'))
+  // Outside use on top of the probes still keeps the run from starting.
+  const busy = createSimAdapter({ ...PROBED, foreignPerRead: 0.3 })
+  const r2 = await go(account({ filler: 'none' }), busy)
+  assert.equal(r2.status, 'skipped_not_idle')
+  assert.equal(r2.idle_check.moved, true)
+  assert.equal(busy.state.units, 0)
+  // A free reading gets no allowance: the same rise from outside is movement.
+  const free = createSimAdapter({ ...PROBED, probePp: null, foreignPerRead: 0.0123, sessionRatio: 1 })
+  const r3 = await go(account({ filler: 'none' }), free)
+  assert.equal(r3.status, 'skipped_not_idle')
+  assert.equal(free.state.units, 0)
+})
+
+test('a meter probe billed to an API key on any idle reading ends the run before any unit', async () => {
+  // The first reading.
+  let adapter = createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 }, probePp: 0, probeBilling: 'api_key' })
+  let r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'skipped_auth')
+  assert.equal(r.status_detail, 'a meter probe was billed as api_key, not to the subscription')
+  assert.equal(adapter.state.units, 0)
+  assert.equal(adapter.state.reads, 1)
+  // A later reading of the idle check.
+  adapter = createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 }, probePp: 0 })
+  const orig = adapter.readMeter
+  adapter.readMeter = async () => {
+    if (adapter.state.reads === 1) adapter.state.probeBilling = 'api_key'
+    return orig()
+  }
+  r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'skipped_auth')
+  assert.equal(adapter.state.units, 0)
+  assert.equal(adapter.state.reads, 2)
+  // A failed later reading that names API key billing is skipped_auth too, not an error.
+  adapter = createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } })
+  const ok = adapter.readMeter
+  adapter.readMeter = async () => (adapter.state.reads === 0 ? ok() : { ok: false, billing: 'api_key', error: 'the harness uses an API key' })
+  r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'skipped_auth')
+  assert.equal(r.status_detail, 'the harness reports billing as api_key, not the subscription: the harness uses an API key')
+  assert.equal(adapter.state.units, 0)
+})
+
+test('a meter probe billed to an API key during the run stops it, flags it and skips the final reading', async () => {
+  const adapter = createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 }, probePp: 0 })
+  const run = adapter.runUnit
+  adapter.runUnit = async a => {
+    const u = await run(a)
+    if (adapter.state.units === 2) adapter.state.probeBilling = 'api_key'
+    return u
+  }
+  const r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'partial')
+  assert.equal(r.status_detail, 'a meter probe was billed as api_key, not to the subscription')
+  assert.ok(r.flags.includes('not_subscription_billing'))
+  assert.equal(adapter.state.units, 2)
+  // Two idle readings and one after each unit: no final reading.
+  assert.equal(adapter.state.reads, 4)
+  assert.ok(!r.events.some(e => e.type === 'meter' && e.note === 'final'))
+})
+
+test('paid overage switched on at a later idle reading keeps the run from starting, unless the account accepts it', async () => {
+  const showOnSecond = (adapter, field) => {
+    const orig = adapter.readMeter
+    adapter.readMeter = async () => {
+      const m = await orig()
+      if (adapter.state.reads === 2) m[field] = true
+      return m
+    }
+    return adapter
+  }
+  let adapter = showOnSecond(createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } }), 'overage_enabled')
+  let r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.match(r.status_detail, /paid overage is switched on for this account/)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(adapter.state.units, 0)
+  adapter = showOnSecond(createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } }), 'overage_enabled')
+  r = await go(account({ filler: 'none', allow_overage_enabled: true }), adapter)
+  assert.ok(['ok', 'partial'].includes(r.status), r.status_detail)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(adapter.state.units, 6)
+  // Paid overage in use on a later idle reading stops the run the same way as on the first.
+  adapter = showOnSecond(createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } }), 'overage')
+  r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.equal(r.status_detail, 'paid overage is in use on this account')
+  assert.ok(r.flags.includes('overage_in_use'))
+  assert.equal(adapter.state.units, 0)
+})
+
+test('paid overage switched on during the run stops it, unless the account accepts it', async () => {
+  const switchOnAfterTwo = adapter => {
+    const run = adapter.runUnit
+    adapter.runUnit = async a => {
+      const u = await run(a)
+      if (adapter.state.units === 2) adapter.state.overageEnabled = true
+      return u
+    }
+    return adapter
+  }
+  let adapter = switchOnAfterTwo(createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } }))
+  let r = await go(account({ filler: 'none' }), adapter)
+  assert.equal(r.status, 'partial')
+  assert.match(r.status_detail, /paid overage was switched on during the run/)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(adapter.state.units, 2)
+  adapter = switchOnAfterTwo(createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 } }))
+  r = await go(account({ filler: 'none', allow_overage_enabled: true }), adapter)
+  assert.equal(r.status, 'ok', r.status_detail)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(adapter.state.units, 6)
 })
 
 test('rotation helpers', () => {

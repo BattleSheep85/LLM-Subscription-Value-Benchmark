@@ -283,6 +283,109 @@ test('after meter movement in the idle check, two quiet waits are needed', async
   assert.equal(r2.status, 'skipped_not_idle')
 })
 
+test('the idle check allows the rise of the meter probe itself, and still sees outside use', async () => {
+  // Each reading sends a small paid request first: 0.0123 points on the weekly window, on a
+  // display with four decimals that declares a step of 0.01.
+  const probed = { probePp: 0.0123, step: 0.0001, declaredStep: 0.01, sessionRatio: 4 }
+  let adapter = createSimAdapter(probed)
+  let i = interactive(adapter)
+  let r = await go(adapter, i.deps)
+  assert.equal(r.status, 'ok', r.status_detail)
+  assert.equal(r.idle_check.moved, false)
+  assert.equal(r.idle_check.attempts, 1)
+  assert.equal(i.seen.waited, 1)
+  adapter = createSimAdapter({ ...probed, foreignPerRead: 0.3 })
+  i = interactive(adapter)
+  r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_not_idle')
+  assert.equal(i.seen.waited, 0)
+})
+
+test('a meter probe billed to an API key: before the task the run is skipped, after it the run stops', async () => {
+  // A later reading of the idle check.
+  let adapter = createSimAdapter({ probePp: 0 })
+  const orig = adapter.readMeter
+  adapter.readMeter = async () => {
+    if (adapter.state.reads === 1) adapter.state.probeBilling = 'api_key'
+    return orig()
+  }
+  let i = interactive(adapter)
+  let r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_auth')
+  assert.equal(r.status_detail, 'a meter probe was billed as api_key, not to the subscription')
+  assert.equal(i.seen.waited, 0)
+  // The reading after the task: flagged, and no final reading is sent.
+  adapter = createSimAdapter({ probePp: 0 })
+  let waited = 0
+  r = await go(adapter, {
+    interactive: true,
+    waitForEnter: async () => {
+      waited++
+      appWork(adapter, 2)
+      adapter.state.probeBilling = 'api_key'
+    },
+  })
+  assert.equal(waited, 1)
+  assert.equal(r.status, 'partial')
+  assert.equal(r.status_detail, 'a meter probe was billed as api_key, not to the subscription')
+  assert.ok(r.flags.includes('not_subscription_billing'))
+  assert.equal(adapter.state.reads, 3, 'two idle readings and one after the task')
+  assert.equal(desktopUnits(r).length, 1)
+})
+
+test('paid overage switched on at a later reading: skipped before the task, stopped after it, unless accepted', async () => {
+  // A later reading of the idle check.
+  let adapter = createSimAdapter()
+  const orig = adapter.readMeter
+  adapter.readMeter = async () => {
+    const m = await orig()
+    if (adapter.state.reads === 2) m.overage_enabled = true
+    return m
+  }
+  let i = interactive(adapter)
+  let r = await go(adapter, i.deps)
+  assert.equal(r.status, 'skipped_near_limit')
+  assert.match(r.status_detail, /paid overage is switched on for this account/)
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(i.seen.waited, 0)
+  // The reading after the task.
+  const switchOn = a => ({
+    interactive: true,
+    waitForEnter: async () => {
+      appWork(a, 2)
+      a.state.overageEnabled = true
+    },
+  })
+  adapter = createSimAdapter()
+  r = await go(adapter, switchOn(adapter))
+  assert.equal(r.status, 'partial')
+  assert.match(r.status_detail, /paid overage was switched on during the run/)
+  assert.ok(r.flags.includes('overage_enabled'))
+  // Overage that is only switched on does not bill the probe of the final reading, so that
+  // reading still runs, as in the runner.
+  assert.equal(adapter.state.reads, 4)
+  adapter = createSimAdapter()
+  r = await go(adapter, { ...switchOn(adapter), account: { allow_overage_enabled: true } })
+  assert.equal(r.status, 'ok')
+  assert.ok(r.flags.includes('overage_enabled'))
+  assert.equal(adapter.state.reads, 4)
+})
+
+test('paid overage in use at the reading after the task: the run stops with no final reading', async () => {
+  const adapter = createSimAdapter()
+  const orig = adapter.readMeter
+  adapter.readMeter = async () => {
+    const m = await orig()
+    if (adapter.state.reads === 3) m.overage = true
+    return m
+  }
+  const r = await go(adapter, interactive(adapter).deps)
+  assert.equal(r.status, 'partial')
+  assert.equal(r.status_detail, 'paid overage came into use')
+  assert.ok(r.flags.includes('overage_in_use'))
+  assert.equal(adapter.state.reads, 3, 'the final reading would send one more probe, billed as overage')
+})
+
 test('a first reading that fails: API key billing is skipped_auth, anything else is an error', async () => {
   let adapter = createSimAdapter()
   adapter.readMeter = async () => ({ ok: false, billing: 'api_key', error: 'the harness uses an API key' })

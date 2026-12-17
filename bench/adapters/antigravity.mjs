@@ -181,13 +181,17 @@
 //                     file contents are read.
 //   Privacy           From /config, /permissions and usage output only booleans, counts,
 //                     bucket ids and numbers are kept. Error text is scrubbed and clipped.
+//                     A bucket id or map key that looks like private data (an e-mail
+//                     address, a credential, a long id) is checked before it is made into an
+//                     id, and is replaced by the bucket's position in the answer
+//                     ("bucket-<n>", with its 5h or weekly suffix kept).
 
 import os from 'node:os'
 import path from 'node:path'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { runCommand, buildEnv, parseJsonLines, sleep as realSleep } from '../proc.mjs'
 import { emptyUsage } from '../../shared/cost.mjs'
-import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel } from './common.mjs'
+import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel, looksPrivate } from './common.mjs'
 
 export const ID = 'antigravity'
 export const VENDOR = 'google'
@@ -332,7 +336,14 @@ export function bucketsFromUsage(json) {
       const amountRaw = v.remaining_amount ?? v.remainingAmount
       const hasAmount = amountRaw != null && Number.isFinite(Number(amountRaw))
       if (hasFraction || hasAmount) {
-        const vendorId = typeof v.id === 'string' ? v.id : typeof v.bucket_id === 'string' ? v.bucket_id : key != null && !/^\d+$/.test(String(key)) ? String(key) : 'bucket'
+        let vendorId = typeof v.id === 'string' ? v.id : typeof v.bucket_id === 'string' ? v.bucket_id : key != null && !/^\d+$/.test(String(key)) ? String(key) : 'bucket'
+        // A name that looks like private data never reaches an id, not even slugged. Its
+        // position in the answer replaces it, which is stable inside one run, as for the
+        // opaque scope ids of other adapters. A window suffix is kept for the window kind.
+        if (looksPrivate(vendorId)) {
+          const suffix = vendorId.toLowerCase().match(/[-_](5h|weekly)$/)
+          vendorId = `bucket-${buckets.length}${suffix ? `-${suffix[1]}` : ''}`
+        }
         buckets.push({
           vendorId,
           window: typeof v.window === 'string' ? v.window : null,

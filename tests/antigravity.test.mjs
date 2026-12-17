@@ -134,6 +134,28 @@ test('usage parsing does not depend on the nesting: groups, a quota map and came
   assert.equal(bucketsFromUsage(camel).buckets[0].fraction, 0.5)
 })
 
+test('a bucket id or key that looks like private data is replaced by its position before it is slugged', () => {
+  const json = {
+    quota: {
+      'gemini-weekly': { remaining_fraction: 0.9 },
+      'jane.doe@example.com': { remaining_fraction: 0.5 },
+      'jane.doe@example.com-weekly': { remaining_fraction: 0.8 },
+      'sk-abcdefgh12345678': { remaining_amount: 3 },
+    },
+    buckets: [{ id: 'jane.doe@example.com', remaining_fraction: 0.7 }, { id: 'org_ABCDEF123456789', remaining_fraction: 0.6 }],
+  }
+  const { buckets } = bucketsFromUsage(json)
+  assert.deepEqual(buckets.map(b => b.vendorId), ['gemini-weekly', 'bucket-1', 'bucket-2-weekly', 'bucket-3', 'bucket-4', 'bucket-5'])
+  const { windows, countOnly } = windowsFromBuckets(buckets)
+  assert.deepEqual(windows.map(w => w.id), ['weekly', 'other:bucket-1', 'weekly:bucket-2', 'other:bucket-4', 'other:bucket-5'])
+  assert.deepEqual(countOnly, ['bucket-3'])
+  const text = JSON.stringify({ windows, countOnly })
+  assert.ok(!/jane|doe|example|abcdefgh|abcdef1/i.test(text), text)
+  assert.deepEqual(findPrivateData({ windows, countOnly }), [])
+  // Plain bucket names are kept as they are.
+  assert.equal(bucketsFromUsage({ quota: { 'flash-pool': { remaining_fraction: 1 } } }).buckets[0].vendorId, 'flash-pool')
+})
+
 test('windows: remaining becomes used, an epoch reset is dropped, count buckets are set apart', () => {
   const { buckets } = bucketsFromUsage({
     groups: [

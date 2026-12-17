@@ -178,7 +178,7 @@ export const FLAGS = Object.freeze(
     {
       id: 'overage_enabled',
       label: 'Paid overage switched on',
-      text: 'Paid overage was switched on for the account at the start, and the run went ahead only where the owner of the account allows that.',
+      text: 'Paid overage was switched on for the account at the start or during the run, and the run went on only where the owner of the account allows that.',
       level: 'caution',
     },
     {

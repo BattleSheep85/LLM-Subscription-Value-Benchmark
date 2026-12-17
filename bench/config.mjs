@@ -14,8 +14,9 @@ import { findPrivate } from '../shared/privacy.mjs'
 
 export const DEFAULTS = {
   // Idle gate. The run starts only if the plan meter does not move across the wait and no
-  // session transcript on this machine changed recently.
-  idle: { wait_seconds: 300, attempts: 3, recent_activity_minutes: 10 },
+  // session transcript on this machine changed recently. `probe_allowance_pp`: the rise of a
+  // window that the meter probes of two readings can explain (see bench/runner.mjs).
+  idle: { wait_seconds: 300, attempts: 3, recent_activity_minutes: 10, probe_allowance_pp: 0.1 },
   budget: {
     // Most plan meter movement one run may cause, per window kind, in percentage points.
     // A window of a kind the adapter does not recognise counts as "other", so "other" has
@@ -173,6 +174,7 @@ function checkLimits(acct, where, problems) {
   if (!num(i.wait_seconds, 0, 3600)) bad('idle.wait_seconds', 'a number from 0 to 3600')
   if (!int(i.attempts, 1, 100)) bad('idle.attempts', 'a whole number, 1 or more')
   if (!num(i.recent_activity_minutes, 0, 1440)) bad('idle.recent_activity_minutes', 'a number from 0 to 1440')
+  if (!num(i.probe_allowance_pp, 0, 5)) bad('idle.probe_allowance_pp', 'a number from 0 to 5')
   if (!int(acct.suites_per_cell, 0, 100)) bad('suites_per_cell', 'a whole number from 0 to 100')
   if (!num(acct.unit_timeout_seconds, 10, 7200)) bad('unit_timeout_seconds', 'a number from 10 to 7200')
   for (const key of ['allow_overage_enabled', 'allow_billing_unknown']) {

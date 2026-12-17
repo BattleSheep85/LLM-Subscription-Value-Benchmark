@@ -62,6 +62,7 @@ A plan id with no row in `data/plans.json` is a warning in `doctor` and in the d
 | `idle.wait_seconds` | `300` | 0 to 3600 | The wait between two readings of the idle gate. |
 | `idle.attempts` | `3` | 1 to 100, whole | How many waits the gate tries before the run ends as `skipped_not_idle`. |
 | `idle.recent_activity_minutes` | `10` | 0 to 1440 | A local session that used the login this recently counts as "not idle". Only adapters that can see local sessions use it. |
+| `idle.probe_allowance_pp` | `0.1` | 0 to 5 | Where a reading sends a small model request to get the meter, the rise of a window, in points, that the gate puts down to those requests. A window moved when it rose by one display step or more and by more than this. Raise it only when `node bench/cli.mjs sample` shows that the requests of the readings alone move the meter by more. |
 
 ### `budget`
 

@@ -28,6 +28,18 @@
 //                     common.mjs), or `meter.step_pp` when the account sets it. Whether a
 //                     report rounds or truncates is not known. The finer reports ran only
 //                     against the fake.
+//   Overage           Paid overage in use: the rate limit event says isUsingOverage or
+//                     overageInUse, or has rateLimitType "overage". Paid overage switched on
+//                     (overage_enabled): the event's overageEnabled, or overageStatus
+//                     "allowed" / "allowed_warning" (on) and "rejected" (off). Field names
+//                     come from the vendor's SDK types, and a live reading showed "rejected".
+//                     When the event gives no boolean, the finer report decides with
+//                     `rate_limits.extra_usage.is_enabled` (a boolean only), from the
+//                     `usage_report` or the `get_usage` response: the first of the two (in
+//                     `meter.fine_sources` order) that says. That field comes from the SDK
+//                     types and ran only against the fake. An event value that is a
+//                     boolean is kept. The runner refuses to start, and stops a run, while
+//                     overage_enabled is true, unless the account accepts it.
 //   Token mapping     input = inputTokens, cache_read = cacheReadInputTokens,
 //                     cache_write_5m / cache_write_1h = the two cacheCreationEphemeral
 //                     counts, output = outputTokens (the vendor counts thinking tokens
@@ -110,6 +122,9 @@
 //                     or no apiKeySource field, gives "unknown".
 //   Environment       Variables that would move the run to an API key or another provider,
 //                     or override model, effort, thinking or cache settings, are removed.
+//   Privacy           A window name or display name from a meter report that looks like
+//                     private data (an e-mail address, a credential, a long id) never
+//                     becomes part of a window id. Its position in the report replaces it.
 
 import os from 'node:os'
 import path from 'node:path'
@@ -117,7 +132,7 @@ import { readdir, stat, mkdir, writeFile, readFile } from 'node:fs/promises'
 import { runCommand, buildEnv, parseJsonLines } from '../proc.mjs'
 import { emptyUsage } from '../../shared/cost.mjs'
 import { sessionsInFolder } from './claude-transcripts.mjs'
-import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, sameModel, mainModel, substitutedModel } from './common.mjs'
+import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, sameModel, mainModel, substitutedModel, looksPrivate } from './common.mjs'
 
 export const ID = 'claude-code'
 export const VENDOR = 'anthropic'
@@ -161,13 +176,21 @@ const WINDOW_MAP = {
   seven_day: { id: 'weekly', kind: 'weekly', primary: true },
 }
 
-function mapWindowName(name) {
+// A name from the harness becomes part of an id only when it does not look like private
+// data (an e-mail address, a credential, a long id). Otherwise its position in the report
+// stands in for it, which is stable inside one run, as for the opaque scope ids.
+function safeName(name, at) {
+  return looksPrivate(name) ? `n${at}` : slug(name)
+}
+
+function mapWindowName(name, at) {
   if (WINDOW_MAP[name]) return WINDOW_MAP[name]
   if (name.startsWith('seven_day_')) {
-    const scope = name.slice('seven_day_'.length)
-    return { id: `weekly:${slug(scope)}`, kind: 'weekly', scope: slug(scope) }
+    const scope = safeName(name.slice('seven_day_'.length), at)
+    return { id: `weekly:${scope}`, kind: 'weekly', scope }
   }
-  return { id: `other:${slug(name)}`, kind: 'other', scope: slug(name) }
+  const scope = safeName(name, at)
+  return { id: `other:${scope}`, kind: 'other', scope }
 }
 
 // Turn the rows of ONE report into windows. Each row names the source its value came from.
@@ -191,9 +214,9 @@ export function windowsFromRateLimitInfo(info, stepFor = stepTracker()) {
   const source = 'rate_limit_event'
   const uw = info?.unifiedWindows
   if (uw && typeof uw === 'object') {
-    for (const [name, w] of Object.entries(uw)) {
+    for (const [at, [name, w]] of Object.entries(uw).entries()) {
       if (!w || !Number.isFinite(w.utilization)) continue
-      rows.push({ ...mapWindowName(name), source, used_pp: meterValue(w.utilization * 100), resets_at: toIso(w.resetsAt ?? w.resets_at) })
+      rows.push({ ...mapWindowName(name, at), source, used_pp: meterValue(w.utilization * 100), resets_at: toIso(w.resetsAt ?? w.resets_at) })
     }
   }
   // Scoped rows carry an opaque id from the vendor. The id is replaced by a position
@@ -230,17 +253,27 @@ export function windowsFromUsageResponse(resp, stepFor = stepTracker()) {
     if (!Number.isFinite(v)) return
     rows.push({ ...m, source: precise ? 'usage_request' : 'usage_request.utilization', used_pp: meterValue(v), resets_at: toIso(w.resets_at) })
   }
-  for (const [name, w] of Object.entries(rl)) {
+  for (const [at, [name, w]] of Object.entries(rl).entries()) {
     if (name === 'extra_usage' || name === 'model_scoped') continue
-    one(mapWindowName(name), w)
+    one(mapWindowName(name, at), w)
   }
   if (Array.isArray(rl.model_scoped)) {
-    rl.model_scoped.forEach(w => {
-      const s = slug(w?.display_name ?? 'model')
+    rl.model_scoped.forEach((w, at) => {
+      const s = safeName(w?.display_name ?? 'model', at)
       one({ id: `weekly:model:${s}`, kind: 'weekly', scope: s }, w)
     })
   }
   return toWindows(rows, stepFor)
+}
+
+/**
+ * Whether paid overage is switched on, from a finer report: `rate_limits.extra_usage.is_enabled`
+ * of a `get_usage` response or of a `usage_report`. Only a boolean counts. Anything else
+ * gives null (the report does not say).
+ */
+export function overageEnabledFromUsage(report) {
+  const v = report?.rate_limits?.extra_usage?.is_enabled
+  return typeof v === 'boolean' ? v : null
 }
 
 /**
@@ -253,15 +286,15 @@ export function windowsFromUsageReport(report, stepFor = stepTracker()) {
   if (!Array.isArray(limits)) return []
   const rows = []
   const seen = new Set()
-  for (const row of limits) {
+  for (const [at, row] of limits.entries()) {
     if (!row || !Number.isFinite(row.percent)) continue
     let m
     if (row.kind === 'session') m = { id: 'session', kind: 'session' }
     else if (row.kind === 'weekly_all') m = { id: 'weekly', kind: 'weekly', primary: true }
     else {
-      const label = row.scope?.model?.display_name ?? row.scope?.surface?.display_name ?? row.kind ?? 'scoped'
+      const label = safeName(String(row.scope?.model?.display_name ?? row.scope?.surface?.display_name ?? row.kind ?? 'scoped'), at)
       const group = row.group === 'session' ? 'session' : row.group === 'weekly' ? 'weekly' : 'other'
-      m = { id: `${group}:${row.scope?.surface ? 'surface' : 'model'}:${slug(label)}`, kind: group, scope: slug(label) }
+      m = { id: `${group}:${row.scope?.surface ? 'surface' : 'model'}:${label}`, kind: group, scope: label }
     }
     if (seen.has(m.id)) continue
     seen.add(m.id)
@@ -452,8 +485,9 @@ export function createAdapter(account, ctx = {}) {
     return { ok: problems.filter(p => !p.startsWith('scrub_env')).length === 0, version, billing, problems, info }
   }
 
-  // Finer meter reports. Neither costs tokens. Each returns null when this login cannot
-  // read it, and a source that failed once is not tried again in the same run.
+  // Finer meter reports. Neither costs tokens. Each returns its windows and its overage
+  // setting, or null when this login cannot read it. A source that failed once is not tried
+  // again in the same run.
   const fineSources = {
     // Documented, experimental: `/usage` as a prompt returns a synthetic assistant message
     // that carries `usage_report` for claude.ai subscriber logins.
@@ -467,7 +501,7 @@ export function createAdapter(account, ctx = {}) {
         const report = e.usage_report ?? e.message?.usage_report
         if (e.type === 'assistant' && report) {
           const windows = windowsFromUsageReport(report, stepFor)
-          if (windows.length) return windows
+          if (windows.length) return { windows, overageEnabled: overageEnabledFromUsage(report) }
         }
       }
       return null
@@ -498,7 +532,7 @@ export function createAdapter(account, ctx = {}) {
         },
       })
       const windows = response ? windowsFromUsageResponse(response, stepFor) : []
-      return windows.length ? windows : null
+      return windows.length ? { windows, overageEnabled: overageEnabledFromUsage(response) } : null
     },
   }
   const fineOrder = (account.meter?.fine_sources ?? ['usage_report', 'usage_request']).filter(k => fineSources[k])
@@ -506,19 +540,28 @@ export function createAdapter(account, ctx = {}) {
   // "<fine source>|<window id>" -> "fine" or "event": which display a merged reading used.
   const mergedDisplay = new Map()
 
-  async function fineReading() {
+  // The windows come from the first source that answers. With `needOverage` (the live event
+  // did not say whether paid overage is switched on), a later source is asked as well while
+  // the sources before it did not say. Its windows are not used.
+  async function fineReading(needOverage = false) {
+    let first = null
     for (const name of fineOrder) {
       if (fineFailed.has(name)) continue
-      let windows = null
+      let got = null
       try {
-        windows = await fineSources[name]()
+        got = await fineSources[name]()
       } catch {
-        windows = null
+        got = null
       }
-      if (windows) return { windows, source: name }
-      fineFailed.add(name)
+      if (!got) {
+        fineFailed.add(name)
+        continue
+      }
+      if (!first) first = { windows: got.windows, overageEnabled: got.overageEnabled ?? null, source: name }
+      else first.overageEnabled = got.overageEnabled ?? null
+      if (!needOverage || first.overageEnabled != null) break
     }
-    return null
+    return first
   }
 
   function inspect(events) {
@@ -620,7 +663,7 @@ export function createAdapter(account, ctx = {}) {
     const eventWindows = p.rateLimit ? windowsFromRateLimitInfo(p.rateLimit, stepFor) : []
     // 2. A finer report, when this login can read one. It is used only where it agrees
     //    with the reading from step 1.
-    const fine = await fineReading()
+    const fine = await fineReading(typeof p.overage_enabled !== 'boolean')
     let windows = eventWindows
     let source = 'rate_limit_event'
     let note = null
@@ -652,10 +695,14 @@ export function createAdapter(account, ctx = {}) {
       source = fine.source
       note = 'no rate limit event on the probe response'
     }
+    // Whether paid overage is switched on. The live event decides when it gives a boolean.
+    // Otherwise the finer report decides, also one whose windows disagreed with the event:
+    // the runner acts only on true, and a false from the report does no more than null.
+    const overageEnabled = typeof p.overage_enabled === 'boolean' ? p.overage_enabled : (fine?.overageEnabled ?? null)
     if (!windows.length) {
-      return { ok: false, windows: [], source, free: false, probeUnit, overage: p.overage, overage_enabled: p.overage_enabled, limited: p.limited, error: p.error ?? 'the harness reported no plan meter (not a subscription login?)' }
+      return { ok: false, windows: [], source, free: false, probeUnit, overage: p.overage, overage_enabled: overageEnabled, limited: p.limited, error: p.error ?? 'the harness reported no plan meter (not a subscription login?)' }
     }
-    return { ok: true, windows: windows.map(w => ({ ...w, used_pp: meterValue(w.used_pp) })), source, free: false, probeUnit, overage: p.overage, overage_enabled: p.overage_enabled, limited: p.limited, note }
+    return { ok: true, windows: windows.map(w => ({ ...w, used_pp: meterValue(w.used_pp) })), source, free: false, probeUnit, overage: p.overage, overage_enabled: overageEnabled, limited: p.limited, note }
   }
 
   async function runUnit({ prompt, profile, cell, cwd, timeoutMs }) {

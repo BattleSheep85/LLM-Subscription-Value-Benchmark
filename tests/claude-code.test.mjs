@@ -9,6 +9,7 @@ import {
   windowsFromRateLimitInfo,
   windowsFromUsageResponse,
   windowsFromUsageReport,
+  overageEnabledFromUsage,
   usageFromEvents,
   sessionAliases,
   CONFIG_KEYS,
@@ -567,6 +568,89 @@ test('readMeter: overage that is switched on is reported before any of it is in 
   s = await setup({ rateLimit: rateLimit({ overageStatus: undefined, overageDisabledReason: undefined }), usageReport: usageReport(10.4) })
   m = await s.adapter.readMeter()
   assert.equal(m.overage_enabled, null)
+})
+
+test('overageEnabledFromUsage: extra_usage.is_enabled of a finer report, a boolean only', () => {
+  assert.equal(overageEnabledFromUsage(usageResponse()), false)
+  const on = usageResponse()
+  on.rate_limits.extra_usage.is_enabled = true
+  assert.equal(overageEnabledFromUsage(on), true)
+  on.rate_limits.extra_usage.is_enabled = 'true'
+  assert.equal(overageEnabledFromUsage(on), null, 'not a boolean')
+  assert.equal(overageEnabledFromUsage(usageReport()), null, 'extra_usage is null')
+  assert.equal(overageEnabledFromUsage({ rate_limits: { limits: [], extra_usage: { is_enabled: true } } }), true)
+  assert.equal(overageEnabledFromUsage(null), null)
+})
+
+test('readMeter: with no overage statement in the event, extra_usage of the finer report decides', async () => {
+  const silent = rateLimit({ overageStatus: undefined, overageDisabledReason: undefined })
+  const enabled = () => {
+    const r = usageResponse()
+    r.rate_limits.extra_usage.is_enabled = true
+    return r
+  }
+  // The get_usage response says overage is on.
+  let s = await setup({ rateLimit: silent, usageReport: null, usageResponse: enabled() })
+  let m = await s.adapter.readMeter()
+  assert.equal(m.ok, true, m.error)
+  assert.equal(m.source, 'usage_request+rate_limit_event')
+  assert.equal(m.overage_enabled, true)
+  // The usage report says so.
+  s = await setup({ rateLimit: silent, usageReport: { ...usageReport(10.4), rate_limits: { ...usageReport(10.4).rate_limits, extra_usage: { is_enabled: true } } } })
+  m = await s.adapter.readMeter()
+  assert.equal(m.source, 'usage_report+rate_limit_event')
+  assert.equal(m.overage_enabled, true)
+  // The report says off.
+  s = await setup({ rateLimit: silent, usageReport: null, usageResponse: usageResponse() })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, false)
+  // With no rate limit event at all the report still decides.
+  s = await setup({ rateLimit: null, usageReport: null, usageResponse: enabled() })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, true)
+  // A boolean in the event is kept.
+  s = await setup({ rateLimit: rateLimit(), usageReport: null, usageResponse: enabled() })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, false, 'the event said "rejected"')
+})
+
+test('readMeter: when the first finer report does not say whether overage is on, the second one is asked', async () => {
+  const silent = rateLimit({ overageStatus: undefined, overageDisabledReason: undefined })
+  const enabled = usageResponse()
+  enabled.rate_limits.extra_usage.is_enabled = true
+  // usage_report answers with its windows and extra_usage null. get_usage says overage is on.
+  let s = await setup({ rateLimit: silent, usageReport: usageReport(10.4), usageResponse: enabled })
+  let m = await s.adapter.readMeter()
+  assert.equal(m.ok, true, m.error)
+  assert.equal(m.source, 'usage_report+rate_limit_event', 'the windows still come from the first report')
+  assert.equal(m.overage_enabled, true)
+  assert.ok((await s.calls()).some(x => x.args.includes('--input-format')), 'get_usage was asked')
+  // A boolean in the event makes the second request unnecessary.
+  s = await setup({ rateLimit: rateLimit(), usageReport: usageReport(10.4), usageResponse: enabled })
+  m = await s.adapter.readMeter()
+  assert.equal(m.overage_enabled, false)
+  assert.ok(!(await s.calls()).some(x => x.args.includes('--input-format')), 'get_usage was not asked')
+})
+
+test('a window name or display name that looks like private data never reaches a window id', () => {
+  const mail = 'someone@example.com'
+  const resp = usageResponse()
+  resp.rate_limits.model_scoped = [{ display_name: mail, utilization: 5, utilization_precise: 5.5, resets_at: RESET_ISO }, { display_name: 'Opus', utilization: 2, utilization_precise: 2.5, resets_at: RESET_ISO }]
+  resp.rate_limits[`seven_day_${mail}`] = { utilization: 3, utilization_precise: 3.5, resets_at: RESET_ISO }
+  const fromResp = windowsFromUsageResponse(resp)
+  const report = usageReport(10.4)
+  report.rate_limits.limits.push({ kind: 'weekly_scoped', group: 'weekly', percent: 7, resets_at: RESET_ISO, scope: { surface: { display_name: mail } } })
+  const fromReport = windowsFromUsageReport(report)
+  const fromEvent = windowsFromRateLimitInfo({ unifiedWindows: { five_hour: { utilization: 0.3 }, [`seven_day_${mail}`]: { utilization: 0.1 } } })
+  for (const w of [...fromResp, ...fromReport, ...fromEvent]) {
+    const text = JSON.stringify(w)
+    assert.ok(!/someone|example/.test(text), text)
+  }
+  assert.ok(fromResp.some(w => w.id === 'weekly:model:opus'), 'a plain name is kept')
+  assert.ok(fromResp.some(w => w.id === 'weekly:model:n0'), 'the private name is replaced by its position')
+  assert.ok(fromReport.some(w => w.id === 'weekly:model:opus'))
+  assert.ok(fromReport.some(w => /^weekly:surface:n\d+$/.test(w.id)))
+  assert.ok(fromEvent.some(w => /^weekly:n\d+$/.test(w.id)))
 })
 
 // ---- Model check: a unit must run on the model its cell asks for ----
