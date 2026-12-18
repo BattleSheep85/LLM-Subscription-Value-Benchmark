@@ -105,7 +105,7 @@
    "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
    "retrieved": "2026-12-18",
    "verified": "primary_page",
-   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only; no separate cache-write fee on the retrieval date."
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only, with no separate cache-write fee on the retrieval date."
   },
   {
    "vendor": "google",
@@ -121,7 +121,7 @@
    "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
    "retrieved": "2026-12-18",
    "verified": "primary_page",
-   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only; no separate cache-write fee on the retrieval date."
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only, with no separate cache-write fee on the retrieval date. The Vertex AI pricing page (https://cloud.google.com/vertex-ai/generative-ai/pricing, read 2026-12-18) lists a cache-write price of $3.75 for this model, marked \"Pricing for cache write effective January 12, 2027\". The table has no row for it yet."
   },
   {
    "vendor": "google",
@@ -137,7 +137,7 @@
    "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
    "retrieved": "2026-12-18",
    "verified": "primary_page",
-   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only; no separate cache-write fee on the retrieval date."
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only, with no separate cache-write fee on the retrieval date. The Vertex AI pricing page (https://cloud.google.com/vertex-ai/generative-ai/pricing, read 2026-12-18) lists a cache-write price of $1.875 for this model, marked \"Pricing for cache write effective January 12, 2027\". The table has no row for it yet."
   },
   {
    "vendor": "openai",
@@ -170,7 +170,7 @@
      }
     }
    ],
-   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input). The review of 2026-12-18 could not open the OpenAI pricing page and found these prices only on third-party pages, not in an excerpt of the OpenAI page."
   },
   {
    "vendor": "openai",

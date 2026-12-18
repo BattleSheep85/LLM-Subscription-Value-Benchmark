@@ -4,8 +4,9 @@
 // this command line. The program is closed source. Every fact below comes from its public
 // documents (antigravity.google/docs, read 2026-12-17) or its changelog (the latest entry on
 // that date was 1.5.30) unless it is marked as unverified. Unverified facts are detected and
-// reported, never assumed. Nothing here ran against the live service or on Windows. Tests use
-// the fake in tests/fakes.
+// reported, never assumed. No task unit ran against the live service, and nothing ran on
+// Windows. The commands that docs/AUDIT.md lists under "What ran live" ran against
+// agy 1.6.0 on Linux. Tests use the fake in tests/fakes.
 //
 // Vendor-specific choices made here (each one belongs in docs/AUDIT.md as well):
 //
@@ -14,7 +15,7 @@
 //                     JSON leaves out a missing remaining value (instead of printing 0) from
 //                     1.5.28, and before 1.5.24 print mode could resume unrelated interrupted
 //                     conversations in the background and spend quota on them. A version
-//                     newer than 1.5.30 (the newest the research checked) is used and noted.
+//                     newer than 1.6.0 (the newest checked) is used and noted.
 //   Meter source      `agy usage --json`. The changelog says it reads quota "without starting
 //                     a conversation" and without spending quota, so every reading is free.
 //                     A Google collaborator advised against frequent polling of this
@@ -122,8 +123,10 @@
 //                     a time), no Orchestrator unless a cell names it. The CLI has no
 //                     documented switch to skip user-level rules (~/.gemini/GEMINI.md,
 //                     ~/.gemini/AGENTS.md, ~/.gemini/config/, ~/.agents/skills), so the probe
-//                     checks only whether such files exist (no contents are read) and flags
-//                     the run if they do. The login sits in the OS keyring and has no
+//                     checks only whether such files exist and flags the run if they do.
+//                     Hidden files such as .keep do not count. Of all these files only the
+//                     MCP config is read, to see whether it names a server. One that names
+//                     none does not count. The login sits in the OS keyring and has no
 //                     documented way to move, so one OS user holds one Google account and
 //                     config_dir is refused.
 //   Time limit        The process is ended at the unit time limit. The page on unattended
@@ -148,7 +151,9 @@
 //                     numbers allow it, so nothing is counted twice. A run flag says which case
 //                     applied (the result file has no per-unit field for it). No per-model split is
 //                     reported, so all tokens go to the cell's model (or to a `model` field,
-//                     if the result has one). Google bills no cache writes, so those are 0.
+//                     if the result has one). The documented examples have no cache write
+//                     count. A `cache_write_tokens` or `cache_creation_tokens` field, if a
+//                     result has one, goes to the short-lived cache write class.
 //   Model check       The documented JSON result has no model field. The `init` event of
 //                     stream-json has `model` only when it is overridden. The headless page
 //                     says that an unknown `--model` ends the run with an ERROR status and
@@ -179,6 +184,7 @@
 //                     this adapter started. No file contents are read.
 //   Privacy           From /config, /permissions and usage output only booleans, counts,
 //                     bucket ids and numbers are kept. Error text is scrubbed and clipped.
+//                     The MCP config file is read only to see whether it names a server.
 //                     A bucket id or map key that looks like private data (an e-mail
 //                     address, a credential, a long id) is checked before it is made into an
 //                     id, and is replaced by the bucket's position in the answer
@@ -186,7 +192,7 @@
 
 import os from 'node:os'
 import path from 'node:path'
-import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { runCommand, buildEnv, parseJsonLines, sleep as realSleep } from '../proc.mjs'
 import { emptyUsage } from '../../shared/cost.mjs'
 import { toIso, slug, makeWindow, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel, looksPrivate } from './common.mjs'
@@ -512,6 +518,12 @@ const READINGS = [
   { thinking: 'outside', cache: 'outside', total: 'with_cache' },
 ]
 
+/** True when an MCP config names no server: `{}`, or only empty `mcpServers` / `servers`. */
+export function noMcpServers(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return false
+  return Object.entries(json).every(([k, v]) => (k === 'mcpServers' || k === 'servers') && v && typeof v === 'object' && Object.keys(v).length === 0)
+}
+
 /**
  * Normalized usage from the result's `usage` object, with an arithmetic check.
  * @returns {{ usage: object, check: 'fits'|'ambiguous'|'mismatch'|'unchecked', reading: {thinking: string, cache: string} }}
@@ -632,7 +644,6 @@ export function createAdapter(account, ctx = {}) {
   async function userRuleFiles() {
     const candidates = [
       ['.gemini', 'GEMINI.md'], ['.gemini', 'AGENTS.md'], ['.gemini', 'config', 'GEMINI.md'], ['.gemini', 'config', 'AGENTS.md'],
-      ['.gemini', 'antigravity', 'mcp_config.json'],
     ]
     let n = 0
     for (const parts of candidates) {
@@ -642,9 +653,27 @@ export function createAdapter(account, ctx = {}) {
         /* absent */
       }
     }
+    // An MCP config counts unless it names no server at all ({} or {"mcpServers": {}}).
+    // Only that answer is kept. A file that does not parse counts.
+    try {
+      const file = path.join(homeDir, '.gemini', 'antigravity', 'mcp_config.json')
+      if ((await stat(file)).isFile()) {
+        let empty = false
+        try {
+          empty = noMcpServers(JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, '')))
+        } catch {
+          /* unreadable: counts */
+        }
+        if (!empty) n++
+      }
+    } catch {
+      /* absent */
+    }
+    // A folder counts when it holds anything but hidden files (.keep, .DS_Store). A hidden
+    // folder counts: nothing documents that the harness skips one.
     for (const parts of [['.gemini', 'config', 'rules'], ['.agents', 'skills'], ['.gemini', 'config', 'plugins'], ['.gemini', 'antigravity-cli', 'mcp']]) {
       try {
-        if ((await readdir(path.join(homeDir, ...parts))).length) n++
+        if ((await readdir(path.join(homeDir, ...parts), { withFileTypes: true })).some(d => !d.name.startsWith('.') || !d.isFile())) n++
       } catch {
         /* absent */
       }

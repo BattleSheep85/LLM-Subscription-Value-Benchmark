@@ -989,6 +989,6 @@ test('pooled caution flags, weight_sensitivity_unfit, and top-of-page disclosure
   assert.ok(text(section(html, 'about')).includes(copy.disclosure), 'disclosure in About section')
   const row = rowOf(seriesBlock(html, 'usage', x.id), 'a-large')
   assert.match(row, /Token weights do not all fit/)
-  assert.match(row, /User instruction files present/)
+  assert.match(row, /User rules or plugins present/)
   checkMarkup(html, 'index.html')
 })

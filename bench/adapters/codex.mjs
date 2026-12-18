@@ -133,9 +133,16 @@
 //                     them. CODEX_HOME is set to config_dir when one is configured.
 //   Privacy           The app-server answers carry an account id and an e-mail address, and
 //                     session files carry account ids. Only numbers, window lengths, limit ids,
-//                     model names and the plan type wire value are read from them.
+//                     model names and the plan type wire value are kept from them. The
+//                     desktop reader also reads the folder and the start time of a session,
+//                     to match it to the bracket, and keeps neither.
 //   Local activity    Modification times of CODEX_HOME/sessions/**/rollout-*.jsonl, ignoring
 //                     the files of sessions this adapter started.
+//   Desktop tokens    `desktopSessions` reads the rollout files of sessions that ran in the
+//                     bracket folder and started within 5 seconds before the bracket or
+//                     later. Each model gets the tokens of the turns that ran on it. A
+//                     session that started earlier (a resumed chat) is left out whole. At
+//                     most about 20,000 files are read, newest folders first.
 
 import os from 'node:os'
 import path from 'node:path'
@@ -506,12 +513,22 @@ export function summarizeRollout(text) {
     requests: 0,
     maxPrompt: null,
     usage: null,
+    // The same tokens split by the model of the turn they came in. Tokens before the first
+    // model go to the first model named after them.
+    byModel: {},
     snapshot: null,
     otherLimitIds: [],
     balances: [],
     reached: null,
   }
   let prevKey = null
+  let pending = null
+  const addTo = (model, raw, requests, maxPrompt) => {
+    const b = (out.byModel[model] ??= { raw: {}, requests: 0, maxPrompt: null })
+    b.raw = addRaw(b.raw, raw)
+    b.requests += requests
+    if (maxPrompt != null) b.maxPrompt = Math.max(b.maxPrompt ?? 0, maxPrompt)
+  }
   for (const r of parseJsonLines(text)) {
     const p = r.payload && typeof r.payload === 'object' ? r.payload : r
     if (out.startedAtMs == null && typeof r.timestamp === 'string') {
@@ -524,7 +541,13 @@ export function summarizeRollout(text) {
     }
     if (r.type === 'turn_context') {
       if (!out.cwd && typeof p.cwd === 'string' && p.cwd) out.cwd = p.cwd
-      if (typeof p.model === 'string' && SAFE_TOKEN_RE.test(p.model)) out.model = p.model
+      if (typeof p.model === 'string' && SAFE_TOKEN_RE.test(p.model)) {
+        out.model = p.model
+        if (pending) {
+          addTo(p.model, pending.raw, pending.requests, pending.maxPrompt)
+          pending = null
+        }
+      }
       const eff = p.effort ?? p.reasoning_effort
       if (typeof eff === 'string' && SAFE_TOKEN_RE.test(eff)) out.effort = eff
       continue
@@ -541,6 +564,13 @@ export function summarizeRollout(text) {
         out.usage = addRaw(out.usage ?? {}, info.last_token_usage)
         const prompt = int(info.last_token_usage.input_tokens)
         out.maxPrompt = Math.max(out.maxPrompt ?? 0, prompt)
+        if (out.model) addTo(out.model, info.last_token_usage, 1, prompt)
+        else {
+          pending ??= { raw: {}, requests: 0, maxPrompt: null }
+          pending.raw = addRaw(pending.raw, info.last_token_usage)
+          pending.requests++
+          pending.maxPrompt = Math.max(pending.maxPrompt ?? 0, prompt)
+        }
       }
     }
     const rl = p.rate_limits
@@ -989,7 +1019,9 @@ export function createAdapter(account, ctx = {}) {
     const walk = async (dir, depth) => {
       let entries
       try {
-        entries = await readdir(dir, { withFileTypes: true })
+        // Newest first: the folders are dates and the file names start with a time, so the
+        // cap on files read skips the oldest.
+        entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
       } catch {
         return
       }
@@ -1031,7 +1063,9 @@ export function createAdapter(account, ctx = {}) {
     const walk = async (dir, depth) => {
       let entries
       try {
-        entries = await readdir(dir, { withFileTypes: true })
+        // Newest first: the folders are dates and the file names start with a time, so the
+        // cap on files read skips the oldest.
+        entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
       } catch {
         return
       }
@@ -1064,14 +1098,16 @@ export function createAdapter(account, ctx = {}) {
         if (ro.startedAtMs != null && ro.startedAtMs < sinceMs - 5_000) continue
         sessions++
         last = Math.max(last ?? 0, st.mtimeMs)
-        if (ro.usage && ro.model) {
-          const u = normalizeUsage(ro.usage)
-          if (ro.requests) {
-            u.requests = ro.requests
-            u.max_prompt_tokens = ro.maxPrompt
-            requests += ro.requests
+        // Each model gets the tokens of its own turns: a person can switch models in a
+        // desktop session.
+        for (const [model, b] of Object.entries(ro.byModel)) {
+          const u = normalizeUsage(b.raw)
+          if (b.requests) {
+            u.requests = b.requests
+            u.max_prompt_tokens = b.maxPrompt
+            requests += b.requests
           }
-          addUsageByModel(byModel, { [ro.model]: u })
+          addUsageByModel(byModel, { [model]: u })
         }
       }
     }

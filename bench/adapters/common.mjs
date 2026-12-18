@@ -23,7 +23,8 @@
 //
 // `probeUnit` is set when reading the meter itself used plan allowance (some harnesses show
 // the meter only on a model response). The runner records it as a unit of role
-// "meter_probe", so its tokens count as own usage like any other. Its `billing` is checked
+// "meter_probe". Its tokens count as work only when it ran on the model of the block it
+// falls in (see the probe paragraph of docs/METHODOLOGY.md). Its `billing` is checked
 // on every reading, as for a unit: a value other than "subscription" or "unknown" ends the
 // run as "skipped_auth" before the first unit, and stops it with the flag
 // not_subscription_billing after that. The idle check allows the small rise of the meter

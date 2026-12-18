@@ -1048,3 +1048,41 @@ test('desktopSessions reads rollout files matching cwd since the bracket start a
     await t.cleanup()
   }
 })
+
+test('desktopSessions gives each model the tokens of its own turns, and skips files written before the bracket', async () => {
+  const t = await setup()
+  try {
+    const dir = path.join(t.home, 'sessions', '2026', '12', '18')
+    await mkdir(dir, { recursive: true })
+    const nowMs = Date.now()
+    const ts = new Date(nowMs).toISOString()
+    const usage = (input, out) => ({ input_tokens: input, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: out, reasoning_output_tokens: 0 })
+    const tokens = (last, total) => JSON.stringify({ timestamp: ts, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: total, last_token_usage: last } } })
+    // A person switched models halfway through the session.
+    const lines = [
+      JSON.stringify({ timestamp: ts, type: 'session_meta', payload: { id: '44444444-4444-4444-4444-444444444444', cwd: t.work, source: 'desktop' } }),
+      JSON.stringify({ timestamp: ts, type: 'turn_context', payload: { model: 'test-model-a', effort: 'high' } }),
+      tokens(usage(1000, 100), usage(1000, 100)),
+      JSON.stringify({ timestamp: ts, type: 'turn_context', payload: { model: 'test-model-b', effort: 'high' } }),
+      tokens(usage(3000, 300), usage(4000, 400)),
+    ]
+    await writeFile(path.join(dir, 'rollout-2026-12-18T10-00-00-44444444-4444-4444-4444-444444444444.jsonl'), lines.join('\n') + '\n')
+    // A matching session whose file was last written before the bracket.
+    const stale = path.join(dir, 'rollout-2026-12-18T09-00-00-55555555-5555-5555-5555-555555555555.jsonl')
+    await writeFile(stale, lines.join('\n').replaceAll('44444444', '55555555') + '\n')
+    await utimes(stale, new Date(nowMs - 3_600_000), new Date(nowMs - 3_600_000))
+    const res = await t.adapter.desktopSessions(t.work, nowMs - 1000)
+    assert.equal(res.sessions, 1)
+    assert.equal(res.requests, 2)
+    assert.equal(res.usage_by_model['test-model-a'].input, 1000)
+    assert.equal(res.usage_by_model['test-model-a'].output, 100)
+    assert.equal(res.usage_by_model['test-model-b'].input, 3000)
+    assert.equal(res.usage_by_model['test-model-b'].output, 300)
+    // The whole-session sum is unchanged.
+    const s = summarizeRollout(lines.join('\n'))
+    assert.equal(s.usage.input_tokens, 4000)
+    assert.equal(s.model, 'test-model-b')
+  } finally {
+    await t.cleanup()
+  }
+})

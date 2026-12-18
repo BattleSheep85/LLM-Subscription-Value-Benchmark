@@ -14,10 +14,11 @@ The benchmark does not measure the quality of a model or its speed.
 
 ## What ran live and what did not
 
-Read this before you trust a number. The date of this status is 2026-12-17.
+Read this before you trust a number. The date of this status is 2026-12-18.
 
 - The adapter `claude-code` ran against the live service on Linux in the build session, with one small model. Its present flags for task units ran only against a stand-in program.
-- The adapters `antigravity`, `codex` and `command` ran only against stand-in programs.
+- The adapter `antigravity` ran a few commands against the live harness on Linux on 2026-12-18 (version 1.6.0). No task unit ran live. `docs/AUDIT.md` lists the commands.
+- The adapters `codex` and `command` ran only against stand-in programs.
 - Nothing ran on Windows.
 - The desktop comparison never ran with a real desktop app.
 - The deploy to GitHub Pages did not run.

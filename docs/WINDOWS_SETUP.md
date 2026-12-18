@@ -321,7 +321,7 @@ Nobody checked for this project which desktop app has a scheduler, or how such a
 - The work folder is `<work_dir>\desktop\<account id>\<task>`. Without the key `work_dir` it is in the folder `.llm-sub-bench` of your home folder. The command resets the folder before each measurement.
 - The command reads the meter through the command-line harness of the same account. So the app and the harness must have the same login.
 - The result records the billing of the desktop task as `unknown`. Nothing shows the benchmark how the vendor billed the app.
-- Only the adapter `claude-code` looks for token counts of a desktop session. For each other adapter the result has meter movement only, with the flag `no_token_report`.
+- The adapters `claude-code` and `codex` look for token counts of a desktop session. For each other adapter the result has meter movement only, with the flag `no_token_report`.
 - The keys `desktop.adapter`, `desktop.model` and `desktop.effort` set the labels of the result. The options `--surface`, `--model` and `--effort` do the same for one measurement.
 - `--no-save` measures and writes no file. `bracket` has no dry run.
 - The budget of points does not apply. A bracket measures one task.

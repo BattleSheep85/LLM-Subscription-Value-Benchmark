@@ -1637,3 +1637,117 @@ test('suiteSize invariance: an excluded odd run with huge token count does not d
   assert.ok(Math.abs(sWithOdd.suite.work_units - sClean.suite.work_units) < 1e-9, `suiteSize leaked dropped run: ${sWithOdd.suite.work_units} vs ${sClean.suite.work_units}`)
   assert.ok(Math.abs(sWithOdd.windows.weekly.pp_per_suite.median - sClean.windows.weekly.pp_per_suite.median) < 1e-9)
 })
+
+// ---------------------------------------------------------------------------------------
+// Review of the change that added per-run suite sizes, probe matching and the shifted grid
+
+test('weight_sensitivity: the other weightings use the same runs, spare runs included', () => {
+  // Input tokens only, so every weighting counts the same work and the figure cannot move.
+  const run = (w, { scale = 1, tasks = SUITE, suites = 3 } = {}) => {
+    const rnd = rng(w + 1)
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, rates: { p1: 3 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.01, offset: 0.003, startPp: 10 + 20 * rnd() }] })
+    sim.read().read()
+    for (let i = 0; i < suites; i++) for (const t of tasks) sim.unit({ model: 'p1', task: t, wu: TASK_WORK[t] * scale * (0.85 + 0.3 * rnd()) }).read()
+    return sim.wait(60_000).read().result()
+  }
+  // The tasks used twice the tokens in the three older runs.
+  const fell = summarize([run(0, { scale: 2 }), run(1, { scale: 2 }), run(2, { scale: 2 }), run(3), run(4)], PRICING, PLANS).series[0].cells[0]
+  assert.ok(fell.windows.weekly.spare_run_ids.length > 0, 'the precision target left spare runs')
+  assert.ok(fell.weight_sensitivity < 1e-9, String(fell.weight_sensitivity))
+  assert.equal(fell.weight_sensitivity_unfit, false)
+  // The newest run has no unit of t3: only the spare runs complete the suite.
+  const partial = summarize([run(0), run(1), run(2), run(3, { tasks: ['t1', 't2'], suites: 30 })], PRICING, PLANS).series[0].cells[0]
+  assert.ok(partial.windows.weekly.spare_run_ids.length > 0)
+  assert.ok(partial.weight_sensitivity < 1e-9, String(partial.weight_sensitivity))
+  assert.equal(partial.weight_sensitivity_unfit, false)
+})
+
+test('weight_sensitivity: the other weightings use the display step of the main figure', () => {
+  // Input tokens only, so every weighting counts the same work and the true sensitivity is 0.
+  // The display moves in whole points but declares 0.5. The rate rises four times after the
+  // fifth run, and the figure since that change has a step of 0.5 from its own runs. Over all
+  // seven runs the step is 1.
+  const run = (w, rate, seed) => {
+    const rnd = rng(seed)
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, rates: { p1: rate }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: 0.37, startPp: 5 + Math.floor(60 * rnd()) + 0.2 }] })
+    sim.read().read()
+    for (let i = 0; i < 3; i++) for (const t of SUITE) sim.unit({ model: 'p1', task: t, wu: TASK_WORK[t] * (0.85 + 0.3 * rnd()) }).read()
+    const r = sim.wait(60_000).read().result()
+    for (const e of r.events) if (e.type === 'meter') for (const x of e.windows) x.step_pp = 0.5
+    return r
+  }
+  const runs = Array.from({ length: 7 }, (_, w) => run(w, w < 5 ? 1.5 : 6, 2400 + w))
+  const c = summarize(runs, PRICING, PLANS).series[0].cells[0]
+  assert.ok(c.windows.weekly.cut_at, 'the figure is cut at the change')
+  assert.equal(c.windows.weekly.step_pp, 0.5)
+  assert.equal(c.weight_sensitivity, 0)
+  assert.equal(c.weight_sensitivity_unfit, false)
+})
+
+test('meter probes: a probe on the model of the block counts as its work under a short cell name', () => {
+  // The harness takes the short name "small" for the cell and reports the full id for the
+  // task units and for the probe. Every probe costs the meter at the rate of the cell.
+  const figure = (cellName, probeId) => {
+    const sim = new Sim({ rates: {}, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.001, offset: 0.0003, startPp: 10 }] })
+    const probe = () => sim.unit({ model: 'small', task: 'meter_probe', role: 'meter_probe', wu: 0.02, pp: 0.02, usage: { [probeId]: { ...emptyUsage(), input: 20_000 } } }).read()
+    probe()
+    probe()
+    for (let s = 0; s < 3; s++) for (const t of SUITE) {
+      sim.unit({ model: cellName, task: t, pp: TASK_WORK[t], usage: { 'vendor-small-5': { ...emptyUsage(), input: Math.round(TASK_WORK[t] * 1e6) } } })
+      probe()
+    }
+    return analyzeResult(sim.wait(60_000).read().result(), PRICING).cells.find(c => c.model === cellName).windows.weekly
+  }
+  const short = figure('small', 'vendor-small-5')
+  const full = figure('vendor-small-5', 'vendor-small-5')
+  assert.ok(Math.abs(short.pp_per_suite.median - 1) < 0.005, String(short.pp_per_suite.median))
+  assert.equal(short.work_spanned, full.work_spanned)
+  // A probe on another model stays out of the work of the block.
+  const other = figure('small', 'vendor-other-1')
+  assert.ok(other.work_spanned < short.work_spanned)
+})
+
+test('meter probes: a probe on a helper model that the task units also used is not work of the block', () => {
+  // The units of a large model also report a little use of a small helper model. The probe
+  // runs on that small model. It did not run on the model of the block, so its tokens stay
+  // out of the work, with the helper or without it.
+  const figure = helper => {
+    const sim = new Sim({ rates: {}, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.001, offset: 0.0003, startPp: 10 }] })
+    const probe = () => sim.unit({ model: 'vendor-large-5', task: 'meter_probe', role: 'meter_probe', wu: 0.02, pp: 0.004, usage: { 'vendor-small-5': { ...emptyUsage(), input: 20_000 } } }).read()
+    probe()
+    probe()
+    for (let s = 0; s < 4; s++) for (const t of SUITE) {
+      const usage = { 'vendor-large-5': { ...emptyUsage(), input: Math.round(TASK_WORK[t] * 1e6), output: 1000 } }
+      if (helper) usage['vendor-small-5'] = { ...emptyUsage(), input: 1000, output: 10 }
+      sim.unit({ model: 'vendor-large-5', task: t, pp: TASK_WORK[t], usage })
+      probe()
+    }
+    return analyzeResult(sim.wait(60_000).read().result(), PRICING).cells.find(c => c.model === 'vendor-large-5').windows.weekly
+  }
+  const plain = figure(false)
+  const withHelper = figure(true)
+  // The helper adds a little work of its own (1,050 units of weight per unit), the probes none.
+  assert.ok(withHelper.work_spanned - plain.work_spanned < 0.02, `${plain.work_spanned} ${withHelper.work_spanned}`)
+  assert.ok(Math.abs(withHelper.pp_per_suite.median / plain.pp_per_suite.median - 1) < 0.02, `${plain.pp_per_suite.median} ${withHelper.pp_per_suite.median}`)
+})
+
+test('displayStep: values near one another are no grid when a rise is off it', () => {
+  // A whole-percent display that moved from 40 to 42 in steps of 1. Before the fix the
+  // three values fitted a "step" of 41.
+  assert.equal(displayStep([[40, 41, 42]], 1), 1)
+  assert.equal(displayStep([[60, 61, 62, 63]], 1), 1)
+  // The same values from runs in which the window did not move: no rise to rule the step out,
+  // but values on one grid line are one piece of evidence, not three.
+  assert.equal(displayStep([[40], [41], [42]], 1), 1)
+  assert.equal(displayStep([[40, 40], [41, 41], [42, 42]], 1), 1)
+  assert.equal(displayStep([[60, 60, 60], [61, 61], [62]], 1), 1)
+  const sim = new Sim({ rates: { p1: 0.4 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 1, offset: 0.37, startPp: 40 }] })
+  sim.read().read()
+  for (let i = 0; i < 5; i++) sim.suite('p1')
+  const a = analyzeResult(sim.wait(60_000).read().result(), PRICING)
+  assert.equal(a.windows.weekly.step_pp, 1)
+  assert.ok(!a.flags.some(f => f.startsWith('coarser_step_seen')), a.flags.join(','))
+  assert.equal(cellOf(a, 'p1').windows.weekly.status, 'estimate')
+})

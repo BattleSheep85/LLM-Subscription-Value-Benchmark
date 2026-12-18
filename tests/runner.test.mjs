@@ -586,3 +586,41 @@ test('rotation helpers', () => {
   assert.deepEqual(rotate([], 4), [])
   assert.equal(weekIndex(new Date('1970-01-08T00:00:00Z')), 1)
 })
+
+test('a task of the repeated model that keeps failing does not keep the run from stopping at the precision target', async () => {
+  // Every "feature" unit of the small model fails with its tokens reported, so the model
+  // never completes a suite. Two tries of every task are enough to stop.
+  for (const step of [0.01, 0.1]) {
+    const adapter = createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 }, step, offsetPp: 0.03, jitter: 0.2, seed: 3 })
+    const runUnit = adapter.runUnit.bind(adapter)
+    adapter.runUnit = async a => {
+      const r = await runUnit(a)
+      return a.cell.model === 'sim-small' && /feature/.test(a.prompt) ? { ...r, ok: false, error: 'simulated task failure' } : r
+    }
+    const r = await go(account({ filler: SMALL, budget: { max_pp: { session: 100 } } }), adapter)
+    assert.equal(r.status_detail, 'precision target reached', `step ${step}`)
+    const small = r.events.filter(e => e.type === 'unit' && e.cell.model === 'sim-small')
+    assert.equal(small.length, 2 * simWorkload.SUITE.length, `step ${step}`)
+  }
+})
+
+test('one failed try of a task does not let the run stop before two good tries of it', async () => {
+  // Only the first "feature" unit of the small model fails (a time-out). One more try gives
+  // the second complete suite, so the run must not stop at one.
+  for (const step of [0.01, 0.1]) {
+    const adapter = createSimAdapter({ rates: { 'sim-small': 2, 'sim-large': 4 }, step, offsetPp: 0.03, jitter: 0.2, seed: 3 })
+    const runUnit = adapter.runUnit.bind(adapter)
+    let failed = false
+    adapter.runUnit = async a => {
+      const r = await runUnit(a)
+      if (!failed && a.cell.model === 'sim-small' && /feature/.test(a.prompt)) {
+        failed = true
+        return { ...r, ok: false, error: 'timed out' }
+      }
+      return r
+    }
+    const r = await go(account({ filler: SMALL, budget: { max_pp: { session: 100 } } }), adapter)
+    const good = r.events.filter(e => e.type === 'unit' && e.role !== 'meter_probe' && e.cell.model === 'sim-small' && e.ok)
+    for (const t of simWorkload.SUITE) assert.ok(good.filter(e => e.task === t).length >= 2, `step ${step} task ${t}: ${r.status_detail}`)
+  }
+})

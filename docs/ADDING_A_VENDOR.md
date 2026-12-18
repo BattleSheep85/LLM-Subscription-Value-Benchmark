@@ -304,7 +304,7 @@ All methods are async.
 
 A window has `id`, `kind`, `used_pp` and `step_pp`. It can have `resets_at`, `scope`, `primary`, `spread_pp` and `unit`. Build it with `makeWindow`.
 
-`probeUnit` is for a harness that shows its meter only on a model response. The runner records it as a task unit with the role `meter_probe`, so its tokens count as work.
+`probeUnit` is for a harness that shows its meter only on a model response. The runner records it as a task unit with the role `meter_probe`. Its tokens count as work only when it ran on the model of the block it falls in. `docs/METHODOLOGY.md` gives the rule.
 
 `overage` is true when paid overage is in use. `overage_enabled` is true when the harness shows that paid overage is switched on. Null says that the harness does not tell.
 

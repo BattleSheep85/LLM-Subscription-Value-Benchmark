@@ -144,13 +144,16 @@ export function displayStep(instances, declared) {
   const values = [...new Set(lists.flat().filter(v => v > 2 * VALUE_UNIT))]
   if (!values.length) return declared
   const rises = lists.flatMap(vs => vs.slice(1).map((v, i) => v - vs[i]).filter(r => r > 2 * VALUE_UNIT))
-  // Starting values that repeat (a run that always follows the same job) count once.
-  const starts = new Set(lists.map(vs => vs[0]).filter(v => v > 2 * VALUE_UNIT)).size
+  // Starting values that repeat (a run that always follows the same job) count once. So do
+  // starting values on one grid line of the step under test: 40, 41 and 42 all sit near one
+  // line of a step of 41, and that a step can be fit to values near one another proves nothing.
+  const startVals = [...new Set(lists.map(vs => vs[0]).filter(v => v > 2 * VALUE_UNIT))]
   // `width`: how wide a slot around each grid line counts as on it. `tries`: how many
   // grids the search looked at.
   const enough = (S, width, tries) => {
     if (!(S >= 2 * declared * (1 - 1e-9))) return false
     // The grid was read off the values themselves, so the first of them proves nothing.
+    const starts = new Set(startVals.map(v => Math.round(v / S))).size
     const evidence = starts + new Set(rises.map(r => Math.round(r / S))).size - 1
     return evidence > 0 && tries * (width / S) ** evidence <= (1 / STEP_ODDS) * (1 + 1e-9)
   }
@@ -163,7 +166,11 @@ export function displayStep(instances, declared) {
   // the declared step that three or more values fit.
   if (best === declared && values.length >= 3) {
     const loose = commonStep(values, declared, 20 * declared)
-    if (loose != null && enough(loose, 2 * declared, Math.min(...values) / loose)) best = Math.max(best, Number(loose.toPrecision(6)))
+    // Values near one another all sit near one grid line of a step as large as themselves
+    // (40, 41 and 42 near a step of 41). On such a grid a rise moves the display by a whole
+    // step or more, so a rise that is not on the grid rules the step out.
+    const risesFit = S => rises.every(r => Math.round(r / S) >= 1 && Math.abs(r - Math.round(r / S) * S) <= 2 * declared)
+    if (loose != null && risesFit(loose) && enough(loose, 2 * declared, Math.min(...values) / loose)) best = Math.max(best, Number(loose.toPrecision(6)))
   }
   // Shifted grid test: a display that steps by S with a fixed non-zero offset (for example
   // 9.5, 10.5, 12.5 on a 0.1-declared source, or 19.718, 20.718, 22.718 on 0.001) does not
@@ -175,7 +182,6 @@ export function displayStep(instances, declared) {
     if (riseStep >= 10 * declared * (1 - 1e-9) && riseStep > best) {
       const riseMults = new Set(rises.map(r => Math.round(r / riseStep))).size
       const allVals = lists.flat()
-      const startVals = [...new Set(lists.map(vs => vs[0]).filter(v => v > 2 * VALUE_UNIT))]
       const sameResidue =
         allVals.length > 0 &&
         allVals.every(v => {
@@ -406,9 +412,27 @@ function sameModelId(wanted, reported) {
   return /^\d{4}-?\d{2}-?\d{2}$/.test(reported.slice(wanted.length + 1))
 }
 
-function probeMatchesBlock(blockModel, usageByModel) {
+// A meter probe ran on the model of a block when every model it reports is the block's model
+// or the model that did most of the output of a good task unit of the same cell in the run.
+// A harness can take a short name for the cell and report the full id, so that id counts
+// too. A helper model that a unit also used does not: a probe on it ran on another model.
+// The ids come from the whole run, so the order of units and probes does not matter.
+function probeMatchesBlock(block, usageByModel, ranOn) {
   const models = Object.keys(usageByModel || {})
-  return models.length > 0 && models.every(m => sameModelId(blockModel, m))
+  const ids = ranOn.get(block.key)
+  return models.length > 0 && models.every(m => sameModelId(block.model, m) || (ids != null && ids.has(m)))
+}
+
+// The model with the most output tokens in one usage report, then the most tokens of all.
+function mainModelOf(usageByModel) {
+  const n = v => (Number.isFinite(v) ? v : 0)
+  let best = null
+  for (const [m, u] of Object.entries(usageByModel || {})) {
+    const out = n(u?.output)
+    const all = out + n(u?.input) + n(u?.cache_read) + n(u?.cache_write_5m) + n(u?.cache_write_1h)
+    if (!best || out > best.out || (out === best.out && all > best.all)) best = { m, out, all }
+  }
+  return best ? best.m : null
 }
 
 /**
@@ -440,6 +464,16 @@ export function analyzeResult(result, pricing) {
   let sumSq = 0 // sum of squared unit sizes in the block, for the work tolerance
   let taskSeen = false
   let tasksSinceReading = 0
+  // The model ids that the good task units of each cell ran on (see probeMatchesBlock).
+  const ranOn = new Map()
+  for (const e of result.events) {
+    if (e.type !== 'unit' || e.role === 'meter_probe' || e.ok !== true || !e.cell) continue
+    const main = mainModelOf(e.usage_by_model)
+    if (!main) continue
+    const key = cellKey(e.cell)
+    if (!ranOn.has(key)) ranOn.set(key, new Set())
+    ranOn.get(key).add(main)
+  }
 
   for (const e of result.events) {
     if (e.type === 'meter') {
@@ -472,13 +506,15 @@ export function analyzeResult(result, pricing) {
     if (e.overage) flags.add('overage_in_use')
     if (e.billing && e.billing !== 'subscription' && e.billing !== 'unknown') flags.add('not_subscription_billing')
     if (e.role === 'meter_probe') {
-      // A request the harness made to read the meter is own usage too. Count its tokens in
-      // the block's work axis only when the probe ran on the same model as the block:
-      // adding tokens from a cheaper probe model 1-for-1 into a heavier model's denominator
-      // inflates counted work without moving the meter proportionally.
+      // A request the harness made to read the meter is own usage too. Its tokens count as
+      // work of the block only when the probe ran on the model of the block. A probe on
+      // another model can cost the meter more or less per token than the block's model, so
+      // neither choice is exact for it: counted 1 for 1 it moves the rate down, left out it
+      // leaves its meter cost on the block and moves the rate up. Its share of the work
+      // sets the flag meter_requests_over_5pct_of_work.
       nProbeUnits++
       if (block && c.c) {
-        if (probeMatchesBlock(block.model, e.usage_by_model)) {
+        if (probeMatchesBlock(block, e.usage_by_model, ranOn)) {
           USAGE_KEYS.forEach((_, i) => (cum[i] += c.c[i]))
         }
         block.probe_work += work(c.c)
@@ -696,7 +732,7 @@ function cellMainWindow(main, windows) {
     if (mSteps > 0) return main.id
     let scopedBest = null
     for (const [id, w] of Object.entries(windows)) {
-      if (id === main.id || w.kind !== main.kind || w.unit !== main.unit) continue
+      if (id === main.id || !w.scope || w.kind !== main.kind || w.unit !== main.unit) continue
       const steps = w.step_pp > 0 ? (w.moved_pp ?? 0) / w.step_pp : 0
       if (steps > 0 && (!scopedBest || steps > scopedBest.steps || (steps === scopedBest.steps && id < scopedBest.id))) scopedBest = { id, steps }
     }
@@ -717,7 +753,7 @@ export function mainEstimate(analysis, cell) {
   const main = mainWindow(analysis)
   if (!c || !main) return null
   const windows = {}
-  for (const [id, e] of Object.entries(c.windows)) windows[id] = { ...e, kind: analysis.windows[id].kind, unit: analysis.windows[id].unit }
+  for (const [id, e] of Object.entries(c.windows)) windows[id] = { ...e, kind: analysis.windows[id].kind, scope: analysis.windows[id].scope, unit: analysis.windows[id].unit }
   const id = cellMainWindow(main, windows)
   return id ? c.windows[id] : null
 }
@@ -880,6 +916,9 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     const declared = Math.min(...group.map(x => x.q_declared ?? x.q))
     stepOf.set(src, displayStep(group.flatMap(x => x.instances ?? []), declared))
   }
+  // A figure checked against another one takes its display steps, so that both stand on the
+  // same grid.
+  if (opts.steps) for (const [src, s] of opts.steps) stepOf.set(src, s)
   const stepFor = h => stepOf.get(h.c.raw.series[windowId].source) ?? h.c.raw.series[windowId].q
   const segmentsOf = h => seriesSegments(h.c.raw.series[windowId], { lag, weights: opts.weights, q: stepFor(h) })
   const estimate = (group, customSize = null) => estimateRate(null, axis, customSize ?? sizeFor(group), group.map(k => k.segments))
@@ -912,6 +951,9 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
   let oldestKept = null
   if (opts.runIds) {
     kept = [...same].reverse().filter(h => opts.runIds.includes(h.a.run_id)).map(h => ({ h, segments: segmentsOf(h) }))
+    // The spare runs of the figure that this one is checked against: they give the size of
+    // a suite, so that the two figures stand on the same runs.
+    spare = same.map(h => h.a.run_id).filter(id => (opts.spareIds ?? []).includes(id))
   } else {
     let lo = 0
     let hi = Infinity
@@ -1161,6 +1203,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
   }
   hide(out, 'odd_high', same.map(h => h.a.run_id).filter(id => high.has(id)))
   hide(out, 'suite_size', finalSize)
+  hide(out, 'steps', stepOf)
   return hide(out, 'q', est.q)
 }
 
@@ -1443,7 +1486,7 @@ export function poolSeries(poolable, plan, opts = {}) {
       ownFirm(p, cutClear[id] ? at : null)
       const meta = [...e.ci.sameAxis].reverse().map(a => a.windows[id]).find(Boolean)
       const winSize = p.suite_size ?? e.ci.size
-      e.ci.windows[id] = hide(hide({ kind: meta.kind, scope: meta.scope, unit: meta.unit, ...p, latest: e.ci.lastCell.windows[id] ?? null, value: valueOf(p, winSize, meta, plan) }, 'q', p.q), 'suite_size', winSize)
+      e.ci.windows[id] = hide(hide(hide({ kind: meta.kind, scope: meta.scope, unit: meta.unit, ...p, latest: e.ci.lastCell.windows[id] ?? null, value: valueOf(p, winSize, meta, plan) }, 'q', p.q), 'suite_size', winSize), 'steps', p.steps)
     }
   }
   const out = []
@@ -1487,8 +1530,9 @@ export function poolSeries(poolable, plan, opts = {}) {
       let worst = null
       let unfit = false
       for (const weights of Object.values(ALT_WEIGHTS)) {
-        // The same runs, so that only the weighting differs.
-        const alt = poolCellWindow(sameAxis, cell, m.window_id, { weights, runIds: m.run_ids })
+        // The same runs and the same display steps, so that only the weighting differs. The
+        // spare runs give the size of a suite in both figures.
+        const alt = poolCellWindow(sameAxis, cell, m.window_id, { weights, runIds: m.run_ids, spareIds: m.spare_run_ids, steps: m.steps })
         if (alt && alt.pp_per_suite) {
           const delta = Math.abs(alt.pp_per_suite.median / m.pp_per_suite.median - 1)
           worst = worst == null ? delta : Math.max(worst, delta)

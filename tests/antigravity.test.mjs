@@ -15,6 +15,7 @@ import {
   normalizeUsage,
   inspectConfig,
   countAllowRules,
+  noMcpServers,
   agyErrorFrom,
   parseOutputJson,
   MIN_VERSION,
@@ -1087,6 +1088,41 @@ test('a full run with the fake harness produces a valid, private-data-free resul
     assert.equal(Math.round((last - first) * 1000) / 1000, 9)
     const text = JSON.stringify(result)
     for (const secret of ['person@example.com', '/home/someone', t.home]) assert.ok(!text.includes(secret), secret)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('probe: an MCP config that names no server and hidden files in a rule folder are not user rules', async () => {
+  assert.equal(noMcpServers({}), true)
+  assert.equal(noMcpServers({ mcpServers: {} }), true)
+  assert.equal(noMcpServers({ mcpServers: { tool: { command: 'x' } } }), false)
+  assert.equal(noMcpServers({ other: 1 }), false, 'a shape the code does not know counts')
+  assert.equal(noMcpServers([]), false)
+  const t = await setup()
+  try {
+    await mkdir(path.join(t.home, '.gemini', 'antigravity'), { recursive: true })
+    await mkdir(path.join(t.home, '.gemini', 'antigravity-cli', 'mcp'), { recursive: true })
+    await writeFile(path.join(t.home, '.gemini', 'antigravity', 'mcp_config.json'), '{"mcpServers":{}}')
+    await writeFile(path.join(t.home, '.gemini', 'antigravity-cli', 'mcp', '.keep'), '')
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true)
+    assert.equal(p.info.user_rule_files, 0)
+    assert.ok(!t.adapter.flags.includes('user_rules_present'), t.adapter.flags.join(','))
+    // A server in the config, or a file that does not parse, counts.
+    await writeFile(path.join(t.home, '.gemini', 'antigravity', 'mcp_config.json'), '{"mcpServers":{"tool":{"command":"x"}}}')
+    assert.equal((await t.adapter.probe()).info.user_rule_files, 1)
+    await writeFile(path.join(t.home, '.gemini', 'antigravity', 'mcp_config.json'), '{not json')
+    assert.equal((await t.adapter.probe()).info.user_rule_files, 1)
+    await writeFile(path.join(t.home, '.gemini', 'antigravity-cli', 'mcp', 'server.json'), '{}')
+    assert.equal((await t.adapter.probe()).info.user_rule_files, 2)
+    // An empty config saved with a byte order mark names no server either.
+    await writeFile(path.join(t.home, '.gemini', 'antigravity', 'mcp_config.json'), '\uFEFF{"mcpServers":{}}')
+    assert.equal((await t.adapter.probe()).info.user_rule_files, 1)
+    // A hidden folder in a rule folder counts: nothing says the harness skips it.
+    await mkdir(path.join(t.home, '.agents', 'skills', '.system', 'review'), { recursive: true })
+    await writeFile(path.join(t.home, '.agents', 'skills', '.system', 'review', 'SKILL.md'), 'x')
+    assert.equal((await t.adapter.probe()).info.user_rule_files, 2)
   } finally {
     await t.cleanup()
   }
