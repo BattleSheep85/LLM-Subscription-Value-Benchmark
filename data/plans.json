@@ -1,0 +1,223 @@
+{
+ "schema_version": 1,
+ "notes": "Prices are monthly billing in USD, before tax, for web subscriptions. A claim is the vendor's own statement of how much more usage a plan gives than a base plan. Bundled extras (API credits, other products) are listed in notes and are not part of any measured figure.",
+ "plans": [
+  {
+   "id": "anthropic/pro",
+   "vendor": "anthropic",
+   "name": "Claude Pro",
+   "price_usd_month": 20,
+   "claims": [],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "$20 billed monthly, or $200 a year. Plan card: \"More usage than Free, every 5 hours and every week\". Fable models are paid with usage credits on this plan."
+  },
+  {
+   "id": "anthropic/max",
+   "vendor": "anthropic",
+   "name": "Claude Max",
+   "price_usd_month": 100,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "session",
+     "multiple": 5,
+     "quote": "5x Pro usage every 5 hours and every week",
+     "source_url": "https://claude.com/pricing"
+    },
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "weekly",
+     "multiple": 5,
+     "quote": "5x Pro usage every 5 hours and every week",
+     "source_url": "https://claude.com/pricing"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "former_names": [
+    "Max 5x"
+   ],
+   "notes": "Also includes $100 a month of API credit, which the vendor says does not change usage limits. Fable is included up to half the weekly limit. Not counted in any measured figure."
+  },
+  {
+   "id": "anthropic/ultra",
+   "vendor": "anthropic",
+   "name": "Claude Ultra",
+   "price_usd_month": 200,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "weekly",
+     "multiple": 10,
+     "quote": "10x Pro usage every week",
+     "source_url": "https://claude.com/pricing"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "former_names": [
+    "Max 20x"
+   ],
+   "notes": "Renamed from Max 20x on October 30, 2026 (https://claude.com/changelog/ultra-plan). Plan card: \"No 5-hour limit\" for verified accounts. Also includes $200 a month of API credit. No current vendor page says what the old \"20x\" applied to."
+  },
+  {
+   "id": "anthropic/team-standard",
+   "vendor": "anthropic",
+   "name": "Claude Team, standard seat",
+   "price_usd_month": 25,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "session",
+     "multiple": 1.25,
+     "quote": "Team plan Standard seats include 1.25x the Pro plan's per-session usage allowance",
+     "source_url": "https://support.claude.com/en/articles/9266767-what-is-the-team-plan"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "$25 a seat billed monthly, $20 billed annually."
+  },
+  {
+   "id": "anthropic/team-premium",
+   "vendor": "anthropic",
+   "name": "Claude Team, premium seat",
+   "price_usd_month": 125,
+   "claims": [
+    {
+     "relative_to": "anthropic/pro",
+     "window_kind": "session",
+     "multiple": 6.25,
+     "quote": "Team plan Premium seats include 6.25x the Pro plan's per-session usage allowance",
+     "source_url": "https://support.claude.com/en/articles/9266767-what-is-the-team-plan"
+    }
+   ],
+   "source_url": "https://claude.com/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "$125 a seat billed monthly, $100 billed annually."
+  },
+  {
+   "id": "google/ai-plus",
+   "vendor": "google",
+   "name": "Google AI Plus",
+   "price_usd_month": 4.99,
+   "claims": [],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$4.99/ month\", with 400 GB of storage. Antigravity lists this plan with the accounts that have no plan: \"Free and Google AI Plus users (not on Google AI Pro or Ultra plans) receive the following benefits\", among them \"A meaningful quota, refreshed weekly\" (https://antigravity.google/docs/plans/). The card also says \"Get 2x higher usage access than Free\". The detail line for it is under \"Gemini app\", so this file holds no claim for it."
+  },
+  {
+   "id": "google/ai-pro",
+   "vendor": "google",
+   "name": "Google AI Pro",
+   "price_usd_month": 19.99,
+   "claims": [],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$19.99/ month\", with 5 TB of storage. https://one.google.com/about/google-ai-plans/ shows \"Monthly ($19.99)\" and \"Annual ($199.99)\". A 10 TB variant exists (https://support.google.com/googleone/answer/16476811), and this read found no price for it. Antigravity quota of the paid plan: \"A high, generous quota, refreshed every five hours until the weekly limit is reached\" and \"A higher weekly rate limit\" (https://antigravity.google/docs/plans/). A trial gets \"A lower quota entitlement and a more limited set of models\" (same page). The card also says \"Get 4x higher usage access than Free\". The detail line for it is under \"Gemini app\", so this file holds no claim for it. Also includes $10 a month of Google Cloud credits (https://support.google.com/googleone/answer/14534406), not counted in any measured figure."
+  },
+  {
+   "id": "google/ai-ultra-5x",
+   "vendor": "google",
+   "name": "Google AI Ultra 5x",
+   "price_usd_month": 99.99,
+   "claims": [
+    {
+     "relative_to": "google/ai-pro",
+     "window_kind": "unspecified",
+     "multiple": 5,
+     "quote": "The $100/month Ultra plan has a rate limit of 5X worth of tokens compared to the $20/month Pro plan",
+     "source_url": "https://antigravity.google/blog/changes-to-antigravity-plans/",
+     "notes": "From a post of May 19, 2026 about the Antigravity quota of individual plans. The post names no window. It gives the plan prices as $20, $100 and $200, and the plan cards give $19.99, $99.99 and $199.99. The post also says: \"Because of capacity limitations for non-Gemini models, they remain on a separate fixed rate limit.\" The help page https://support.google.com/googleone/answer/16286513 said on 2026-12-17: \"Based on your specific Google AI Ultra plan, you get 5x or 20x usage quota in Gemini and Google Antigravity compared to the Google AI Pro plan.\""
+    }
+   ],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$99.99/ month: 5x higher usage limits vs. AI Pro\". The plan name is from https://support.google.com/googleone/answer/16476748: \"Google AI Ultra 5x (20 TB of storage)\". Billed monthly only (https://one.google.com/about/google-ai-plans/). Antigravity quota: \"The highest, most generous quota, refreshed every five hours\" and \"The highest weekly rate limits\" (https://antigravity.google/docs/plans/). That page does not tell the two Ultra plans apart. Also includes Google Cloud credits, \"$40 monthly credits\" in the comparison table of https://one.google.com/about/google-ai-plans/, not counted in any measured figure."
+  },
+  {
+   "id": "google/ai-ultra-20x",
+   "vendor": "google",
+   "name": "Google AI Ultra 20x",
+   "price_usd_month": 199.99,
+   "claims": [
+    {
+     "relative_to": "google/ai-pro",
+     "window_kind": "unspecified",
+     "multiple": 20,
+     "quote": "the $200/month Ultra plan has a rate limit of 20X worth of tokens compared to the $20/month Pro plan",
+     "source_url": "https://antigravity.google/blog/changes-to-antigravity-plans/",
+     "notes": "From a post of May 19, 2026 about the Antigravity quota of individual plans. The post names no window. It gives the plan prices as $20, $100 and $200, and the plan cards give $19.99, $99.99 and $199.99. The post also says: \"Because of capacity limitations for non-Gemini models, they remain on a separate fixed rate limit.\" The help page https://support.google.com/googleone/answer/16286513 said on 2026-12-17: \"Based on your specific Google AI Ultra plan, you get 5x or 20x usage quota in Gemini and Google Antigravity compared to the Google AI Pro plan.\""
+    }
+   ],
+   "source_url": "https://gemini.google/subscriptions/",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "notes": "Plan card for the United States: \"$199.99 / month: 20x higher usage limits vs. AI Pro\". The plan name is from https://support.google.com/googleone/answer/16476748: \"Google AI Ultra 20x (30 TB of storage)\". Billed monthly only (https://one.google.com/about/google-ai-plans/). Antigravity quota: \"The highest, most generous quota, refreshed every five hours\" and \"The highest weekly rate limits\" (https://antigravity.google/docs/plans/). That page does not tell the two Ultra plans apart. Also includes Google Cloud credits, \"$100 monthly credits\" in the comparison table of https://one.google.com/about/google-ai-plans/, not counted in any measured figure. A post of May 19, 2026 says that the price of the top Ultra plan went \"from $250 to $200 per month\" (https://antigravity.google/blog/changes-to-antigravity-plans/)."
+  },
+  {
+   "id": "openai/plus",
+   "vendor": "openai",
+   "name": "ChatGPT Plus",
+   "price_usd_month": 20,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$20/month. Includes Codex on the web, CLI, IDE extension, and iOS, with shared 5-hour and weekly usage allowances across ChatGPT and Codex. Eligible to extend usage with ChatGPT credits (not counted in any measured figure)."
+  },
+  {
+   "id": "openai/pro-100",
+   "vendor": "openai",
+   "name": "ChatGPT Pro 100",
+   "price_usd_month": 100,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$100/month. Pro tier with no 5-hour limit and a shared weekly usage allowance across ChatGPT and Codex. The primary pricing page does not state an exact multiple over Plus, so this file holds no claim for it."
+  },
+  {
+   "id": "openai/pro-200",
+   "vendor": "openai",
+   "name": "ChatGPT Pro 200",
+   "price_usd_month": 200,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$200/month. Pro tier with no 5-hour limit, a higher shared weekly usage allowance across ChatGPT and Codex, and Ultrafast speed on eligible models. The primary pricing page does not state an exact multiple over Plus, so this file holds no claim for it."
+  },
+  {
+   "id": "openai/pro-500",
+   "vendor": "openai",
+   "name": "ChatGPT Pro 500",
+   "price_usd_month": 500,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$500/month. Highest individual Pro tier with no 5-hour limit, the highest shared weekly usage allowance across ChatGPT and Codex, and Ultrafast speed across eligible flagship models. The primary pricing page does not state an exact multiple over Plus, so this file holds no claim for it."
+  },
+  {
+   "id": "openai/business",
+   "vendor": "openai",
+   "name": "ChatGPT Business",
+   "price_usd_month": 25,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$25 per user per month billed monthly ($20 per user per month billed annually, 2+ users). Shared ChatGPT and Codex allowance with 5-hour and weekly limits."
+  }
+ ]
+}

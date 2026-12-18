@@ -1,0 +1,7 @@
+node_modules/
+bench.config.json
+*.local.json
+logs/
+_site/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,10 @@
+{
+  "name": "stockroom",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Small inventory helpers for a warehouse stockroom.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

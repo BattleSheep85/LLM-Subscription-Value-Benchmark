@@ -1,0 +1,275 @@
+{
+ "schema_version": 1,
+ "currency": "USD",
+ "unit": "per_million_tokens",
+ "notes": "List prices for standard (not batch, not fast-mode, not regional) API use. One row per model, each with the page it came from and the day it was read. A model with no row is never priced by guesswork: runs that used it are marked cost_incomplete.",
+ "models": [
+  {
+   "vendor": "anthropic",
+   "model": "claude-fable-5-2",
+   "match": [
+    "claude-fable-5-2*"
+   ],
+   "prices": {
+    "input": 8,
+    "cache_write_5m": 10,
+    "cache_write_1h": 16,
+    "cache_read": 0.2,
+    "output": 40
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page"
+  },
+  {
+   "vendor": "anthropic",
+   "model": "claude-opus-5-5",
+   "match": [
+    "claude-opus-5-5*"
+   ],
+   "prices": {
+    "input": 4,
+    "cache_write_5m": 5,
+    "cache_write_1h": 8,
+    "cache_read": 0.2,
+    "output": 20
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page"
+  },
+  {
+   "vendor": "anthropic",
+   "model": "claude-sonnet-5-5",
+   "match": [
+    "claude-sonnet-5-5*"
+   ],
+   "prices": {
+    "input": 2,
+    "cache_write_5m": 2.5,
+    "cache_write_1h": 4,
+    "cache_read": 0.1,
+    "output": 10
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page"
+  },
+  {
+   "vendor": "anthropic",
+   "model": "claude-haiku-5-5",
+   "match": [
+    "claude-haiku-5-5*"
+   ],
+   "prices": {
+    "input": 0.1,
+    "cache_write_5m": 0.125,
+    "cache_write_1h": 0.2,
+    "cache_read": 0.01,
+    "output": 0.5
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+   "retrieved": "2026-12-17",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 100000
+     },
+     "prices": {
+      "input": 0.5,
+      "cache_write_5m": 0.625,
+      "cache_write_1h": 1,
+      "cache_read": 0.05,
+      "output": 2.5
+     }
+    }
+   ],
+   "notes": "The higher tier applies to prompts over 100,000 tokens. The benchmark applies it to a unit when its largest single prompt was over that size."
+  },
+  {
+   "vendor": "google",
+   "model": "gemini-4-carbon",
+   "match": [
+    "gemini-4-carbon*"
+   ],
+   "prices": {
+    "input": 4,
+    "cache_read": 0.2,
+    "output": 20
+   },
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only, with no separate cache-write fee on the retrieval date."
+  },
+  {
+   "vendor": "google",
+   "model": "gemini-4-neon",
+   "match": [
+    "gemini-4-neon*"
+   ],
+   "prices": {
+    "input": 3,
+    "cache_read": 0.15,
+    "output": 15
+   },
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only, with no separate cache-write fee on the retrieval date. The Vertex AI pricing page (https://cloud.google.com/vertex-ai/generative-ai/pricing, read 2026-12-18) lists a cache-write price of $3.75 for this model, marked \"Pricing for cache write effective January 12, 2027\". The table has no row for it yet."
+  },
+  {
+   "vendor": "google",
+   "model": "gemini-4-hydrogen",
+   "match": [
+    "gemini-4-hydrogen*"
+   ],
+   "prices": {
+    "input": 1.5,
+    "cache_read": 0.075,
+    "output": 7.5
+   },
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only, with no separate cache-write fee on the retrieval date. The Vertex AI pricing page (https://cloud.google.com/vertex-ai/generative-ai/pricing, read 2026-12-18) lists a cache-write price of $1.875 for this model, marked \"Pricing for cache write effective January 12, 2027\". The table has no row for it yet."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6.3-astra",
+   "match": [
+    "gpt-6.3-astra*"
+   ],
+   "prices": {
+    "input": 8,
+    "cache_write_5m": 10,
+    "cache_write_1h": 20,
+    "cache_read": 0.4,
+    "output": 40
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 16,
+      "cache_write_5m": 20,
+      "cache_write_1h": 40,
+      "cache_read": 0.8,
+      "output": 60
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input). The review of 2026-12-18 could not open the OpenAI pricing page and found these prices only on third-party pages, not in an excerpt of the OpenAI page."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6.2-sol",
+   "match": [
+    "gpt-6.2-sol*"
+   ],
+   "prices": {
+    "input": 2,
+    "cache_write_5m": 2.5,
+    "cache_write_1h": 5,
+    "cache_read": 0.1,
+    "output": 10
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 4,
+      "cache_write_5m": 5,
+      "cache_write_1h": 10,
+      "cache_read": 0.2,
+      "output": 15
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6.1-terra",
+   "match": [
+    "gpt-6.1-terra*"
+   ],
+   "prices": {
+    "input": 1,
+    "cache_write_5m": 1.25,
+    "cache_write_1h": 2.5,
+    "cache_read": 0.05,
+    "output": 5
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 2,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 5,
+      "cache_read": 0.1,
+      "output": 7.5
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6-luna",
+   "match": [
+    "gpt-6-luna*"
+   ],
+   "prices": {
+    "input": 0.1,
+    "cache_write_5m": 0.125,
+    "cache_write_1h": 0.25,
+    "cache_read": 0.01,
+    "output": 0.5
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 0.2,
+      "cache_write_5m": 0.25,
+      "cache_write_1h": 0.5,
+      "cache_read": 0.02,
+      "output": 0.75
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+  }
+ ]
+}

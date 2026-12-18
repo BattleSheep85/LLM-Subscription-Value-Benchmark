@@ -1,0 +1,85 @@
+# Daily check that every measured account still produces results.
+#
+# Runs scripts/check-stale.mjs on the result files in main. When a series has gone quiet it
+# opens one issue with the label "watchdog", or updates the open one (never a second). When
+# all series are fresh again it closes that issue with a comment.
+#
+# Repository variables (Settings, Secrets and variables, Actions, Variables), all optional:
+#   WATCHDOG_SUBMITTERS   comma-separated submitter names to watch (default: all)
+#   WATCHDOG_IGNORE       comma-separated account ids or series keys to skip (retired accounts)
+#   WATCHDOG_MAX_AGE_DAYS allowed age of the newest result in days (default 9)
+#
+# Facts from the GitHub documentation (read in the github/docs repository on 2026-12-17):
+# scheduled runs can be delayed or dropped at busy times, more so at the start of an hour,
+# so the minute below is not 0. In a public repository, scheduled workflows are disabled
+# after 60 days without repository activity. What counts as activity is not defined there.
+# Re-enable with: gh workflow enable watchdog.yml
+#
+# This workflow assumes that the GitHub CLI (gh) is installed on GitHub-hosted Ubuntu
+# runners. Nobody verified that for this project. If it is missing, the job fails, and the
+# failed-workflow notice from GitHub is the signal.
+
+name: Watchdog
+
+on:
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Check result age and open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SUBMITTERS: ${{ vars.WATCHDOG_SUBMITTERS }}
+          IGNORE: ${{ vars.WATCHDOG_IGNORE }}
+          MAX_AGE: ${{ vars.WATCHDOG_MAX_AGE_DAYS || '9' }}
+        run: |
+          set +e
+          node scripts/check-stale.mjs --max-age-days "$MAX_AGE" --submitter "$SUBMITTERS" --ignore "$IGNORE" \
+            --markdown "$RUNNER_TEMP/issue.md" > "$RUNNER_TEMP/report.json"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/report.json"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
+            echo "check-stale.mjs failed with exit code $code"
+            exit "$code"
+          fi
+
+          label=watchdog
+          title="Benchmark results are overdue"
+          number=$(gh issue list --state open --label "$label" --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ "$code" -eq 3 ]; then
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body-file "$RUNNER_TEMP/issue.md"
+              echo "Updated issue #$number"
+            else
+              gh label create "$label" --color B60205 --description "Opened by the watchdog workflow" --force
+              gh issue create --title "$title" --label "$label" --body-file "$RUNNER_TEMP/issue.md"
+            fi
+          elif [ -n "$number" ]; then
+            gh issue comment "$number" --body "Every watched series has a recent result again. Closed by the watchdog workflow."
+            gh issue close "$number"
+            echo "Closed issue #$number"
+          else
+            echo "All watched series are fresh."
+          fi

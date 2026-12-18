@@ -1,0 +1,121 @@
+{
+  "_comment": "Copy this file to bench.config.json and edit it. bench.config.json stays outside version control. Keys that start with _comment are ignored. Every key is described in docs/CONFIG.md. A key that the loader does not know is an error.",
+  "_comment_placeholders": "The text your-public-handle and every value that starts with replace-with are placeholders. They are not real ids. Replace each one before a real run.",
+  "submitter": "your-public-handle",
+  "results_dir": "data/results",
+  "git": {
+    "publish": false,
+    "remote": "origin",
+    "branch": "main"
+  },
+  "defaults": {
+    "_comment": "Values here apply to every account unless the account sets its own. Each value written here is the built-in default. The values are written out so that they are easy to change. docs/CONFIG.md lists every key.",
+    "idle": { "wait_seconds": 300, "attempts": 3, "recent_activity_minutes": 10 },
+    "budget": {
+      "max_pp": { "session": 25, "daily": 10, "weekly": 2, "monthly": 2, "other": 2 },
+      "target_rel_half_width": 0.1,
+      "stop_at_used_pp": 85,
+      "max_units": 150,
+      "stale_meter_factor": 3,
+      "max_units_without_movement": 30,
+      "max_minutes": 120,
+      "ignore_windows": []
+    },
+    "meter": { "settle_seconds": 15, "final_wait_seconds": 60, "every_units": 1 },
+    "suites_per_cell": 1,
+    "unit_timeout_seconds": 900,
+    "filler": "rotate"
+  },
+  "_comment_unattended": "Every account in this file has \"unattended\": false, for every vendor. So the weekly scheduler starts no account until you change that. An account with \"enabled\": true runs only when you start it by hand. The reason is the same for every vendor: the owner of an account decides whether a scheduler may use it, and this project did not read the terms of every vendor (docs/AUDIT.md, section Terms of service). Read the terms of each vendor first. Then set \"unattended\": true on the accounts that the scheduler may run.",
+  "accounts": [
+    {
+      "_comment": "One plan login per account. The id is a label you choose. It is published, so it must not contain a name or an e-mail address. The plan id must be a row in data/plans.json. Terms: the consumer terms of this vendor restrict automated access, with an exception that docs/AUDIT.md quotes.",
+      "id": "claude-plan-a",
+      "adapter": "claude-code",
+      "plan": "anthropic/pro",
+      "enabled": true,
+      "unattended": false,
+      "cells": [
+        { "model": "claude-sonnet-5-5", "effort": "high" },
+        { "model": "claude-opus-5-5", "effort": "high" }
+      ],
+      "meter": { "probe_model": "haiku" }
+    },
+    {
+      "_comment": "data/plans.json and data/pricing.json hold verified rows for this plan and these models. `agy models` lists slugs that carry the effort in the model name (so effort is null here); check `agy models` on your login for available slugs. Terms: the terms page of this product allows the unmodified CLI in headless mode (docs/AUDIT.md quotes it). A note that advised against unattended polling of this meter is unverified.",
+      "id": "google-plan-a",
+      "adapter": "antigravity",
+      "plan": "google/ai-pro",
+      "enabled": true,
+      "unattended": false,
+      "cells": [
+        { "model": "gemini-4-neon-high", "effort": null },
+        { "model": "gemini-4-carbon-high", "effort": null }
+      ]
+    },
+    {
+      "_comment": "data/plans.json and data/pricing.json hold verified rows for this plan and these models. config_dir is the folder used as CODEX_HOME for this login. It must exist and must be outside this repository. Terms: nobody read the terms of this vendor for this project (docs/AUDIT.md).",
+      "id": "openai-plan-a",
+      "adapter": "codex",
+      "plan": "openai/plus",
+      "enabled": true,
+      "unattended": false,
+      "config_dir": "../llm-bench-homes/openai-plan-a",
+      "cells": [
+        { "model": "gpt-6.2-sol", "effort": "high" },
+        { "model": "gpt-6.3-astra", "effort": "high" }
+      ]
+    },
+    {
+      "_comment": "A vendor with no dedicated adapter, described by configuration (docs/ADDING_A_VENDOR.md, first worked example). This account is off (\"enabled\": false) because the block is a worked example and not a tested setup: check the facts that the document marks as unverified, and add a row for the plan to data/plans.json, before you enable it. The meter is typed in by hand, so this account runs only when a person starts it. The configuration cannot show how this harness is billed (\"billing\": \"unknown\"). A run stops before its first unit for such an account, unless the account sets \"allow_billing_unknown\". Set that key only after you checked on the billing page of the vendor that the runs go to the subscription. The result then carries a flag.",
+      "id": "xai-plan-a",
+      "adapter": "command",
+      "vendor": "xai",
+      "surface": "cli",
+      "plan": "xai/replace-with-plan-id",
+      "enabled": false,
+      "unattended": false,
+      "cells": [
+        { "model": "replace-with-model-id", "effort": "high" }
+      ],
+      "billing": "unknown",
+      "meter": {
+        "manual": true,
+        "windows": [
+          {
+            "id": "weekly",
+            "kind": "weekly",
+            "scale": "percent_used",
+            "step_pp": 1,
+            "primary": true,
+            "label": "the weekly usage figure on the account's usage page"
+          }
+        ]
+      },
+      "unit": {
+        "command": ["grok", "--prompt-file", "{prompt_file}", "--output-format", "json", "-m", "{model}", "{effort_args}", "{profile_args}"],
+        "prompt_via": "file",
+        "effort_args": ["--effort", "{effort}"],
+        "profile_args": { "read": [], "edit": ["--always-approve"] },
+        "output": "json",
+        "usage": {
+          "input": "usage.input_tokens",
+          "cache_read": "usage.cache_read_input_tokens",
+          "cache_write_5m": "usage.cache_creation_input_tokens",
+          "output": "usage.output_tokens",
+          "reasoning": "usage.reasoning_tokens",
+          "input_includes_cache_read": false,
+          "input_includes_cache_write": false,
+          "output_includes_reasoning": true,
+          "model_id": "modelUsage.$keys"
+        },
+        "cost_usd": "total_cost_usd"
+      },
+      "env": {
+        "_comment": "Values under set are passed to the program as written, so a folder must be an absolute path.",
+        "remove": ["GROK_CLI_CHAT_PROXY_BASE_URL"],
+        "set": { "GROK_HOME": "C:/llm-bench-homes/xai-plan-a" }
+      }
+    }
+  ]
+}

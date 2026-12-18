@@ -1,0 +1,20 @@
+{
+  "name": "llm-subscription-value-benchmark",
+  "version": "0.1.0",
+  "description": "Measures how much of an LLM subscription plan a fixed workload uses, and what that plan allowance is worth at API list prices.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "subbench": "bench/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "validate": "node bench/cli.mjs validate",
+    "build": "node scripts/build-site.mjs",
+    "doctor": "node bench/cli.mjs doctor",
+    "bench": "node bench/cli.mjs run --all"
+  }
+}
