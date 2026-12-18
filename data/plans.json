@@ -163,6 +163,61 @@
    "retrieved": "2026-12-17",
    "verified": "primary_page",
    "notes": "Plan card for the United States: \"$199.99 / month: 20x higher usage limits vs. AI Pro\". The plan name is from https://support.google.com/googleone/answer/16476748: \"Google AI Ultra 20x (30 TB of storage)\". Billed monthly only (https://one.google.com/about/google-ai-plans/). Antigravity quota: \"The highest, most generous quota, refreshed every five hours\" and \"The highest weekly rate limits\" (https://antigravity.google/docs/plans/). That page does not tell the two Ultra plans apart. Also includes Google Cloud credits, \"$100 monthly credits\" in the comparison table of https://one.google.com/about/google-ai-plans/, not counted in any measured figure. A post of May 19, 2026 says that the price of the top Ultra plan went \"from $250 to $200 per month\" (https://antigravity.google/blog/changes-to-antigravity-plans/)."
+  },
+  {
+   "id": "openai/plus",
+   "vendor": "openai",
+   "name": "ChatGPT Plus",
+   "price_usd_month": 20,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$20/month. Includes Codex on the web, CLI, IDE extension, and iOS, with shared 5-hour and weekly usage allowances across ChatGPT and Codex. Eligible to extend usage with ChatGPT credits (not counted in any measured figure)."
+  },
+  {
+   "id": "openai/pro-100",
+   "vendor": "openai",
+   "name": "ChatGPT Pro 100",
+   "price_usd_month": 100,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$100/month. Pro tier with no 5-hour limit and a shared weekly usage allowance across ChatGPT and Codex. The primary pricing page does not state an exact multiple over Plus, so this file holds no claim for it."
+  },
+  {
+   "id": "openai/pro-200",
+   "vendor": "openai",
+   "name": "ChatGPT Pro 200",
+   "price_usd_month": 200,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$200/month. Pro tier with no 5-hour limit, a higher shared weekly usage allowance across ChatGPT and Codex, and Ultrafast speed on eligible models. The primary pricing page does not state an exact multiple over Plus, so this file holds no claim for it."
+  },
+  {
+   "id": "openai/pro-500",
+   "vendor": "openai",
+   "name": "ChatGPT Pro 500",
+   "price_usd_month": 500,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$500/month. Highest individual Pro tier with no 5-hour limit, the highest shared weekly usage allowance across ChatGPT and Codex, and Ultrafast speed across eligible flagship models. The primary pricing page does not state an exact multiple over Plus, so this file holds no claim for it."
+  },
+  {
+   "id": "openai/business",
+   "vendor": "openai",
+   "name": "ChatGPT Business",
+   "price_usd_month": 25,
+   "claims": [],
+   "source_url": "https://developers.openai.com/codex/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "$25 per user per month billed monthly ($20 per user per month billed annually, 2+ users). Shared ChatGPT and Codex allowance with 5-hour and weekly limits."
   }
  ]
 }

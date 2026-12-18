@@ -972,3 +972,23 @@ test('numbers, ranges and dates have one format', () => {
   assert.equal(fmtRange({ lo: null, median: null, hi: null }, fmt.usd), null)
   assert.equal(fmtRange(null, fmt.usd), null)
 })
+
+test('pooled caution flags, weight_sensitivity_unfit, and top-of-page disclosure are surfaced', async () => {
+  const { summary } = await sample()
+  const template = await readFile(path.join(REPO, 'site', 'template.html'), 'utf8')
+  const copy = plain(summary)
+  const x = seriesOf(copy, 'a-basic')
+  const c = cellOf(x, 'a-large')
+  const w = mainOf(c)
+  c.weight_sensitivity_unfit = true
+  // Tag one pooled run of a-large with user_rules_present (caution).
+  const pooledRun = copy.runs.find(r => r.run_id === w.run_ids[0])
+  pooledRun.flags = [...new Set([...pooledRun.flags, 'user_rules_present'])]
+  const html = renderIndex(copy, template)
+  // Disclosure appears near the top in About, not only in the footer.
+  assert.ok(text(section(html, 'about')).includes(copy.disclosure), 'disclosure in About section')
+  const row = rowOf(seriesBlock(html, 'usage', x.id), 'a-large')
+  assert.match(row, /Token weights do not all fit/)
+  assert.match(row, /User instruction files present/)
+  checkMarkup(html, 'index.html')
+})

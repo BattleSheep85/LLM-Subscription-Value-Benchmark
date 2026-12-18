@@ -998,3 +998,53 @@ test('through the runner: the run flags of the adapter reach the result', async 
   // the note of the adapter.
   assert.ok(meters.some(m => /window length not known/.test(m.note ?? '')), meters.map(m => m.note).join(' | '))
 })
+
+test('desktopSessions reads rollout files matching cwd since the bracket start and ignores others', async () => {
+  const t = await setup()
+  try {
+    const dir = path.join(t.home, 'sessions', '2026', '12', '18')
+    await mkdir(dir, { recursive: true })
+    const nowMs = Date.now()
+    const ts = new Date(nowMs).toISOString()
+    const mkRollout = (id, cwd, model, tsIso, input, cached, out) =>
+      [
+        JSON.stringify({ timestamp: tsIso, type: 'session_meta', payload: { id, cwd, source: 'desktop' } }),
+        JSON.stringify({ timestamp: tsIso, type: 'turn_context', payload: { model, effort: 'high' } }),
+        JSON.stringify({
+          timestamp: tsIso,
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { input_tokens: input, cached_input_tokens: cached, cache_write_input_tokens: 0, output_tokens: out, reasoning_output_tokens: 100 },
+              last_token_usage: { input_tokens: input, cached_input_tokens: cached, cache_write_input_tokens: 0, output_tokens: out, reasoning_output_tokens: 100 },
+            },
+          },
+        }),
+      ].join('\n') + '\n'
+    // Matching desktop rollout in t.work.
+    await writeFile(path.join(dir, 'rollout-2026-12-18T10-00-00-11111111-1111-1111-1111-111111111111.jsonl'), mkRollout('11111111-1111-1111-1111-111111111111', t.work, 'gpt-6.2-sol', ts, 5000, 3000, 400))
+    // Another folder must be ignored.
+    await writeFile(path.join(dir, 'rollout-2026-12-18T10-00-00-22222222-2222-2222-2222-222222222222.jsonl'), mkRollout('22222222-2222-2222-2222-222222222222', t.scratch, 'gpt-6.2-sol', ts, 9000, 0, 900))
+    // A session that started well before sinceMs (resumed chat) must be ignored.
+    const oldTs = new Date(nowMs - 600_000).toISOString()
+    await writeFile(path.join(dir, 'rollout-2026-12-18T09-50-00-33333333-3333-3333-3333-333333333333.jsonl'), mkRollout('33333333-3333-3333-3333-333333333333', t.work, 'gpt-6.2-sol', oldTs, 9000, 0, 900))
+
+    const res = await t.adapter.desktopSessions(t.work, nowMs - 1000)
+    assert.equal(res.found, true)
+    assert.equal(res.sessions, 1)
+    assert.equal(res.requests, 1)
+    assert.deepEqual(res.usage_by_model['gpt-6.2-sol'], {
+      input: 2000,
+      cache_read: 3000,
+      cache_write_5m: 0,
+      cache_write_1h: 0,
+      output: 400,
+      reasoning: 100,
+      requests: 1,
+      max_prompt_tokens: 5000,
+    })
+  } finally {
+    await t.cleanup()
+  }
+})

@@ -90,6 +90,186 @@
     }
    ],
    "notes": "The higher tier applies to prompts over 100,000 tokens. The benchmark applies it to a unit when its largest single prompt was over that size."
+  },
+  {
+   "vendor": "google",
+   "model": "gemini-4-carbon",
+   "match": [
+    "gemini-4-carbon*"
+   ],
+   "prices": {
+    "input": 4,
+    "cache_read": 0.2,
+    "output": 20
+   },
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only; no separate cache-write fee on the retrieval date."
+  },
+  {
+   "vendor": "google",
+   "model": "gemini-4-neon",
+   "match": [
+    "gemini-4-neon*"
+   ],
+   "prices": {
+    "input": 3,
+    "cache_read": 0.15,
+    "output": 15
+   },
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only; no separate cache-write fee on the retrieval date."
+  },
+  {
+   "vendor": "google",
+   "model": "gemini-4-hydrogen",
+   "match": [
+    "gemini-4-hydrogen*"
+   ],
+   "prices": {
+    "input": 1.5,
+    "cache_read": 0.075,
+    "output": 7.5
+   },
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "notes": "Standard paid tier, unified 1M-token context window. Output price includes thinking tokens. Implicit caching only; no separate cache-write fee on the retrieval date."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6.3-astra",
+   "match": [
+    "gpt-6.3-astra*"
+   ],
+   "prices": {
+    "input": 8,
+    "cache_write_5m": 10,
+    "cache_write_1h": 20,
+    "cache_read": 0.4,
+    "output": 40
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 16,
+      "cache_write_5m": 20,
+      "cache_write_1h": 40,
+      "cache_read": 0.8,
+      "output": 60
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6.2-sol",
+   "match": [
+    "gpt-6.2-sol*"
+   ],
+   "prices": {
+    "input": 2,
+    "cache_write_5m": 2.5,
+    "cache_write_1h": 5,
+    "cache_read": 0.1,
+    "output": 10
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 4,
+      "cache_write_5m": 5,
+      "cache_write_1h": 10,
+      "cache_read": 0.2,
+      "output": 15
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6.1-terra",
+   "match": [
+    "gpt-6.1-terra*"
+   ],
+   "prices": {
+    "input": 1,
+    "cache_write_5m": 1.25,
+    "cache_write_1h": 2.5,
+    "cache_read": 0.05,
+    "output": 5
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 2,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 5,
+      "cache_read": 0.1,
+      "output": 7.5
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
+  },
+  {
+   "vendor": "openai",
+   "model": "gpt-6-luna",
+   "match": [
+    "gpt-6-luna*"
+   ],
+   "prices": {
+    "input": 0.1,
+    "cache_write_5m": 0.125,
+    "cache_write_1h": 0.25,
+    "cache_read": 0.01,
+    "output": 0.5
+   },
+   "api_default_cache_write": "cache_write_5m",
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved": "2026-12-18",
+   "verified": "primary_page",
+   "tiers": [
+    {
+     "when": {
+      "max_prompt_tokens_over": 272000
+     },
+     "prices": {
+      "input": 0.2,
+      "cache_write_5m": 0.25,
+      "cache_write_1h": 0.5,
+      "cache_read": 0.02,
+      "output": 0.75
+     }
+    }
+   ],
+   "notes": "Standard tier. OpenAI 30m and 12h cache-write rates are mapped to cache_write_5m and cache_write_1h respectively. Long-context tier applies to requests over 272,000 input tokens (including cached input)."
   }
  ]
 }

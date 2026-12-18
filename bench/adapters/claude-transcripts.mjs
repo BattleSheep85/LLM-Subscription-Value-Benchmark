@@ -36,7 +36,12 @@ export function usageFromTranscript(lines) {
     n.cache_read += int(u.cache_read_input_tokens)
     n.cache_write_1h += w1
     n.cache_write_5m += w5 + Math.max(0, wAll - w5 - w1)
-    n.output += int(u.output_tokens)
+    const outTok = int(u.output_tokens)
+    n.output += outTok
+    // Reasoning/thinking tokens are a subset of output_tokens in Claude API usage; record
+    // them in `reasoning` (clamped to output) without adding them to `output` again.
+    const thinkRaw = u.thinking_tokens ?? u.reasoning_tokens
+    if (Number.isFinite(thinkRaw)) n.reasoning = (n.reasoning ?? 0) + Math.min(int(thinkRaw), outTok)
     n.requests = (n.requests ?? 0) + 1
     const prompt = int(u.input_tokens) + int(u.cache_read_input_tokens) + wAll
     n.max_prompt_tokens = Math.max(n.max_prompt_tokens ?? 0, prompt)

@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { runAccount } from '../bench/runner.mjs'
 import { runBracket } from '../bench/bracket.mjs'
 import { normalizeConfig } from '../bench/config.mjs'
-import { summarize } from '../shared/analyze.mjs'
-import { validateResult } from '../shared/schema.mjs'
+import { summarize, analyzeResult, displayStep, WORK_WEIGHTS } from '../shared/analyze.mjs'
+import { validateResult, SCHEMA_VERSION, PROTOCOL_VERSION } from '../shared/schema.mjs'
 import { emptyUsage } from '../shared/cost.mjs'
 import { createSimAdapter, simWorkload, fakeClock } from './fakes/sim-adapter.mjs'
 
@@ -481,3 +481,166 @@ for (const [name, spec] of Object.entries(SHAPES)) {
     }
   })
 }
+
+// ---------------------------------------------------------------------------------------
+// Adversarial neutrality & parity checks
+
+test('adversarial: cross-model cheap meter_probe tokens do not deflate workload pp_per_suite even at 10x scale', () => {
+  // Simulate a heavy model (rate 20 pp/wu) bracketed by a cheap probe model (rate 0.05 pp/wu)
+  // vs the exact same workload on a free-meter harness. Increasing probe tokens 10x must
+  // not inflate the heavy model's work denominator or bias its pp_per_suite downward.
+  const makeRun = ({ vendor, probeWu }) => {
+    const events = []
+    let seq = 0
+    let pp = 10
+    let t = Date.parse('2026-12-20T03:00:00Z')
+    const iso = () => {
+      const s = new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      t += 60_000
+      return s
+    }
+    const read = () => {
+      if (probeWu > 0) {
+        pp += 0.05 * probeWu
+        events.push({
+          seq: seq++,
+          type: 'unit',
+          at: iso(),
+          role: 'meter_probe',
+          cell: { model: 'cheap-probe', effort: null },
+          task: 'meter_probe',
+          duration_ms: 500,
+          ok: true,
+          usage_by_model: { 'cheap-probe': { ...emptyUsage(), input: Math.round(probeWu * 1e6) } },
+        })
+      }
+      events.push({
+        seq: seq++,
+        type: 'meter',
+        at: iso(),
+        source: probeWu > 0 ? 'probed' : 'free',
+        free: probeWu === 0,
+        windows: [{ id: 'weekly', kind: 'weekly', primary: true, used_pp: Math.floor(pp * 10) / 10, step_pp: 0.1, resets_at: '2026-12-27T00:00:00Z' }],
+      })
+    }
+    read()
+    read()
+    const tasks = [['t1', 0.05], ['t2', 0.1], ['t3', 0.15]]
+    for (let s = 0; s < 3; s++) {
+      for (const [task, wu] of tasks) {
+        pp += 20 * wu
+        events.push({
+          seq: seq++,
+          type: 'unit',
+          at: iso(),
+          role: 'suite',
+          cell: { model: 'heavy-model', effort: 'high' },
+          task,
+          duration_ms: 1000,
+          ok: true,
+          usage_by_model: { 'heavy-model': { ...emptyUsage(), input: Math.round(wu * 1e6) } },
+        })
+        read()
+      }
+    }
+    return {
+      schema_version: SCHEMA_VERSION,
+      protocol_version: PROTOCOL_VERSION,
+      run_id: `20261220T030000Z-${vendor}-cli`,
+      kind: 'scheduled',
+      status: 'ok',
+      submitter: 'tester',
+      account: { id: `acct-${vendor}`, plan: `${vendor}/base`, vendor },
+      harness: { adapter: 'sim', surface: 'cli', version: '1.0.0', os: 'linux', bench_version: '0.0.0+test' },
+      started_at: '2026-12-20T03:00:00Z',
+      finished_at: iso(),
+      workload: { suite: ['t1', 't2', 't3'] },
+      events,
+      flags: [],
+    }
+  }
+  const freeRun = analyzeResult(makeRun({ vendor: 'v-free', probeWu: 0 }), pricingOf([]))
+  const smallProbe = analyzeResult(makeRun({ vendor: 'v-p1', probeWu: 0.02 }), pricingOf([]))
+  const bigProbe = analyzeResult(makeRun({ vendor: 'v-p10', probeWu: 0.2 }), pricingOf([]))
+  const truth = 20 * (0.05 + 0.1 + 0.15) // 6.0 pp per suite
+  for (const a of [freeRun, smallProbe, bigProbe]) {
+    const w = a.cells[0].windows.weekly
+    assert.equal(w.status, 'estimate')
+    assert.ok(Math.abs(w.work_spanned - 0.9) < 1e-9, `cross-model probe must not inflate work_spanned: ${w.work_spanned}`)
+    assert.ok(w.pp_per_suite.lo <= truth + 0.1 && w.pp_per_suite.hi >= truth - 0.1, JSON.stringify(w.pp_per_suite))
+    // Must not underestimate workload rate due to probe tokens in denominator.
+    assert.ok(w.pp_per_suite.median >= truth * 0.95, `median ${w.pp_per_suite.median} vs truth ${truth}`)
+  }
+  assert.ok(bigProbe.flags.includes('meter_requests_over_5pct_of_work'))
+})
+
+test('adversarial: fixed-offset coarse grids are detected by displayStep without false positives', () => {
+  assert.equal(displayStep([[9.5, 10.5, 12.5], [21.5, 22.5]], 0.1), 1)
+  assert.equal(displayStep([[19.718, 20.718, 22.718]], 0.001), 1)
+  // Equal rises in one run stay at declared step (regular work on a fine meter).
+  assert.equal(displayStep([[10.5, 11.5, 12.5]], 0.1), 0.1)
+})
+
+test('adversarial: weight_sensitivity_unfit exposes inconsistent alternate weightings instead of hiding them as null', () => {
+  // Construct a fine-meter run where the true meter weighs cache_read at 0.05 (WORK_WEIGHTS
+  // fits within tolerance), while flat weights (cache_read = 1.0) make the readings unfit.
+  const events = []
+  let seq = 0
+  let pp = 10
+  let t = Date.parse('2026-12-20T03:00:00Z')
+  const iso = () => {
+    const s = new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    t += 60_000
+    return s
+  }
+  const read = () => events.push({ seq: seq++, type: 'meter', at: iso(), source: 'sim', windows: [{ id: 'weekly', kind: 'weekly', primary: true, used_pp: Math.round(pp * 100) / 100, step_pp: 0.01, resets_at: '2026-12-27T00:00:00Z' }] })
+  read()
+  read()
+  const units = [
+    ['t1', { input: 50_000, cache_read: 950_000, output: 1_000 }],
+    ['t2', { input: 50_000, cache_read: 0, output: 100_000 }],
+    ['t3', { input: 10_000, cache_read: 900_000, output: 2_000 }],
+  ]
+  for (let s = 0; s < 2; s++) {
+    for (const [task, u] of units) {
+      const full = { ...emptyUsage(), ...u }
+      const wu = (full.input * WORK_WEIGHTS.input + full.cache_read * WORK_WEIGHTS.cache_read + full.output * WORK_WEIGHTS.output) / 1e6
+      pp += 10 * wu
+      events.push({ seq: seq++, type: 'unit', at: iso(), role: 'suite', cell: { model: 'm1', effort: 'high' }, task, duration_ms: 1000, ok: true, usage_by_model: { m1: full } })
+      read()
+    }
+  }
+  const r = {
+    schema_version: SCHEMA_VERSION,
+    protocol_version: PROTOCOL_VERSION,
+    run_id: '20261220T030000Z-ws-cli',
+    kind: 'scheduled',
+    status: 'ok',
+    submitter: 'tester',
+    account: { id: 'acct-ws', plan: 'vw/base', vendor: 'vw' },
+    harness: { adapter: 'sim', surface: 'cli', version: '1.0.0', os: 'linux', bench_version: '0.0.0+test' },
+    started_at: '2026-12-20T03:00:00Z',
+    finished_at: iso(),
+    workload: { suite: ['t1', 't2', 't3'] },
+    events,
+    flags: [],
+  }
+  const s = summarize([r], pricingOf([]), plansOf(planRows('vw')))
+  const cell = s.series[0].cells[0]
+  assert.equal(cell.windows.weekly.status, 'estimate')
+  assert.equal(cell.weight_sensitivity_unfit, true, 'inconsistent alternate weights must be surfaced, not hidden as null')
+})
+
+test('adversarial: data/pricing.json and data/plans.json cover all built-in adapter vendors with verified primary rows', async () => {
+  const pricing = JSON.parse(await readFile(path.join(ROOT, 'data', 'pricing.json'), 'utf8'))
+  const plans = JSON.parse(await readFile(path.join(ROOT, 'data', 'plans.json'), 'utf8'))
+  const requiredVendors = ['anthropic', 'google', 'openai']
+  for (const v of requiredVendors) {
+    const pRows = pricing.models.filter(m => m.vendor === v)
+    const plRows = plans.plans.filter(p => p.vendor === v)
+    assert.ok(pRows.length >= 3, `pricing.json missing rows for ${v}`)
+    assert.ok(plRows.length >= 3, `plans.json missing rows for ${v}`)
+    assert.ok(pRows.every(m => m.verified === 'primary_page' && /^https:\/\//.test(m.source_url)), `pricing.json ${v} must be primary_page verified`)
+    assert.ok(plRows.every(p => p.verified === 'primary_page' && /^https:\/\//.test(p.source_url)), `plans.json ${v} must be primary_page verified`)
+  }
+})

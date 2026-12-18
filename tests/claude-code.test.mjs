@@ -20,7 +20,8 @@ import {
 } from '../bench/adapters/claude-code.mjs'
 import { stepTracker } from '../bench/adapters/common.mjs'
 import { normalizeConfig, DEFAULTS } from '../bench/config.mjs'
-import { validateUsage } from '../shared/cost.mjs'
+import { validateUsage, findPrice } from '../shared/cost.mjs'
+import { usageFromTranscript } from '../bench/adapters/claude-transcripts.mjs'
 import { findPrivateData } from '../shared/schema.mjs'
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes', 'fake-claude.mjs')
@@ -989,9 +990,22 @@ test('config.example.json: a plan id with no row in data/plans.json says so, and
     if (!known.has(a.plan)) assert.match(a._comment, /data\/plans\.json/, `${a.id}: the comment must say that the plan row is missing`)
   }
   assert.equal(example.submitter, 'your-public-handle')
-  // A model id in the example is a placeholder or has a price row. No made-up id looks real.
-  const pricing = JSON.stringify(await readJson('data/pricing.json'))
+  // A model id in the example is a placeholder or matches a price row for that vendor.
+  const pricing = await readJson('data/pricing.json')
+  const vendorOf = a => a.vendor ?? (a.adapter === 'claude-code' ? 'anthropic' : a.adapter === 'antigravity' ? 'google' : a.adapter === 'codex' ? 'openai' : null)
   for (const a of example.accounts) {
-    for (const c of a.cells) assert.ok(/^replace-with-/.test(c.model) || pricing.includes(`"${c.model}"`), `${a.id}: ${c.model}`)
+    for (const c of a.cells) {
+      assert.ok(/^replace-with-/.test(c.model) || findPrice(pricing, vendorOf(a), c.model, '2026-12-18'), `${a.id}: ${c.model}`)
+    }
   }
+})
+
+test('usageFromTranscript extracts thinking_tokens into reasoning without double-counting output', () => {
+  const { byModel, requests } = usageFromTranscript([
+    { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 100, output_tokens: 500, thinking_tokens: 300, cache_read_input_tokens: 1000 } } },
+    { type: 'assistant', message: { id: 'm2', model: 'claude-opus-5-5', usage: { input_tokens: 50, output_tokens: 200, reasoning_tokens: 400 } } },
+  ])
+  assert.equal(requests, 2)
+  assert.equal(byModel['claude-opus-5-5'].output, 700, 'thinking tokens are already inside output_tokens')
+  assert.equal(byModel['claude-opus-5-5'].reasoning, 500, '300 + min(400, 200)')
 })

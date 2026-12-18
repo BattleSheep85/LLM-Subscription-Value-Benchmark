@@ -27,6 +27,9 @@ export const WORK_WEIGHTS = { input: 1, cache_read: 0.1, cache_write_5m: 1.25, c
 export const ALT_WEIGHTS = {
   flat: { input: 1, cache_read: 1, cache_write_5m: 1, cache_write_1h: 1, output: 1 },
   output_heavy: { input: 1, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 10 },
+  cache_low: { input: 1, cache_read: 0.05, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 5 },
+  cache_high: { input: 1, cache_read: 0.25, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 5 },
+  cache_write_high: { input: 1, cache_read: 0.1, cache_write_5m: 2, cache_write_1h: 2, output: 5 },
 }
 
 // How far the counted work of one unit may be off from what the meter counts, as a share
@@ -152,16 +155,42 @@ export function displayStep(instances, declared) {
     return evidence > 0 && tries * (width / S) ** evidence <= (1 / STEP_ODDS) * (1 + 1e-9)
   }
   // Exact test: the greatest common divisor of the values, in units of the kept precision.
+  let best = declared
   const exact = values.map(v => Math.round(v / VALUE_UNIT)).reduce(gcd, 0) * VALUE_UNIT
-  if (enough(exact, declared, 1)) return Number(exact.toPrecision(6))
+  if (enough(exact, declared, 1)) best = Math.max(best, Number(exact.toPrecision(6)))
   // Values that the harness rounded (3.33 for 3.333...) are off by up to half the declared
   // step each, so they share no exact divisor. A looser test looks for a grid far above
   // the declared step that three or more values fit.
-  if (values.length >= 3) {
+  if (best === declared && values.length >= 3) {
     const loose = commonStep(values, declared, 20 * declared)
-    if (loose != null && enough(loose, 2 * declared, Math.min(...values) / loose)) return Number(loose.toPrecision(6))
+    if (loose != null && enough(loose, 2 * declared, Math.min(...values) / loose)) best = Math.max(best, Number(loose.toPrecision(6)))
   }
-  return declared
+  // Shifted grid test: a display that steps by S with a fixed non-zero offset (for example
+  // 9.5, 10.5, 12.5 on a 0.1-declared source, or 19.718, 20.718, 22.718 on 0.001) does not
+  // divide evenly from zero (or divides only a finer factor like 0.5). Check positive rises
+  // for a step at least 10x the declared step; when multiple distinct starts appear, they
+  // must all share the same residue modulo S.
+  if (rises.length >= 2) {
+    const riseStep = rises.map(r => Math.round(r / VALUE_UNIT)).reduce(gcd, 0) * VALUE_UNIT
+    if (riseStep >= 10 * declared * (1 - 1e-9) && riseStep > best) {
+      const riseMults = new Set(rises.map(r => Math.round(r / riseStep))).size
+      const allVals = lists.flat()
+      const startVals = [...new Set(lists.map(vs => vs[0]).filter(v => v > 2 * VALUE_UNIT))]
+      const sameResidue =
+        allVals.length > 0 &&
+        allVals.every(v => {
+          const d = v - allVals[0]
+          return Math.abs(d - Math.round(d / riseStep) * riseStep) <= 2 * VALUE_UNIT
+        })
+      if (sameResidue) {
+        const shiftEvidence = riseMults - 1 + (startVals.length >= 2 ? startVals.length - 1 : 0)
+        if (shiftEvidence > 0 && (declared / riseStep) ** shiftEvidence <= (1 / STEP_ODDS) * (1 + 1e-9)) {
+          best = Math.max(best, Number(riseStep.toPrecision(6)))
+        }
+      }
+    }
+  }
+  return best
 }
 
 // The displayed values of one source, split where the window started again.
@@ -370,6 +399,18 @@ export function estimateRate(segments, axis, size, pooled = null) {
   return out
 }
 
+function sameModelId(wanted, reported) {
+  if (wanted === reported) return true
+  if (!wanted || !reported) return false
+  if (!reported.startsWith(`${wanted}-`)) return false
+  return /^\d{4}-?\d{2}-?\d{2}$/.test(reported.slice(wanted.length + 1))
+}
+
+function probeMatchesBlock(blockModel, usageByModel) {
+  const models = Object.keys(usageByModel || {})
+  return models.length > 0 && models.every(m => sameModelId(blockModel, m))
+}
+
 /**
  * Analyze one result file.
  * @param {object} result   a validated result object
@@ -431,11 +472,15 @@ export function analyzeResult(result, pricing) {
     if (e.overage) flags.add('overage_in_use')
     if (e.billing && e.billing !== 'subscription' && e.billing !== 'unknown') flags.add('not_subscription_billing')
     if (e.role === 'meter_probe') {
-      // A request the harness made to read the meter is own usage too. It is small, and it
-      // is counted as work of the block it falls in.
+      // A request the harness made to read the meter is own usage too. Count its tokens in
+      // the block's work axis only when the probe ran on the same model as the block:
+      // adding tokens from a cheaper probe model 1-for-1 into a heavier model's denominator
+      // inflates counted work without moving the meter proportionally.
       nProbeUnits++
       if (block && c.c) {
-        USAGE_KEYS.forEach((_, i) => (cum[i] += c.c[i]))
+        if (probeMatchesBlock(block.model, e.usage_by_model)) {
+          USAGE_KEYS.forEach((_, i) => (cum[i] += c.c[i]))
+        }
         block.probe_work += work(c.c)
       }
       continue
@@ -451,7 +496,7 @@ export function analyzeResult(result, pricing) {
       // The reading before the block is its start only if no other cell worked after it.
       // Otherwise the block starts at its own first reading.
       const start = lastReading && tasksSinceReading === 0
-      block = { key, readings: start ? [{ m: lastReading.m, c: zeros(), k: 0, v: 0, baseline: lastReading.baseline }] : [], tasks: [], probe_work: 0, work: 0 }
+      block = { key, model: e.cell.model, readings: start ? [{ m: lastReading.m, c: zeros(), k: 0, v: 0, baseline: lastReading.baseline }] : [], tasks: [], probe_work: 0, work: 0 }
       rec.blocks.push(block)
     }
     tasksSinceReading++
@@ -639,12 +684,24 @@ export function mainWindow(analysis) {
   })[0]
 }
 
-// The main window for one cell. Where the plan's main window is scoped (a separate quota
-// for each group of models), the cell's main window is the one of that kind that its own
-// work moved the most.
+// The main window for one cell. When the plan's main window is unscoped and moved during
+// this cell's work, keep it. When an unscoped window stayed flat while a scoped window of
+// the same kind and unit moved (e.g. a separate model-group bucket), or when the plan's
+// main window is itself scoped, pick the window of that kind that this cell moved the most.
 function cellMainWindow(main, windows) {
   if (!main) return null
-  if (!main.scope) return windows[main.id] ? main.id : null
+  if (!main.scope && windows[main.id]) {
+    const m = windows[main.id]
+    const mSteps = m.step_pp > 0 ? (m.moved_pp ?? 0) / m.step_pp : 0
+    if (mSteps > 0) return main.id
+    let scopedBest = null
+    for (const [id, w] of Object.entries(windows)) {
+      if (id === main.id || w.kind !== main.kind || w.unit !== main.unit) continue
+      const steps = w.step_pp > 0 ? (w.moved_pp ?? 0) / w.step_pp : 0
+      if (steps > 0 && (!scopedBest || steps > scopedBest.steps || (steps === scopedBest.steps && id < scopedBest.id))) scopedBest = { id, steps }
+    }
+    return scopedBest ? scopedBest.id : main.id
+  }
   let best = null
   for (const [id, w] of Object.entries(windows)) {
     if (w.kind !== main.kind || w.unit !== main.unit) continue
@@ -811,9 +868,10 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
   if (!same.length) return null
   // A meter that trailed the work in one run is treated as one that can trail in every run.
   const lag = sameAxis.some(h => h.c.raw.series[windowId].late)
-  const samples = sameAxis.flatMap(h => h.c.raw.samples)
+  const samples = same.flatMap(h => h.c.raw.samples)
   const suite = sameAxis[sameAxis.length - 1].a.suite
   const size = suiteSize(samples, suite, opts.weights)
+  const sizeFor = group => (group.length ? suiteSize(group.flatMap(k => k.h.c.raw.samples), suite, opts.weights) : size)
   // One display step per source for all pooled runs, from every value seen in any of them.
   // A run in which the display never moved then gets the step the runs together showed.
   const stepOf = new Map()
@@ -824,7 +882,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
   }
   const stepFor = h => stepOf.get(h.c.raw.series[windowId].source) ?? h.c.raw.series[windowId].q
   const segmentsOf = h => seriesSegments(h.c.raw.series[windowId], { lag, weights: opts.weights, q: stepFor(h) })
-  const estimate = group => estimateRate(null, axis, size, group.map(k => k.segments))
+  const estimate = (group, customSize = null) => estimateRate(null, axis, customSize ?? sizeFor(group), group.map(k => k.segments))
   const widen = b => ({ lo: b.lo * Math.exp(-RUN_SPREAD), hi: b.hi * Math.exp(RUN_SPREAD) })
   const ids = group => group.map(k => k.h.a.run_id)
   // Runs older than the pool, newest first: those before a change that the series placed,
@@ -1006,9 +1064,14 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
         scanRuns.length - top.m >= 2 &&
         shows(scanRuns, top.m, CHANGE_ODDS.clear) &&
         scanRuns.every((_, i) => shows(scanRuns.filter((_, j) => j !== i), i < top.m ? top.m - 1 : top.m, CHANGE_ODDS.possible))
-      // Usage from outside the benchmark only raises what the meter shows. So a fall of
-      // the rate cannot come from it, even when one run shows it.
-      const fall = top != null && scan.up[top.m - 1] < 0.5
+      // Usage from outside the benchmark only raises what the meter shows on a fixed,
+      // cumulative, non-bouncing display. On a rolling window (where older usage expires
+      // continuously) or a bouncing display (spread_pp > 0), a single low run can happen
+      // without a rate change, so cap its vote at JOINT_ODDS.single.
+      const unstable =
+        same.some(h => h.a.windows[windowId]?.rolling_reset) ||
+        same.some(h => h.c.raw.series[windowId]?.segments.some(seg => seg.some(p => (p.spread || 0) > 0)))
+      const fall = !unstable && top != null && scan.up[top.m - 1] < 0.5
       return { at: at.map(p => (p ? { logSame: p.logSame, logDiff: p.logDiff } : null)), confirmed: confirmedTop, fall }
     }
     // Did the rate change inside the kept runs? Compare the newest m with the rest. Two
@@ -1033,7 +1096,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     oldestKept = kept.length ? kept[kept.length - 1] : null
     // No more history than the precision target needs.
     for (let m = 1; m < kept.length; m++) {
-      const e = estimate(kept.slice(0, m))
+      const e = estimate(kept.slice(0, m), size)
       if (e.status === 'estimate' && e.rel_half_width <= POOL_TARGET) {
         spare = ids(kept.slice(m)).reverse()
         kept = kept.slice(0, m)
@@ -1041,6 +1104,8 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
       }
     }
   }
+  const agreeingForSize = [...kept, ...same.filter(h => spare.includes(h.a.run_id)).map(h => ({ h }))]
+  const finalSize = agreeingForSize.length ? sizeFor(agreeingForSize) : size
   if (cut && !change && kept.length && !opts.runIds) {
     // The cells of the series together placed a change of rate here. Describe the earlier
     // rate of this cell from the largest group of its runs before that point that share a
@@ -1049,7 +1114,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     if (before.some(k => !oddIds.has(k.h.a.run_id))) before = before.filter(k => !oddIds.has(k.h.a.run_id))
     const group = largestGroup(before, k => widen(hardInterval(k.segments)))
     if (group.length) {
-      const newer = estimate(kept)
+      const newer = estimate(kept, finalSize)
       const older = estimate(group)
       const r = newer.status === 'estimate' && older.status === 'estimate' ? ratioQuantiles(newer.q, older.q) : null
       change = {
@@ -1065,7 +1130,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
       }
     }
   }
-  const est = estimate(kept)
+  const est = estimate(kept, finalSize)
   if (!kept.length && unfit.length) est.status = 'inconsistent'
   const out = {
     window_id: windowId,
@@ -1095,6 +1160,7 @@ export function poolCellWindow(runs, cell, windowId, opts = {}) {
     runs_agree: dropped.length === 0 && forced.length === 0 && change == null,
   }
   hide(out, 'odd_high', same.map(h => h.a.run_id).filter(id => high.has(id)))
+  hide(out, 'suite_size', finalSize)
   return hide(out, 'q', est.q)
 }
 
@@ -1376,15 +1442,20 @@ export function poolSeries(poolable, plan, opts = {}) {
       if (!p) continue
       ownFirm(p, cutClear[id] ? at : null)
       const meta = [...e.ci.sameAxis].reverse().map(a => a.windows[id]).find(Boolean)
-      e.ci.windows[id] = hide({ kind: meta.kind, scope: meta.scope, unit: meta.unit, ...p, latest: e.ci.lastCell.windows[id] ?? null, value: valueOf(p, e.ci.size, meta, plan) }, 'q', p.q)
+      const winSize = p.suite_size ?? e.ci.size
+      e.ci.windows[id] = hide(hide({ kind: meta.kind, scope: meta.scope, unit: meta.unit, ...p, latest: e.ci.lastCell.windows[id] ?? null, value: valueOf(p, winSize, meta, plan) }, 'q', p.q), 'suite_size', winSize)
     }
   }
   const out = []
   for (const ci of info) {
-    const { cell, axis, sameAxis, size, last, lastCell } = ci
+    const { cell, axis, sameAxis, last } = ci
     // Windows in the order the cell's runs name them.
     const windows = {}
     for (const id of ci.ids) if (ci.windows[id]) windows[id] = ci.windows[id]
+    const mainWinId = cellMainWindow(main, windows)
+    // Use the suite size of the agreeing runs on the main window (excluding pre-change,
+    // odd, and unfit runs), falling back to all same-axis runs when no run was kept.
+    const size = (mainWinId && windows[mainWinId]?.suite_size) || ci.size
     const row = {
       model: cell.model,
       effort: cell.effort,
@@ -1403,20 +1474,30 @@ export function poolSeries(poolable, plan, opts = {}) {
         tokens: size.tokens,
         tasks: size.tasks.map(({ var_work_units, ...t }) => t),
       },
-      main_window_id: cellMainWindow(main, windows),
+      main_window_id: mainWinId,
       weight_sensitivity: null,
+      weight_sensitivity_unfit: false,
       windows,
     }
-    // How far the main figure moves under the other token weightings.
+    // How far the main figure moves under the other token weightings. When an alternate
+    // weighting makes the readings unfit (inconsistent), mark weight_sensitivity_unfit
+    // explicitly instead of collapsing Infinity to null.
     const m = row.main_window_id ? windows[row.main_window_id] : null
     if (m && axis === 'work_units' && m.pp_per_suite) {
-      let worst = 0
+      let worst = null
+      let unfit = false
       for (const weights of Object.values(ALT_WEIGHTS)) {
         // The same runs, so that only the weighting differs.
         const alt = poolCellWindow(sameAxis, cell, m.window_id, { weights, runIds: m.run_ids })
-        worst = alt && alt.pp_per_suite ? Math.max(worst, Math.abs(alt.pp_per_suite.median / m.pp_per_suite.median - 1)) : Infinity
+        if (alt && alt.pp_per_suite) {
+          const delta = Math.abs(alt.pp_per_suite.median / m.pp_per_suite.median - 1)
+          worst = worst == null ? delta : Math.max(worst, delta)
+        } else {
+          unfit = true
+        }
       }
       row.weight_sensitivity = fin(worst)
+      row.weight_sensitivity_unfit = unfit
     }
     out.push(row)
   }

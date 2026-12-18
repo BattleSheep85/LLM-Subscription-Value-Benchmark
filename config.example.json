@@ -42,18 +42,19 @@
       "meter": { "probe_model": "haiku" }
     },
     {
-      "_comment": "data/plans.json has a row for this plan id. data/pricing.json has no price row for a model of this vendor yet, so a result has no dollar figure until one is added with its source. Replace the model id with one that `agy models` lists for this login: the ids carry the effort in the name. Terms: the terms page of this product allows the unmodified CLI in headless mode (docs/AUDIT.md quotes it). A note that advised against unattended polling of this meter is unverified.",
+      "_comment": "data/plans.json and data/pricing.json hold verified rows for this plan and these models. `agy models` lists slugs that carry the effort in the model name (so effort is null here); check `agy models` on your login for available slugs. Terms: the terms page of this product allows the unmodified CLI in headless mode (docs/AUDIT.md quotes it). A note that advised against unattended polling of this meter is unverified.",
       "id": "google-plan-a",
       "adapter": "antigravity",
       "plan": "google/ai-pro",
       "enabled": true,
       "unattended": false,
       "cells": [
-        { "model": "replace-with-model-id", "effort": "high" }
+        { "model": "gemini-4-neon-high", "effort": null },
+        { "model": "gemini-4-carbon-high", "effort": null }
       ]
     },
     {
-      "_comment": "data/plans.json has no row for this plan id yet. Add the row first, with its source: without it a result has no plan price. Replace the model id with one that this login can use. config_dir is the folder used as CODEX_HOME for this login. It must exist and must be outside this repository. Terms: nobody read the terms of this vendor for this project (docs/AUDIT.md).",
+      "_comment": "data/plans.json and data/pricing.json hold verified rows for this plan and these models. config_dir is the folder used as CODEX_HOME for this login. It must exist and must be outside this repository. Terms: nobody read the terms of this vendor for this project (docs/AUDIT.md).",
       "id": "openai-plan-a",
       "adapter": "codex",
       "plan": "openai/plus",
@@ -61,7 +62,8 @@
       "unattended": false,
       "config_dir": "../llm-bench-homes/openai-plan-a",
       "cells": [
-        { "model": "replace-with-model-id", "effort": "high" }
+        { "model": "gpt-6.2-sol", "effort": "high" },
+        { "model": "gpt-6.3-astra", "effort": "high" }
       ]
     },
     {

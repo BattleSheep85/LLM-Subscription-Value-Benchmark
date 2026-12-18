@@ -417,6 +417,10 @@ test('displayStep: a coarser grid that every displayed value sits on, when chanc
   // Float noise is not a value above zero.
   assert.equal(displayStep([[1.4e-14, 60, 120]], 1), 1)
   assert.equal(displayStep([[20 + 1.4e-14, 60, 80]], 1), 20)
+  // Equal rises alone on a shifted start, or runs whose values disagree in residue (including zero), do not promote to 1.
+  assert.equal(displayStep([[9.5, 10.5, 11.5]], 0.1), 0.1)
+  assert.equal(displayStep([[0, 1, 2], [9.3, 10.3, 12.3]], 0.1), 0.1)
+  assert.equal(displayStep([[0, 1, 2], [9.5, 10.5, 12.5]], 0.1), 0.5)
 })
 
 test('a display that moves in coarser steps than it declares is measured with the steps it shows', () => {
@@ -498,25 +502,43 @@ test('a reset time that moves with the clock is flagged and does not split the r
   assert.equal(cellOf(a, 'p1').windows.session.n_segments, 1)
 })
 
-test('a request made to read the meter counts as work of the block it falls in', () => {
-  const sim = new Sim({ rates: { p1: 2, probe: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
-  const probe = () => sim.unit({ model: 'probe', effort: null, task: 'meter_probe', role: 'meter_probe', wu: 0.002 }).read()
-  probe()
-  probe()
+test('a meter probe counts in the block work axis only when it ran on the same model as the block', () => {
+  // Same-model probe: tokens add into work_spanned accurately.
+  const simSame = new Sim({ rates: { p1: 2 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  const sameProbe = () => simSame.unit({ model: 'p1', effort: null, task: 'meter_probe', role: 'meter_probe', wu: 0.002 }).read()
+  sameProbe()
+  sameProbe()
   for (let i = 0; i < 2; i++) {
     for (const t of SUITE) {
-      sim.unit({ model: 'p1', task: t })
-      probe()
+      simSame.unit({ model: 'p1', task: t })
+      sameProbe()
     }
   }
-  const a = analyzeResult(sim.result(), PRICING)
-  assert.equal(a.n_units, 6)
-  assert.equal(a.n_meter_requests, 8)
-  assert.equal(a.cells.length, 1, 'a meter request is not a cell')
-  const w = cellOf(a, 'p1').windows.weekly
-  assert.ok(Math.abs(w.work_spanned - (2 + 6 * 0.002)) < 1e-9)
-  assert.ok(w.pp_per_suite.lo <= 2 && 2 <= w.pp_per_suite.hi)
-  assert.ok(!a.flags.includes('meter_requests_over_5pct_of_work'))
+  const aSame = analyzeResult(simSame.result(), PRICING)
+  assert.equal(aSame.n_units, 6)
+  assert.equal(aSame.n_meter_requests, 8)
+  assert.equal(aSame.cells.length, 1, 'a meter request is not a cell')
+  const wSame = cellOf(aSame, 'p1').windows.weekly
+  assert.ok(Math.abs(wSame.work_spanned - (2 + 6 * 0.002)) < 1e-9)
+  assert.ok(wSame.pp_per_suite.lo <= 2 && 2 <= wSame.pp_per_suite.hi)
+  assert.ok(!aSame.flags.includes('meter_requests_over_5pct_of_work'))
+
+  // Cross-model cheap probe: tokens do NOT inflate the heavier model's work_spanned denominator.
+  const simCross = new Sim({ rates: { p2: 20, probe: 0.1 }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+  const crossProbe = () => simCross.unit({ model: 'probe', effort: null, task: 'meter_probe', role: 'meter_probe', wu: 0.05 }).read()
+  crossProbe()
+  crossProbe()
+  for (let i = 0; i < 2; i++) {
+    for (const t of SUITE) {
+      simCross.unit({ model: 'p2', task: t })
+      crossProbe()
+    }
+  }
+  const aCross = analyzeResult(simCross.result(), PRICING)
+  const wCross = cellOf(aCross, 'p2').windows.weekly
+  assert.ok(Math.abs(wCross.work_spanned - 2) < 1e-9, `cross-model probe must not enter work_spanned: ${wCross.work_spanned}`)
+  assert.ok(wCross.pp_per_suite.lo <= 20.3 && 19.7 <= wCross.pp_per_suite.hi, JSON.stringify(wCross.pp_per_suite))
+  assert.ok(aCross.flags.includes('meter_requests_over_5pct_of_work'))
 })
 
 test('a reading that follows work of two cells does not start the second cell', () => {
@@ -1581,4 +1603,37 @@ test('the published summary holds no raw series', () => {
     else if (v && typeof v === 'object') Object.values(v).forEach(walk)
   }
   walk(JSON.parse(text))
+})
+
+test('scoped bucket fallback: when unscoped weekly stays flat and a scoped weekly moves, cell selects the scoped bucket', () => {
+  const meters = [
+    { id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.01, ratio: 0 },
+    { id: 'weekly:3p', kind: 'weekly', scope: '3p', q: 0.1, offset: 0.02, ratio: 1 },
+  ]
+  const sim = new Sim({ meters, rates: { p2: 4 } })
+  sim.read().read().suite('p2').suite('p2')
+  const r = sim.result()
+  const a = analyzeResult(r, PRICING)
+  assert.equal(mainWindow(a).id, 'weekly')
+  assert.equal(mainEstimate(a, { model: 'p2', effort: 'low' }).window_id, 'weekly:3p')
+  const s = summarize([r], PRICING, PLANS)
+  assert.equal(s.series[0].cells[0].main_window_id, 'weekly:3p')
+  assert.equal(s.series[0].cells[0].windows['weekly:3p'].status, 'estimate')
+})
+
+test('suiteSize invariance: an excluded odd run with huge token count does not distort the pooled suite size', () => {
+  const mk = (w, { rate = 3, scale = 1 } = {}) => {
+    const start = new Date(Date.parse('2026-06-04T03:00:00Z') + w * 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const sim = new Sim({ start, rates: { p1: rate }, meters: [{ id: 'weekly', kind: 'weekly', primary: true, q: 0.1, offset: 0.03 }] })
+    sim.read().read()
+    for (let i = 0; i < 3; i++) sim.suite('p1', 'low', { scale })
+    return sim.wait(60_000).read().result()
+  }
+  const clean = [0, 1, 2, 4, 5].map(w => mk(w))
+  const oddHuge = mk(3, { rate: 15, scale: 8 }) // 5x rate (dropped) + 8x tokens
+  const sClean = summarize(clean, PRICING, PLANS).series[0].cells[0]
+  const sWithOdd = summarize([...clean, oddHuge], PRICING, PLANS).series[0].cells[0]
+  assert.deepEqual(sWithOdd.windows.weekly.dropped_run_ids, [oddHuge.run_id])
+  assert.ok(Math.abs(sWithOdd.suite.work_units - sClean.suite.work_units) < 1e-9, `suiteSize leaked dropped run: ${sWithOdd.suite.work_units} vs ${sClean.suite.work_units}`)
+  assert.ok(Math.abs(sWithOdd.windows.weekly.pp_per_suite.median - sClean.windows.weekly.pp_per_suite.median) < 1e-9)
 })

@@ -504,7 +504,10 @@ test('install-cron.sh writes the PATH of the installing user into the crontab li
     assert.equal(lines[0], '5 4 * * 1 echo other-job', 'other jobs stay')
     const job = lines[1]
     const expectedPath = [...new Set([bin, nodeDir, '/usr/bin', '/bin'])].join(':')
-    assert.ok(job.startsWith(`5 4 * * 2 PATH=${expectedPath} NODE_BIN=${process.execPath} /bin/sh ${runner} ${repo} `), job)
+    // On systems where `node` is a symlink (e.g. /usr/bin/node -> /usr/bin/node-24),
+    // install-cron.sh records `command -v node` rather than the resolved binary path.
+    const foundNode = spawnSync('sh', ['-c', 'command -v node'], { env, encoding: 'utf8' }).stdout.trim() || process.execPath
+    assert.ok(job.startsWith(`5 4 * * 2 PATH=${expectedPath} NODE_BIN=${foundNode} /bin/sh ${runner} ${repo} `), job)
     assert.ok(!job.includes('my tools') && !job.includes('relative/bin') && !job.includes('%'), 'entries that cannot be written safely are left out')
     assert.match(r.stderr, /left out of the job's PATH \(space or unusual character\): .*my tools/)
     assert.match(r.stdout, /Run this script again after you install a harness program in a new folder/)

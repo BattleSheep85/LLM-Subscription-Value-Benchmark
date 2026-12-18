@@ -872,7 +872,7 @@ const possibleChangeNote = (which = 'this') => `A run that differs can also be u
 const POSSIBLE_CHANGE_NOTE = possibleChangeNote()
 
 // The notes of one pooled figure: what a reader must know before using it.
-function windowMarks(x, c, w, { main = false, runAt = {} } = {}) {
+function windowMarks(x, c, w, { main = false, runAt = {}, runFlags = {} } = {}) {
   const out = []
   if (main && !c.in_latest_run) out.push(mark('info', 'Not in the latest run', `The last run with this model started on ${fmt.date(c.last_run_at)}.`))
   if (main && c.axis === 'suites') out.push(mark('info', 'Work counted in whole suites', 'A unit had no token report.'))
@@ -918,7 +918,23 @@ function windowMarks(x, c, w, { main = false, runAt = {} } = {}) {
   if (before) parts.push(`${plural(before, 'run')} from before the change: ${before === 1 ? 'it is' : 'they are'} in neither figure.`)
   if (unfit) parts.push(`${plural(unfit, 'unfit run')}: ${unfit === 1 ? 'its own readings fit' : 'the readings of each fit'} no single rate.`)
   if (parts.length) out.push(mark('caution', 'Runs left out', parts.join(' ')))
+  if (main && c.weight_sensitivity_unfit) {
+    out.push(mark('caution', 'Token weights do not all fit', 'Under another token weighting, the readings fit no single rate, so this figure may depend on how the meter weighs token classes.'))
+  }
   if (main && isNum(c.weight_sensitivity) && c.weight_sensitivity > WEIGHT_NOTE_FROM) out.push(mark('info', 'Depends on the token weights', `Other token weights move this figure by up to ${fmt.pct(c.weight_sensitivity * 100)}.`))
+  // Surface caution-level run flags carried by the runs actually pooled into this figure,
+  // so environment or isolation cautions are visible next to the headline numbers.
+  if (main && Array.isArray(w.run_ids) && w.run_ids.length) {
+    const seen = new Set()
+    for (const id of w.run_ids) {
+      for (const f of runFlags[id] ?? []) {
+        const info = flagInfo(f)
+        if (info.level !== 'caution' || info.id === 'inconsistent' || seen.has(info.id)) continue
+        seen.add(info.id)
+        out.push(mark('caution', info.label, info.text))
+      }
+    }
+  }
   return out
 }
 
@@ -995,6 +1011,7 @@ ${links.map(l => `<li>${l}</li>`).join('\n')}
 </ul>
 <h2 id="coverage-h" class="minor">Data coverage</h2>
 <p>${coverage.join(' ')}</p>
+<p class="note">${esc(S.disclosure)}</p>
 <nav class="toc" aria-label="Sections of this page">
 <ul>
 ${SECTIONS.map(([id, title]) => `<li><a href="#${id}">${title}</a></li>`).join('\n')}
@@ -1012,7 +1029,7 @@ function sectionMethod(S) {
 </section>`
 }
 
-function usageRows(x, other, runAt) {
+function usageRows(x, other, runAt, runFlags) {
   const rows = []
   for (const c of x.cells) {
     const ids = Object.keys(c.windows).filter(id => (other ? id !== c.main_window_id : id === c.main_window_id)).sort()
@@ -1029,7 +1046,7 @@ function usageRows(x, other, runAt) {
         figureCell(x, c, w, 'suites_per_plan_usd', fmt.num, 'plan'),
         pooledCount(c, w),
         other ? null : esc(fmt.date(c.last_run_at)),
-        marksList(windowMarks(x, c, w, { main: !other, runAt })),
+        marksList(windowMarks(x, c, w, { main: !other, runAt, runFlags })),
       ].filter(v => v !== null))
     }
   }
@@ -1046,8 +1063,9 @@ function suiteNote(x, S) {
 
 function sectionUsage(S) {
   const head = ['Model and effort', 'One suite uses', 'Suites in one window', 'Suites in one month', 'Suites for one plan dollar', 'Runs pooled', 'Last run', 'Notes']
-  // The start time of each run, for the notes of a pooled figure.
+  // The start time and flags of each run, for the notes of a pooled figure.
   const runAt = Object.fromEntries(S.runs.map(r => [r.run_id, r.started_at]))
+  const runFlags = Object.fromEntries(S.runs.map(r => [r.run_id, r.flags ?? []]))
   const blocks = S.series.map(x => {
     const top = `<article class="series">\n${seriesHead(x, 'usage')}`
     if (!x.latest_run_id) {
@@ -1058,11 +1076,11 @@ function sectionUsage(S) {
       ? `Main window: ${esc(windowText(mw))}, display step ${esc(mw.unit === 'percent' ? `${fmt.tick(mw.step_pp)}%` : fmt.tick(mw.step_pp))}.`
       : 'The runs show no usage window.'
     const counts = `${plural(x.n_runs, 'run')}, ${fmt.int(x.n_usable)} usable. Last usable run: ${esc(fmt.date(x.latest_run_at))}.`
-    const others = usageRows(x, true, runAt)
+    const others = usageRows(x, true, runAt, runFlags)
     const more = others.length
       ? `<details class="more"><summary>Other windows of this series (${fmt.int(others.length)})</summary>\n${table(head.filter(h => h !== 'Last run'), others)}\n</details>`
       : ''
-    return `${top}\n<p class="meta">${main} ${counts}</p>\n${suiteNote(x, S)}${table(head, usageRows(x, false, runAt), { cls: 'usage' })}\n${more}\n</article>`
+    return `${top}\n<p class="meta">${main} ${counts}</p>\n${suiteNote(x, S)}${table(head, usageRows(x, false, runAt, runFlags), { cls: 'usage' })}\n${more}\n</article>`
   })
   const body = S.series.length
     ? blocks.join('\n')

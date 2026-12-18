@@ -268,8 +268,8 @@ export const FLAGS = Object.freeze(
     {
       id: 'user_rules_present',
       label: 'User instruction files present',
-      text: 'Instruction files of the user exist where the harness looks for them, and the harness has no switch to skip them.',
-      level: 'info',
+      text: 'User rules, plugins, hooks or tool configs exist where the harness reads them, and the harness has no switch to skip them.',
+      level: 'caution',
     },
     {
       id: 'window_reset_midrun',

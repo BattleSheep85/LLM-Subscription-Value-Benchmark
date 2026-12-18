@@ -253,7 +253,13 @@ test('token mapping: the documented examples read cache reads apart from input a
   const withCache = normalizeUsage({ input_tokens: 2302, output_tokens: 657, thinking_tokens: 616, cache_read_tokens: 8113, total_tokens: 11072 })
   assert.equal(withCache.check, 'fits')
   assert.deepEqual(withCache.reading, { thinking: 'inside', cache: 'outside', total: 'with_cache' })
-  for (const r of [docs, step1, step2, both, sdk, withCache]) assert.deepEqual(validateUsage(r.usage), [])
+  // Cache-write tokens reported outside input and included in total fit without mismatch.
+  const withWrite = normalizeUsage({ input_tokens: 300, output_tokens: 100, cache_read_tokens: 500, cache_creation_tokens: 200, total_tokens: 1100 })
+  assert.equal(withWrite.check, 'fits')
+  assert.equal(withWrite.usage.input, 300)
+  assert.equal(withWrite.usage.cache_read, 500)
+  assert.equal(withWrite.usage.cache_write_5m, 200)
+  for (const r of [docs, step1, step2, both, sdk, withCache, withWrite]) assert.deepEqual(validateUsage(r.usage), [])
 })
 
 test('token mapping: no fit and no total are flagged and use the documented reading', () => {
@@ -321,8 +327,9 @@ test('probe: signed-in plan login with credits off is the subscription; nothing 
     assert.ok(!text.includes('/home/someone'))
     const calls = await t.calls()
     assert.ok(calls.every(c => !c.env.GEMINI_API_KEY && !c.env.AGY_ADC_AUTH), 'API key and ADC variables are removed')
-    // The documented form for the read-only slash commands. No prompt goes on argv.
-    assert.ok(calls.some(c => c.argv.join(' ') === '-p /config --output-format json'))
+    // The documented form for the read-only slash commands, with --settings applied so
+    // probe checks the effective session config and surviving permission rules.
+    assert.ok(calls.some(c => c.argv.includes('--settings') && c.argv.includes('-p') && c.argv[c.argv.indexOf('-p') + 1] === '/config' && c.argv.includes('--output-format')))
     assert.ok(calls.some(c => c.argv.join(' ') === 'usage --json'))
     assert.deepEqual(t.adapter.flags, [])
   } finally {
@@ -354,6 +361,32 @@ test('probe: credits on, credits not shown, and modelProvider gemini fail closed
   try {
     const p = await t.adapter.probe()
     assert.equal(p.billing, 'subscription')
+  } finally {
+    await t.cleanup()
+  }
+  // When host settings have AI credits on but --settings disables them for the session,
+  // probe sees the effective session setting (off) and lets the run proceed cleanly.
+  t = await setup({ scenario: 'credits_on_overridable' })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true, p.problems.join('; '))
+    assert.equal(p.billing, 'subscription')
+    assert.equal(p.info.ai_credits_setting, 'off')
+    const m = await t.adapter.readMeter()
+    assert.equal(m.overage_enabled, false)
+  } finally {
+    await t.cleanup()
+  }
+  // When credits stay on despite --settings, allow_overage_enabled lets probe proceed
+  // while readMeter reports overage_enabled: true so the runner flags the run.
+  t = await setup({ scenario: 'credits_on', account: { allow_overage_enabled: true } })
+  try {
+    const p = await t.adapter.probe()
+    assert.equal(p.ok, true, p.problems.join('; '))
+    assert.equal(p.billing, 'subscription')
+    assert.equal(p.info.ai_credits_setting, 'on')
+    const m = await t.adapter.readMeter()
+    assert.equal(m.overage_enabled, true)
   } finally {
     await t.cleanup()
   }
@@ -422,7 +455,7 @@ test('probe: an API key kept on purpose is reported as api_key; a newer version 
   } finally {
     await t.cleanup()
   }
-  t = await setup({ version: '1.6.0' })
+  t = await setup({ version: '1.7.0' })
   try {
     const p = await t.adapter.probe()
     assert.equal(p.ok, true)
@@ -432,20 +465,34 @@ test('probe: an API key kept on purpose is reported as api_key; a newer version 
   }
 })
 
-test('probe: user rule files and saved allow rules are counted and flagged, not read', async () => {
-  const t = await setup({ scenario: 'allow_rules' })
+test('probe: user rule files, enabled plugins, MCP configs and saved allow rules are counted and flagged, not read', async () => {
+  const t = await setup({ scenario: 'allow_rules,plugins' })
   try {
     await mkdir(path.join(t.home, '.gemini', 'config'), { recursive: true })
+    await mkdir(path.join(t.home, '.gemini', 'antigravity'), { recursive: true })
     await writeFile(path.join(t.home, '.gemini', 'GEMINI.md'), 'secret rule text')
+    await writeFile(path.join(t.home, '.gemini', 'antigravity', 'mcp_config.json'), '{"secret":"token"}')
     const p = await t.adapter.probe()
     assert.equal(p.ok, true)
-    assert.equal(p.info.user_rule_files, 1)
+    assert.equal(p.info.user_rule_files, 2)
+    assert.equal(p.info.enabled_plugins, 1)
     assert.equal(p.info.user_allow_rules, 2)
     assert.ok(t.adapter.flags.includes('user_rules_present'))
     assert.ok(t.adapter.flags.includes('user_permission_rules_present'))
     assert.ok(!JSON.stringify(p).includes('secret rule text'))
+    assert.ok(!JSON.stringify(p).includes('example-plugin'), 'plugin names are never kept')
   } finally {
     await t.cleanup()
+  }
+  // Enabled plugins alone (with no GEMINI.md) still trigger user_rules_present.
+  const pOnly = await setup({ scenario: 'plugins' })
+  try {
+    const p = await pOnly.adapter.probe()
+    assert.equal(p.info.user_rule_files, 0)
+    assert.equal(p.info.enabled_plugins, 1)
+    assert.ok(pOnly.adapter.flags.includes('user_rules_present'))
+  } finally {
+    await pOnly.cleanup()
   }
 })
 
@@ -739,7 +786,7 @@ test('runUnit: prompt on stdin, pinned flags, read-only rights, usage mapped, va
     const call = (await t.calls()).find(c => c.stdin != null)
     assert.equal(call.stdin, prompt)
     assert.ok(!call.argv.some(a => a.includes('Explain')), 'the prompt is not an argument')
-    assert.equal(call.argv[call.argv.length - 1], '--print')
+    assert.deepEqual(call.argv.slice(-2), ['--print', '-'], 'stdin prompt requires --print - in agy 1.6.0')
     const flagVal = f => call.argv[call.argv.indexOf(f) + 1]
     assert.equal(flagVal('--model'), 'gemini-4-carbon')
     assert.equal(flagVal('--effort'), 'high')
@@ -923,13 +970,14 @@ test('runUnit: the same model under a dated name is used; unsafe names are refus
 // ---------------------------------------------------------------------------------------
 // localActivity
 
-test('localActivity sees other conversations and ignores the adapter own', async () => {
+test('localActivity sees both CLI and Desktop conversations and ignores the adapter own', async () => {
   const t = await setup()
   try {
-    const dir = path.join(t.home, '.gemini', 'antigravity-cli', 'conversations')
-    await mkdir(dir, { recursive: true })
+    const cliDir = path.join(t.home, '.gemini', 'antigravity-cli', 'conversations')
+    const desktopDir = path.join(t.home, '.gemini', 'antigravity', 'conversations')
+    await mkdir(cliDir, { recursive: true })
     assert.deepEqual(await t.adapter.localActivity(10), { active: false, minutes_since_last: null })
-    const old = path.join(dir, 'conv-old.pb')
+    const old = path.join(cliDir, 'conv-old.pb')
     await writeFile(old, 'x')
     const past = new Date(Date.now() - 60 * 60_000)
     await utimes(old, past, past)
@@ -938,14 +986,39 @@ test('localActivity sees other conversations and ignores the adapter own', async
     assert.equal(a.minutes_since_last, 60)
     // A conversation this adapter started (conversation_id conv-1 from the fake) is skipped.
     await t.adapter.runUnit({ prompt: 'x', profile: 'read', cell: CELL, cwd: t.work, timeoutMs: 30_000 })
-    await writeFile(path.join(dir, 'conv-1.pb'), 'x')
+    await writeFile(path.join(cliDir, 'conv-1.pb'), 'x')
     a = await t.adapter.localActivity(10)
     assert.equal(a.active, false)
-    await writeFile(path.join(dir, 'someone-else.pb'), 'x')
+    // Desktop App conversation activity (sharing the same quota) is detected too.
+    await mkdir(desktopDir, { recursive: true })
+    await writeFile(path.join(desktopDir, 'desktop-conv.pb'), 'x')
+    a = await t.adapter.localActivity(10)
+    assert.equal(a.active, true)
+    // CLI conversation activity is also detected.
+    await rm(desktopDir, { recursive: true, force: true })
+    await writeFile(path.join(cliDir, 'someone-else.pb'), 'x')
     a = await t.adapter.localActivity(10)
     assert.equal(a.active, true)
   } finally {
     await t.cleanup()
+  }
+})
+
+test('readMeter: limited checks the scoped 3p bucket when running a 3p model and unscoped for Gemini', async () => {
+  // 3p-5h and 3p-weekly are at 100% used (remaining 0), while gemini buckets have quota left.
+  const gem = await setup({ scenario: '3p_limited', account: { cells: [CELL] } })
+  try {
+    const m = await gem.adapter.readMeter()
+    assert.equal(m.limited, false, 'a Gemini-only account is not limited by the 3p bucket')
+  } finally {
+    await gem.cleanup()
+  }
+  const tp = await setup({ scenario: '3p_limited', account: { cells: [{ model: 'claude-opus-5-5-high', effort: null }] } })
+  try {
+    const m = await tp.adapter.readMeter()
+    assert.equal(m.limited, true, 'a 3p cell is limited when the 3p bucket hits 100%')
+  } finally {
+    await tp.cleanup()
   }
 })
 

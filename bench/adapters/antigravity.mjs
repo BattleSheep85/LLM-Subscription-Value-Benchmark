@@ -58,23 +58,22 @@
 //   Overage           Paid AI-credit overage exists. The documented setting is `useG1Credits`,
 //                     a boolean with the default false (docs/cli/reference, read 2026-12-17).
 //                     Older names seen were `UseG1Credits`, `use_ai_credits` and, in /config,
-//                     "Use AI Credits". The probe reads any of these names. The probe reads the
-//                     active settings with `agy -p /config --output-format json` (answered
-//                     with no agent turn and no quota, changelog 1.1.12). Billing is
-//                     "subscription" only when that output shows the credit setting off. If
-//                     the setting cannot be found, billing is "unknown" and the run carries
-//                     the flag ai_credit_setting_unverified. The documented name is also set
-//                     to false in the per-run settings file, which `--settings` applies to
-//                     the session only. Only the documented name is written, because the CLI
-//                     checks a `--settings` file against its schema.
+//                     "Use AI Credits". The probe reads any of these names by passing the
+//                     per-run `--settings` file (`useG1Credits: false`) to
+//                     `agy --settings <file> -p /config --output-format json` (verified on
+//                     agy 1.6.0: zero quota, and `--settings` overrides host `useG1Credits`
+//                     for the session). Billing is "subscription" when the effective session
+//                     config shows AI credits off (or when `allow_overage_enabled` is true).
+//                     If the setting cannot be found, billing is "unknown" and the run carries
+//                     the flag ai_credit_setting_unverified. Only the documented name is
+//                     written to `--settings`, because the CLI checks it against its schema.
 //                     A number under a key that names credits in the usage output is followed
 //                     during the run: a drop is reported as overage (field name unverified).
-//                     Every reading also reports `overage_enabled` from the same /config
-//                     answer: true when it showed the credit setting on, false when it showed
-//                     it off, null when the setting was not found or the login check did not
-//                     run. The login check itself refuses a run while the setting is on. So
-//                     the account key `allow_overage_enabled` cannot let such a run start on
-//                     this harness: the refusal of the login check comes first.
+//                     Every reading also reports `overage_enabled` from the effective /config
+//                     answer: true when credits stay on, false when off, null when not found
+//                     or before probe(). When credits stay on despite `--settings`, probe()
+//                     refuses the run unless `allow_overage_enabled` is true (matching the
+//                     runner gate used by every adapter).
 //   Slash commands    `/config` and `/permissions` are fixed, documented read-only commands
 //                     and are passed as the value of -p, the documented form. They are not
 //                     sent on stdin, because a slash command the CLI did not recognise there
@@ -82,18 +81,16 @@
 //   Billing           "subscription" only when all of these hold: no API key, ADC or gateway
 //                     variable reaches the program, `agy login --status` exits 0, `agy usage`
 //                     returns at least one bucket (under a Gemini API key it exits 2), /config
-//                     shows no `modelProvider` override and shows AI credits off. "api_key"
+//                     shows no `modelProvider` override and shows effective AI credits off
+//                     (or `allow_overage_enabled` is true). "api_key"
 //                     when usage exits 2, /config shows modelProvider "gemini", or an API key
 //                     variable is kept. Otherwise "unknown". A Workspace or Enterprise sign-in
 //                     also has account quota and cannot be told apart from a consumer plan by
 //                     any documented output. The plan id in the configuration names the plan.
-//   Prompt            On stdin, with `--print` as the last argument. The headless page says
-//                     "Pass a prompt with `-p` (or its aliases `--print` and `--prompt`)",
-//                     and its flag table gives `--input-format` the default `text`, which
-//                     "reads prompts on stdin" (docs/cli/headless, read 2026-12-17). The
-//                     changelog also documents a prompt piped on stdin in print mode (1.1.1,
-//                     1.1.2). A prompt as the value of `--print` would put task text in the
-//                     process list, so the prompt goes on stdin.
+//   Prompt            On stdin, with `--print -` as the final arguments (verified on agy 1.6.0:
+//                     bare `--print` exits with code 2 "flag needs an argument: -print",
+//                     while `--print -` reads the prompt from stdin). A prompt as an inline
+//                     argument would put task text in the process list, so stdin is used.
 //   Rights            The documented values of `--mode` are `accept-edits`, `auto` and `plan`.
 //                     The default mode is the setting `agentMode` with the value "" (docs/cli/
 //                     reference). Read-only tasks pass no `--mode` and set `agentMode` to ""
@@ -176,9 +173,10 @@
 //                     (each one moves a run to another billing route). GOOGLE_GENAI_USE_VERTEXAI
 //                     and GOOGLE_CLOUD_PROJECT are removed as a precaution. The research did
 //                     not establish that this program reads them.
-//   Local activity    Modification times of files under ~/.gemini/antigravity-cli/
-//                     conversations, ignoring the conversations this adapter started. No
-//                     file contents are read.
+//   Local activity    Modification times of files under both ~/.gemini/antigravity-cli/
+//                     conversations (CLI) and ~/.gemini/antigravity/conversations (Desktop
+//                     app, which shares the same account quota), ignoring the conversations
+//                     this adapter started. No file contents are read.
 //   Privacy           From /config, /permissions and usage output only booleans, counts,
 //                     bucket ids and numbers are kept. Error text is scrubbed and clipped.
 //                     A bucket id or map key that looks like private data (an e-mail
@@ -220,8 +218,8 @@ export function defaultPrintTimeout(timeoutMs) {
   return minutes >= 1 ? `${minutes}m` : null
 }
 
-// The changelog page marked v1.5.30 as the latest version on 2026-12-17.
-export const NEWEST_CHECKED_VERSION = '1.5.30'
+// Verified live (read-only checks: --version, login --status, usage --json, --settings with /config and /permissions, plugin list --json, --print -) against agy 1.6.0 on 2026-12-18.
+export const NEWEST_CHECKED_VERSION = '1.6.0'
 
 const ENV_REMOVE = [
   'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_APPLICATION_CREDENTIALS',
@@ -493,6 +491,12 @@ export function countAllowRules(json) {
   return n
 }
 
+/** Number of enabled plugins in `agy plugin list --json`, or null when unreadable. No names are kept. */
+export function countEnabledPlugins(json) {
+  if (!Array.isArray(json)) return null
+  return json.filter(p => p && typeof p === 'object' && p.enabled !== false).length
+}
+
 // ---------------------------------------------------------------------------------------
 // Headless result
 
@@ -518,19 +522,21 @@ export function normalizeUsage(u) {
   const O = int(u?.output_tokens) ?? 0
   const T = int(u?.thinking_tokens)
   const C = int(u?.cache_read_tokens) ?? 0
+  const W = int(u?.cache_write_tokens ?? u?.cache_creation_tokens) ?? 0
   const total = int(u?.total_tokens)
   const t = T ?? 0
   // Readings the numbers allow at all: a part can only be inside a count that holds it.
-  const allowed = READINGS.filter(r => (r.thinking === 'outside' || t <= O) && (r.cache === 'outside' || C <= I))
+  const allowed = READINGS.filter(r => (r.thinking === 'outside' || t <= O) && (r.cache === 'outside' || C + W <= I))
   const build = r => {
     const n = emptyUsage()
-    n.input = r.cache === 'inside' ? I - C : I
+    n.input = r.cache === 'inside' ? I - C - W : I
     n.cache_read = C
+    n.cache_write_5m = W
     n.output = r.thinking === 'inside' ? O : O + t
     n.reasoning = T == null ? null : t
     return n
   }
-  const sum = r => I + (r.cache === 'outside' && r.total === 'with_cache' ? C : 0) + O + (r.thinking === 'inside' ? 0 : t)
+  const sum = r => I + (r.cache === 'outside' && r.total === 'with_cache' ? C + W : 0) + O + (r.thinking === 'inside' ? 0 : t)
   if (total == null) return { usage: build(allowed[0]), check: 'unchecked', reading: allowed[0] }
   // The documents settle the reading wherever it fits, even when another reading fits too.
   if (allowed[0] === DOCUMENTED && sum(DOCUMENTED) === total) return { usage: build(DOCUMENTED), check: 'fits', reading: DOCUMENTED }
@@ -583,7 +589,13 @@ export function createAdapter(account, ctx = {}) {
   const readTimeoutMs = (Number.isFinite(meterCfg.read_timeout_seconds) ? meterCfg.read_timeout_seconds : 60) * 1000
   const printTimeout = typeof account.print_timeout === 'string' && /^[0-9][0-9a-z.]{0,15}$/i.test(account.print_timeout) ? account.print_timeout : null
   const settingsDir = ctx.scratchDir ?? path.join(os.tmpdir(), 'llm-sub-bench', 'agy')
-  const conversationsDir = account.conversations_dir ?? path.join(homeDir, '.gemini', 'antigravity-cli', 'conversations')
+  const defaultConversationsDirs = [
+    path.join(homeDir, '.gemini', 'antigravity-cli', 'conversations'),
+    path.join(homeDir, '.gemini', 'antigravity', 'conversations'),
+  ]
+  const conversationsDirs = account.conversations_dir
+    ? (Array.isArray(account.conversations_dir) ? account.conversations_dir : [account.conversations_dir])
+    : defaultConversationsDirs
 
   const flags = []
   const addFlag = f => {
@@ -593,6 +605,8 @@ export function createAdapter(account, ctx = {}) {
   let firstCredits = null
   const ownConversations = new Set()
   const settingsFiles = {}
+  const is3pModel = m => typeof m === 'string' && !/^gemini/i.test(m)
+  let lastCellIs3p = null
 
   const run = (args, opts) => runCommand(cmd, [...pre, ...args], { env, ...opts })
 
@@ -618,6 +632,7 @@ export function createAdapter(account, ctx = {}) {
   async function userRuleFiles() {
     const candidates = [
       ['.gemini', 'GEMINI.md'], ['.gemini', 'AGENTS.md'], ['.gemini', 'config', 'GEMINI.md'], ['.gemini', 'config', 'AGENTS.md'],
+      ['.gemini', 'antigravity', 'mcp_config.json'],
     ]
     let n = 0
     for (const parts of candidates) {
@@ -627,7 +642,7 @@ export function createAdapter(account, ctx = {}) {
         /* absent */
       }
     }
-    for (const parts of [['.gemini', 'config', 'rules'], ['.agents', 'skills'], ['.gemini', 'config', 'plugins']]) {
+    for (const parts of [['.gemini', 'config', 'rules'], ['.agents', 'skills'], ['.gemini', 'config', 'plugins'], ['.gemini', 'antigravity-cli', 'mcp']]) {
       try {
         if ((await readdir(path.join(homeDir, ...parts))).length) n++
       } catch {
@@ -692,31 +707,40 @@ export function createAdapter(account, ctx = {}) {
       if (u.countOnly.length) info.count_only_buckets = u.countOnly.map(x => slug(x))
     }
 
-    // Settings snapshot (no agent turn, no quota). Only two facts are kept from it.
-    const c = await run(['-p', '/config', '--output-format', 'json'], { cwd: ctx.scratchDir, timeoutMs: 60_000 })
+    // Settings snapshot with the benchmark's --settings file applied (no agent turn, no
+    // quota). That checks the effective config and surviving permission rules of the session.
+    const readSettings = await settingsFile('read')
+    const c = await run(['--settings', readSettings, '-p', '/config', '--output-format', 'json'], { cwd: ctx.scratchDir, timeoutMs: 60_000 })
     const cj = c.code === 0 ? parseOutputJson(c.stdout) : null
     const cfg = cj ? inspectConfig(cj) : { credits: null, provider: null, providerSeen: false }
     info.ai_credits_setting = cfg.credits === true ? 'on' : cfg.credits === false ? 'off' : 'unknown'
     info.model_provider = cfg.provider == null ? (cj ? 'default' : 'unknown') : cfg.provider.toLowerCase() === 'gemini' ? 'api_key' : 'other'
-    if (cfg.credits === true) problems.push('AI credit overage is on: turn off "Use AI Credits" in agy /config, or the run can bill credits')
+    if (cfg.credits === true && account.allow_overage_enabled !== true) {
+      problems.push('AI credit overage is on: turn off "Use AI Credits" in agy /config, or set "allow_overage_enabled": true on the account')
+    }
     if (cfg.credits == null) addFlag('ai_credit_setting_unverified')
     if (info.model_provider === 'api_key') {
       apiKey = true
       problems.push('settings select modelProvider "gemini" (the API key route)')
     } else if (info.model_provider === 'other') problems.push('settings select a model provider other than the Google sign-in')
 
-    const p = await run(['-p', '/permissions', '--output-format', 'json'], { cwd: ctx.scratchDir, timeoutMs: 60_000 })
+    const p = await run(['--settings', readSettings, '-p', '/permissions', '--output-format', 'json'], { cwd: ctx.scratchDir, timeoutMs: 60_000 })
     const allowRules = p.code === 0 ? countAllowRules(parseOutputJson(p.stdout)) : null
     info.user_allow_rules = allowRules
     if (allowRules) addFlag('user_permission_rules_present')
 
-    info.user_rule_files = await userRuleFiles()
-    if (info.user_rule_files) addFlag('user_rules_present')
+    const pl = await run(['plugin', 'list', '--json'], { cwd: ctx.scratchDir, timeoutMs: 15_000 })
+    const enabledPlugins = pl.code === 0 ? countEnabledPlugins(parseOutputJson(pl.stdout)) : null
+    info.enabled_plugins = enabledPlugins
 
+    info.user_rule_files = await userRuleFiles()
+    if (info.user_rule_files || enabledPlugins) addFlag('user_rules_present')
+
+    const creditsSafe = cfg.credits === false || (cfg.credits === true && account.allow_overage_enabled === true)
     if (apiKey) billing = 'api_key'
-    else if (!otherRoute && info.login === 'signed_in' && u.ok && info.model_provider === 'default' && cfg.credits === false) billing = 'subscription'
+    else if (!otherRoute && info.login === 'signed_in' && u.ok && info.model_provider === 'default' && creditsSafe) billing = 'subscription'
     if (!scrubEnv) problems.push('scrub_env is false: API key and route variables are passed through (results are flagged)')
-    // `credits` is the AI credit setting as /config showed it: true, false, or null (not found).
+    // `credits` is the effective AI credit setting /config showed with --settings: true, false, or null.
     probed = { billing, creditsOff: cfg.credits === false, credits: cfg.credits }
     const blocking = problems.filter(x => !x.startsWith('scrub_env'))
     return { ok: blocking.length === 0, version, billing, problems, info }
@@ -778,7 +802,15 @@ export function createAdapter(account, ctx = {}) {
         notes.push('the AI credit figure fell during the run')
       }
     }
-    const limited = windows.some(w => !w.scope && w.kind !== 'other' && w.used_pp >= 100)
+    const cells = Array.isArray(account.cells) ? account.cells : []
+    const checkGemini = lastCellIs3p === null ? (!cells.length || cells.some(c => !is3pModel(c?.model))) : !lastCellIs3p
+    const check3p = lastCellIs3p === null ? cells.some(c => is3pModel(c?.model)) : lastCellIs3p
+    const limited = windows.some(w => {
+      if (w.kind === 'other' || w.used_pp < 100) return false
+      if (!w.scope) return checkGemini
+      if (w.scope === '3p') return check3p
+      return false
+    })
     return { ok: true, windows, source: SOURCE, free: true, overage, overage_enabled: overageEnabled, limited, note: notes.length ? clip(notes.join('; '), 280) : undefined }
   }
 
@@ -789,13 +821,14 @@ export function createAdapter(account, ctx = {}) {
     if (typeof cell?.model !== 'string' || !SAFE_NAME.test(cell.model)) return fail('the model name has characters this adapter does not pass to the CLI')
     if (cell.effort != null && (typeof cell.effort !== 'string' || !SAFE_NAME.test(cell.effort))) return fail('the effort name has characters this adapter does not pass to the CLI')
     const settings = await settingsFile(editing ? 'edit' : 'read')
+    lastCellIs3p = is3pModel(cell.model)
     const args = ['--output-format', 'json', '--model', cell.model]
     if (cell.effort) args.push('--effort', cell.effort)
     if (editing) args.push('--mode', 'accept-edits')
     args.push('--settings', settings, '--disable-slash-commands', '--sandbox')
     const timeout = printTimeout ?? defaultPrintTimeout(timeoutMs)
     if (timeout) args.push('--print-timeout', timeout)
-    args.push('--print')
+    args.push('--print', '-')
     const r = await run(args, { cwd, input: prompt, timeoutMs })
     const env0 = parseOutputJson(r.stdout)
     const envelope = env0 && typeof env0 === 'object' && !Array.isArray(env0) ? env0 : null
@@ -887,7 +920,13 @@ export function createAdapter(account, ctx = {}) {
         }
       }
     }
-    await walkDir(conversationsDir, 0)
+    const seenDirs = new Set()
+    for (const dir of conversationsDirs) {
+      const resolved = path.resolve(dir)
+      if (seenDirs.has(resolved)) continue
+      seenDirs.add(resolved)
+      await walkDir(resolved, 0)
+    }
     return { active: newest > cutoff, minutes_since_last: newest ? Math.round((Date.now() - newest) / 60_000) : null }
   }
 

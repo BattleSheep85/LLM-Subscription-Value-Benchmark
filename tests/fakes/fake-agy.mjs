@@ -73,8 +73,8 @@ function usageJson(state, readIndex) {
     { id: 'gemini-weekly', window: 'weekly', remaining_fraction: Number(week.toFixed(6)), reset_time: RESET_WEEK },
   ]
   const third = [
-    { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: has('epoch_reset') ? '1970-01-01T00:00:00Z' : RESET_5H },
-    { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: RESET_WEEK },
+    { id: '3p-5h', window: '5h', remaining_fraction: has('3p_limited') ? 0 : 1, reset_time: has('epoch_reset') ? '1970-01-01T00:00:00Z' : RESET_5H },
+    { id: '3p-weekly', window: 'weekly', remaining_fraction: has('3p_limited') ? 0 : 0.75, reset_time: RESET_WEEK },
   ]
   if (has('unknown_bucket')) {
     gemini.push({ id: 'gemini-argon-wtu-weekly', remaining_fraction: 0.5, reset_time: RESET_WEEK })
@@ -95,9 +95,13 @@ function usageJson(state, readIndex) {
   return { status: 'SUCCESS', command: { name: 'usage', data } }
 }
 
-function configJson() {
+function configJson(settingsOverride = null) {
   const settings = { agentMode: '', colorScheme: 'dark', account: { email: 'person@example.com' }, workspace: '/home/someone/project' }
-  if (!has('credits_missing')) settings.UseG1Credits = has('credits_on')
+  if (!has('credits_missing')) settings.UseG1Credits = has('credits_on') || has('credits_on_overridable')
+  // In real agy 1.6.0, --settings overrides useG1Credits unless locked by host/policy.
+  if (settingsOverride && typeof settingsOverride === 'object' && 'useG1Credits' in settingsOverride && has('credits_on_overridable')) {
+    settings.UseG1Credits = settingsOverride.useG1Credits
+  }
   if (has('credits_rows')) {
     delete settings.UseG1Credits
     return { status: 'SUCCESS', command: { name: 'config', data: { rows: [{ name: 'Use AI Credits', value: 'off' }, { name: 'Theme', value: 'dark' }] } } }
@@ -159,29 +163,48 @@ async function main() {
     if (has('usage_linger')) await new Promise(r => setTimeout(r, 10_000))
     return 0
   }
+  const readSettingsArg = () => {
+    const si = argv.indexOf('--settings')
+    if (si < 0) return null
+    try {
+      return JSON.parse(readFileSync(argv[si + 1], 'utf8'))
+    } catch {
+      return 'unreadable'
+    }
+  }
+  if (argv[0] === 'plugin' && argv[1] === 'list' && argv[2] === '--json') {
+    log()
+    const list = has('plugins')
+      ? [
+          { name: 'example-plugin', enabled: true, version: '1.0.0', rules: ['AGENTS.md'], hooks: ['h1'], path: '/home/someone/.gemini/config/plugins/example-plugin' },
+          { name: 'disabled-plugin', enabled: false, version: '1.0.0' },
+        ]
+      : []
+    out(`${JSON.stringify(list)}\n`)
+    return 0
+  }
   const pIndex = argv.indexOf('-p')
   if (pIndex >= 0 && argv[pIndex + 1] === '/config') {
-    log()
-    out(`${JSON.stringify(configJson())}\n`)
+    const settings = readSettingsArg()
+    log({ settings })
+    out(`${JSON.stringify(configJson(settings))}\n`)
     return 0
   }
   if (pIndex >= 0 && argv[pIndex + 1] === '/permissions') {
-    log()
+    const settings = readSettingsArg()
+    log({ settings })
     const allow = has('allow_rules') ? ['command(git status)', 'write_file(src/**)'] : []
-    out(`${JSON.stringify({ status: 'SUCCESS', command: { name: 'permissions', data: { permissions: { allow, deny: [], ask: [] } } } })}\n`)
+    out(`${JSON.stringify({ status: 'SUCCESS', command: { name: 'permissions', data: { permissions: [{ scope: 'project' }, { scope: 'shared', allow }, { scope: 'global' }] } } })}\n`)
     return 0
   }
   if (argv[argv.length - 1] === '--print') {
+    log()
+    process.stderr.write('flag needs an argument: -print\n')
+    return 2
+  }
+  if (argv[argv.length - 2] === '--print' && argv[argv.length - 1] === '-') {
     const stdin = readStdin()
-    let settings = null
-    const si = argv.indexOf('--settings')
-    if (si >= 0) {
-      try {
-        settings = JSON.parse(readFileSync(argv[si + 1], 'utf8'))
-      } catch {
-        settings = 'unreadable'
-      }
-    }
+    const settings = readSettingsArg()
     log({ stdin, settings })
     // The documented values of --mode (docs/cli/reference, read 2026-12-17). The fake
     // refuses any other value, as the real program may.

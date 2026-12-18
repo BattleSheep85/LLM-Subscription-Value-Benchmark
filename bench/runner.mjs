@@ -585,9 +585,14 @@ export async function runAccount(account, deps) {
     let i = 0
     while (!stop) {
       // The rate of the filler cell on the main window, from this run alone. No price is
-      // read, so the rule is the same for every vendor.
-      const e = mainEstimate(analyzeResult(build('partial'), pricing), fillerCell)
-      if (e && e.status === 'estimate' && e.rel_half_width <= account.budget.target_rel_half_width) {
+      // read, so the rule is the same for every vendor. On the work-unit axis, wait for at
+      // least two complete suites before stopping on target precision so between-suite
+      // task variance is measured rather than omitted.
+      const analyzed = analyzeResult(build('partial'), pricing)
+      const e = mainEstimate(analyzed, fillerCell)
+      const fillerState = analyzed.cells.find(x => sameCell(x, fillerCell))
+      const hasSuiteVariance = !fillerState || fillerState.axis !== 'work_units' || fillerState.suites_complete >= 2
+      if (e && e.status === 'estimate' && hasSuiteVariance && e.rel_half_width <= account.budget.target_rel_half_width) {
         stop = { status: 'target', detail: 'precision target reached' }
         break
       }

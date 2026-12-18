@@ -142,7 +142,7 @@ import path from 'node:path'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { existsSync, statSync } from 'node:fs'
 import { runCommand, buildEnv, parseJsonLines, killTree } from '../proc.mjs'
-import { emptyUsage } from '../../shared/cost.mjs'
+import { addUsageByModel, emptyUsage } from '../../shared/cost.mjs'
 import { toIso, slug, makeWindow, round, commandParts, describeFailure, clip, scrub, stepTracker, meterValue, substitutedModel } from './common.mjs'
 
 export const ID = 'codex'
@@ -499,6 +499,8 @@ function hasTokens(byModel) {
  */
 export function summarizeRollout(text) {
   const out = {
+    cwd: null,
+    startedAtMs: null,
     model: null,
     effort: null,
     requests: 0,
@@ -512,7 +514,16 @@ export function summarizeRollout(text) {
   let prevKey = null
   for (const r of parseJsonLines(text)) {
     const p = r.payload && typeof r.payload === 'object' ? r.payload : r
+    if (out.startedAtMs == null && typeof r.timestamp === 'string') {
+      const t = Date.parse(r.timestamp)
+      if (!Number.isNaN(t)) out.startedAtMs = t
+    }
+    if (r.type === 'session_meta') {
+      if (typeof p.cwd === 'string' && p.cwd) out.cwd = p.cwd
+      continue
+    }
     if (r.type === 'turn_context') {
+      if (!out.cwd && typeof p.cwd === 'string' && p.cwd) out.cwd = p.cwd
       if (typeof p.model === 'string' && SAFE_TOKEN_RE.test(p.model)) out.model = p.model
       const eff = p.effort ?? p.reasoning_effort
       if (typeof eff === 'string' && SAFE_TOKEN_RE.test(eff)) out.effort = eff
@@ -1003,5 +1014,77 @@ export function createAdapter(account, ctx = {}) {
     return { active: newest > cutoff, minutes_since_last: newest ? Math.round((Date.now() - newest) / 60_000) : null }
   }
 
-  return { id: ID, vendor: VENDOR, surface: 'cli', probe, readMeter, runUnit, localActivity, envScrubbed: scrubEnv, execArgs, flags }
+  // Desktop comparison: read rollout files under CODEX_HOME/sessions that ran in `cwd`
+  // and started/wrote at or after `sinceMs`, ignoring this adapter's own CLI threads.
+  async function desktopSessions(cwd, sinceMs) {
+    const normPath = p => {
+      const r = path.resolve(p).replace(/[\\/]+$/, '')
+      return process.platform === 'win32' ? r.toLowerCase() : r
+    }
+    const want = normPath(cwd)
+    const root = path.join(home, 'sessions')
+    const byModel = {}
+    let sessions = 0
+    let requests = 0
+    let last = null
+    let scanned = 0
+    const walk = async (dir, depth) => {
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const ent of entries) {
+        if (scanned > 20_000) return
+        const full = path.join(dir, ent.name)
+        if (ent.isDirectory()) {
+          if (depth < 4) await walk(full, depth + 1)
+          continue
+        }
+        if (!ent.name.startsWith('rollout-') || !ent.name.endsWith('.jsonl')) continue
+        if ([...ownThreads].some(t => ent.name.includes(`-${t}.jsonl`))) continue
+        scanned++
+        let st
+        try {
+          st = await stat(full)
+        } catch {
+          continue
+        }
+        if (st.mtimeMs < sinceMs || st.size > 200 * 1024 * 1024) continue
+        let raw
+        try {
+          raw = await readFile(full, 'utf8')
+        } catch {
+          continue
+        }
+        const ro = summarizeRollout(raw)
+        if (!ro.cwd || normPath(ro.cwd) !== want) continue
+        // Skip sessions that started well before the bracket window (e.g., resumed chats).
+        if (ro.startedAtMs != null && ro.startedAtMs < sinceMs - 5_000) continue
+        sessions++
+        last = Math.max(last ?? 0, st.mtimeMs)
+        if (ro.usage && ro.model) {
+          const u = normalizeUsage(ro.usage)
+          if (ro.requests) {
+            u.requests = ro.requests
+            u.max_prompt_tokens = ro.maxPrompt
+            requests += ro.requests
+          }
+          addUsageByModel(byModel, { [ro.model]: u })
+        }
+      }
+    }
+    await walk(root, 0)
+    if (!sessions) return { found: false, sessions: 0, lastActivityMs: null, usage_by_model: null, requests: 0 }
+    return {
+      found: true,
+      sessions,
+      lastActivityMs: last,
+      usage_by_model: Object.keys(byModel).length ? byModel : null,
+      requests,
+    }
+  }
+
+  return { id: ID, vendor: VENDOR, surface: 'cli', probe, readMeter, runUnit, localActivity, desktopSessions, envScrubbed: scrubEnv, execArgs, flags }
 }
